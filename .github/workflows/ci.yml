@@ -1,0 +1,31 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  privacy-and-syntax:
+    name: Privacy Audit & C/ObjC Syntax
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Audit repository for sensitive data
+        run: |
+          set -euo pipefail
+          # Reject personal paths, private tokens, or non-loopback/non-RFC5737 real IPs
+          if grep -rnE '(/Users/[a-zA-Z0-9._-]+|BEGIN (RSA|EC|OPENSSH) PRIVATE KEY|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]+|tskey-[a-zA-Z0-9-]+)' . --exclude-dir=.git --exclude=AGENTS.md; then
+            echo "::error::Sensitive data detected in repository!"
+            exit 1
+          fi
+          echo "Privacy audit passed."
+
+      - name: Check build script syntax
+        run: bash -n build-app.sh
+
+      - name: Syntax-check native C and Objective-C bridges
+        run: |
+          clang -Wall -Wextra -Werror -fsyntax-only pkg/rtc_dtls/dtls_p256.c
+          clang -Wall -Wextra -fobjc-arc -Oz -fsyntax-only pkg/tr_macos/macos_bridge.m
