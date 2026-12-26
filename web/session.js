@@ -195,6 +195,7 @@ export function initSession({
     session.id = null;
     session.stopInputRecovery?.();
     session.stopJb?.();
+    session.stopLiveness?.();
     session.stopPresentationWatchdog?.();
     session.stopFirstFrameListeners?.();
     clearFirstFrameWatchdog(session, false);
@@ -594,6 +595,43 @@ export function initSession({
       };
       const jb = createJitterBufferController(pc, () => current === session);
       session.stopJb = jb.stop;
+      let livenessTimer = null;
+      let livenessInFlight = false;
+      let livenessFails = 0;
+      const stopLiveness = () => {
+        if (livenessTimer !== null) {
+          clearInterval(livenessTimer);
+          livenessTimer = null;
+        }
+        livenessFails = 0;
+      };
+      const startLiveness = () => {
+        if (livenessTimer !== null) return;
+        livenessFails = 0;
+        livenessTimer = setInterval(async () => {
+          if (livenessInFlight || current !== session || !session.id || ov()?.hostUpdating || suppressAutoReconnect) return;
+          livenessInFlight = true;
+          try {
+            await api('/api/sessions/' + encodeURIComponent(session.id) + '/stats');
+            if (current === session) livenessFails = 0;
+          } catch (err) {
+            if (current !== session || ov()?.hostUpdating || suppressAutoReconnect) return;
+            if (err?.status === 404) {
+              stopLiveness();
+              scheduleAutoReconnect(t('conn.lost'));
+            } else {
+              livenessFails++;
+              if (livenessFails >= 2) {
+                stopLiveness();
+                scheduleAutoReconnect(t('conn.lost'));
+              }
+            }
+          } finally {
+            livenessInFlight = false;
+          }
+        }, 4000);
+      };
+      session.stopLiveness = stopLiveness;
       const presentationWatchdog = createPresentationWatchdog({
         video,
         isSessionActive: () => current === session && session.pc?.connectionState === 'connected',
@@ -639,9 +677,11 @@ export function initSession({
           scheduleFirstFrameWatchdog();
           scheduleHide();
           jb.start();
+          startLiveness();
           presentationWatchdog.start();
         } else if (pc.connectionState === 'disconnected') {
           jb.stop();
+          stopLiveness();
           presentationWatchdog.stop();
           snapshotRtcStats(pc);
           if (ov()?.hostUpdating) return;
@@ -652,6 +692,7 @@ export function initSession({
           }, 1500);
         } else if (pc.connectionState === 'failed') {
           jb.stop();
+          stopLiveness();
           presentationWatchdog.stop();
           snapshotRtcStats(pc);
           if (ov()?.hostUpdating) return;
@@ -718,6 +759,7 @@ export function initSession({
       session.fps = request.fps;
       const answer = await api('/api/offer', 'POST', request);
       session.id = answer.sessionID;
+      startLiveness();
       if (generation !== version) {
         retire(session);
         return;

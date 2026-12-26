@@ -1970,6 +1970,7 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
 @interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate>
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, weak) WKWebView *webView;
+@property(nonatomic, strong) id<NSObject> activityToken;
 - (void)quitViewer:(id)sender;
 @end
 
@@ -1997,6 +1998,10 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    if (self.activityToken) {
+        [[NSProcessInfo processInfo] endActivity:self.activityToken];
+        self.activityToken = nil;
+    }
     WKWebView *webView = self.webView;
     if (webView) {
         webView.navigationDelegate = nil;
@@ -2279,6 +2284,9 @@ int32_t tr_mac_open_viewer(
 
         TrViewerDelegate *delegate = [[TrViewerDelegate alloc] init];
         delegate.window = win;
+        delegate.activityToken = [[NSProcessInfo processInfo]
+            beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
+                              reason:@"PicoFrame live remote desktop viewer"];
         [win setDelegate:delegate];
         [app setMainMenu:tr_viewer_build_menu(title, delegate)];
 
@@ -2302,6 +2310,10 @@ int32_t tr_mac_open_viewer(
 
         [app run];
 
+        if (delegate.activityToken) {
+            [[NSProcessInfo processInfo] endActivity:delegate.activityToken];
+            delegate.activityToken = nil;
+        }
         webView.navigationDelegate = nil;
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeAudio"];
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeDiag"];

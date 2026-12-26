@@ -1224,7 +1224,7 @@ priv fn poll_tcp_media_accept(mut state: HostState) needs { std.sys.Net } {
     }
 }
 
-pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
     state.tick_count = state.tick_count + 1u64
     let current_tick: u64 = state.tick_count
     let send_sr: bool = (current_tick % 500u64) == 0u64
@@ -1238,8 +1238,11 @@ pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, tr_macos.Mac
         match (try Vec.pop_linear(mut state.sessions)) {
             .Ok(sess) => {
                 tick_one_session(mut sess, current_tick, send_sr, poll_cursor, adapt_bwe)
-                let stale: bool = current_tick >= sess.last_recv_tick && (current_tick - sess.last_recv_tick) >= 10000u64
+                // 60000 ticks * 2 ms = 120 s without incoming packets before reaping.
+                let stale: bool = current_tick >= sess.last_recv_tick && (current_tick - sess.last_recv_tick) >= 60000u64
                 if stale {
+                    let idle_ticks: u64 = current_tick - sess.last_recv_tick
+                    std.sys.Stdio.eprintln("[diag] session_reaped idle_ticks=${idle_ticks} packetsRecv=${sess.rtc.stats.packets_recv}")
                     close_active_session(move sess)
                 } else {
                     next_sessions.push_linear(move sess)
@@ -1290,6 +1293,7 @@ pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, tr_macos.Mac
 
     if state.idle_exit_secs > 0u64 && state.sessions.len_linear() == 0u64 {
         if current_tick >= state.last_active_tick && (current_tick - state.last_active_tick) >= state.idle_exit_secs * 500u64 {
+            std.sys.Stdio.eprintln("[diag] idle_exit secs=${state.idle_exit_secs}")
             return false
         }
     }

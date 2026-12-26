@@ -948,7 +948,7 @@ test "build_link_json formats expected fields and host_tick handles idle exit" {
     }
 }
 
-test "dead-peer session reaper closes stale session after 10000 ticks and offer emits tcpCandidatePort" {
+test "dead-peer session reaper closes stale session after 60000 ticks and offer emits tcpCandidatePort" {
     provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_reap")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -980,11 +980,9 @@ test "dead-peer session reaper closes stale session after 10000 ticks and offer 
         assert state.sessions.len_linear() == 1u64
         assert state.power_asserted
 
-        let i: u64 = 0u64
-        while i < 9999u64 {
-            assert host_tick(mut state)
-            i = i + 1u64
-        }
+        // Jump tick_count to 59999 so the next tick is 60000 (120 s at 2 ms/tick)
+        state.tick_count = 59998u64
+        assert host_tick(mut state)
         assert state.sessions.len_linear() == 1u64
 
         assert host_tick(mut state)
