@@ -189,10 +189,17 @@ export function initSession({
     }
   }
 
+  function notifyNativeSession(id) {
+    try {
+      window.webkit?.messageHandlers?.picoframeSession?.postMessage({ id: id || '' });
+    } catch {}
+  }
+
   function retire(session, { pageExit = false, deleteRemote = true } = {}) {
     if (!session) return;
     const id = session.id;
     session.id = null;
+    if (session === current) notifyNativeSession('');
     session.stopInputRecovery?.();
     session.stopJb?.();
     session.stopLiveness?.();
@@ -759,6 +766,7 @@ export function initSession({
       session.fps = request.fps;
       const answer = await api('/api/offer', 'POST', request);
       session.id = answer.sessionID;
+      notifyNativeSession(session.id);
       startLiveness();
       if (generation !== version) {
         retire(session);

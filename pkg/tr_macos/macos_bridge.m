@@ -2106,13 +2106,76 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
     return sanitized.length > 0 ? sanitized : @"TailRemote";
 }
 
+@interface TrSessionHandler : NSObject <WKScriptMessageHandler>
+@property(nonatomic, weak) id delegate;
+@end
+
 @interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate>
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, weak) WKWebView *webView;
 @property(nonatomic, strong) id<NSObject> activityToken;
 @property(nonatomic, strong) id<NSObject> inputSourceObserver;
+@property(nonatomic, copy) NSString *activeSessionId;
+@property(nonatomic, strong) NSURL *baseURL;
 - (void)quitViewer:(id)sender;
 @end
+
+@implementation TrSessionHandler
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    if (!tr_viewer_is_local_main_frame(message)) return;
+    if (![message.body isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *dict = (NSDictionary *)message.body;
+    id rawId = dict[@"id"];
+    TrViewerDelegate *del = (TrViewerDelegate *)self.delegate;
+    if (!del) return;
+    if ([rawId isKindOfClass:[NSString class]]) {
+        NSString *sid = (NSString *)rawId;
+        del.activeSessionId = sid.length > 0 ? sid : nil;
+    } else {
+        del.activeSessionId = nil;
+    }
+}
+@end
+
+static void tr_viewer_delete_session_sync(NSURL *baseURL, NSString *sessionId) {
+    if (!baseURL || !sessionId || sessionId.length == 0) return;
+    NSString *host = baseURL.host;
+    if (!host) return;
+    BOOL isLocal = [host isEqualToString:@"127.0.0.1"]
+        || [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame
+        || [host isEqualToString:@"::1"];
+    if (!isLocal) return;
+    NSURLComponents *comps = [NSURLComponents componentsWithURL:baseURL resolvingAgainstBaseURL:NO];
+    if (!comps) return;
+    NSCharacterSet *allowed = [NSCharacterSet URLPathAllowedCharacterSet];
+    NSString *encoded = [sessionId stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+    if (!encoded || encoded.length == 0) return;
+    comps.path = [NSString stringWithFormat:@"/api/sessions/%@", encoded];
+    comps.query = nil;
+    comps.fragment = nil;
+    NSURL *delURL = comps.URL;
+    if (!delURL) return;
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:delURL];
+    req.HTTPMethod = @"DELETE";
+    req.timeoutInterval = 0.35;
+
+    NSURLSessionConfiguration *sc = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    sc.timeoutIntervalForRequest = 0.35;
+    sc.timeoutIntervalForResource = 0.35;
+    NSURLSession *sess = [NSURLSession sessionWithConfiguration:sc];
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [sess dataTaskWithRequest:req
+                                         completionHandler:^(NSData *d, NSURLResponse *r, NSError *e) {
+                                             (void)d; (void)r; (void)e;
+                                             dispatch_semaphore_signal(sem);
+                                         }];
+    [task resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)));
+    [sess invalidateAndCancel];
+}
 
 @implementation TrViewerDelegate
 - (void)webView:(WKWebView *)webView
@@ -2138,6 +2201,11 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    NSString *sid = self.activeSessionId;
+    self.activeSessionId = nil;
+    if (sid && sid.length > 0) {
+        tr_viewer_delete_session_sync(self.baseURL, sid);
+    }
     if (self.inputSourceObserver) {
         [[NSNotificationCenter defaultCenter] removeObserver:self.inputSourceObserver];
         self.inputSourceObserver = nil;
@@ -2151,6 +2219,7 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
         webView.navigationDelegate = nil;
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeAudio"];
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeDiag"];
+        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeSession"];
     }
     [NSApp stop:nil];
     NSEvent *wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -2267,6 +2336,9 @@ int32_t tr_mac_open_viewer(
 
         TrViewerDiagHandler *diagHandler = [[TrViewerDiagHandler alloc] init];
         [cfg.userContentController addScriptMessageHandler:diagHandler name:@"picoframeDiag"];
+
+        TrSessionHandler *sessionHandler = [[TrSessionHandler alloc] init];
+        [cfg.userContentController addScriptMessageHandler:sessionHandler name:@"picoframeSession"];
 
         NSString *audioScriptSrc = [NSString stringWithFormat:
             @"window.__picoframeNativeAudio = {\n"
@@ -2428,6 +2500,8 @@ int32_t tr_mac_open_viewer(
 
         TrViewerDelegate *delegate = [[TrViewerDelegate alloc] init];
         delegate.window = win;
+        delegate.baseURL = url;
+        sessionHandler.delegate = delegate;
         delegate.activityToken = [[NSProcessInfo processInfo]
             beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
                               reason:@"PicoFrame live remote desktop viewer"];
@@ -2481,6 +2555,7 @@ int32_t tr_mac_open_viewer(
         webView.navigationDelegate = nil;
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeAudio"];
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeDiag"];
+        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeSession"];
         [win setDelegate:nil];
         [app setMainMenu:nil];
         return 0;
