@@ -1232,3 +1232,53 @@ test "reconnect starting muted audio=false then unmuting via stream and audio re
         assert t_field_bool(stats2_after_val, "audioEnabled")
     }
 }
+
+test "stream forceKeyframe, auto bitrate reset and engineer stats fields" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_eng")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.kv_int("fps", 60i64)
+        offer_jb.kv_int("maxBitrateMbps", 12i64)
+        offer_jb.kv_bool("audio", true)
+        offer_jb.kv_str("codec", "H264")
+        offer_jb.obj_end()
+        let offer_bytes: Vec<u8> = std.bytes.of_str(offer_jb.take() ?? "{}")
+        let offer_resp = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert offer_resp.status == 200i64
+        let offer_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(offer_resp.body.view_of())?)?
+        let sid: str = t_field_str(offer_val, "sessionID")
+
+        // Force keyframe + reset maxBitrateMbps to 0 (Auto -> 30000 kbps)
+        let kf_bytes: Vec<u8> = std.bytes.of_str("{\"forceKeyframe\":true,\"maxBitrateMbps\":0}")
+        let kf_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$sid/stream", "", ""), kf_bytes.view_of(), false)
+        assert kf_resp.status == 200i64
+        let kf_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(kf_resp.body.view_of())?)?
+        assert t_field_bool(kf_val, "keyframeRequested")
+
+        // Verify engineer stats fields
+        let stats_resp = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$sid/stats", "", ""), empty_body, false)
+        assert stats_resp.status == 200i64
+        let stats_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(stats_resp.body.view_of())?)?
+        assert t_field_str(stats_val, "codec") == "h264"
+        assert t_field_i64(stats_val, "fps") == 60i64
+        assert t_field_i64(stats_val, "maxBitrateKbps") == 30000i64
+    }
+}

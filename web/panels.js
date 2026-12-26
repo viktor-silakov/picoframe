@@ -46,6 +46,7 @@ export function installPanels({
   getCurrent,
   save,
   streamMode,
+  syncCursorBaked,
   selectDisplay,
   beginSelection,
   getSelectionGeneration,
@@ -488,7 +489,7 @@ export function installPanels({
   }
 
   $('qualityButton').onclick = () => {
-    if (!openPanel(t('toolbar.stream'), $('qualityButton'))) return;
+    if (!openPanel(t('toolbar.stream'), $('qualityButton'), 'stream')) return;
     const streamPanel = renderStreamPanel({
       panel,
       content,
@@ -501,8 +502,13 @@ export function installPanels({
       setSwapCtrlCmd,
       getCurrent,
       save,
+      streamMode,
+      syncCursorBaked,
       preference,
       setDataSaver,
+      updateLiveStream,
+      connect,
+      refreshBadges,
       refreshHud,
       subscribeRtcStats,
       getLatestRtcStats,

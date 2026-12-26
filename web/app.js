@@ -44,6 +44,11 @@ const DEFAULTS = {
   dataSaver: false,
   audio: true,
   volume: 100,
+  lastVolume: 100,
+  codec: 'auto',
+  fpsMode: 'auto',
+  maxBitrateMbps: 0,
+  cursorMode: 'synced',
   touch: 'mouse',
   view: 'fit',
   hud: false,
@@ -77,7 +82,8 @@ function startViewer() {
   const getHost = () => host;
   const getDisplay = () => display;
   const syncCursorBaked = () => {
-    stage.classList.toggle('cursor-baked', !touchViewer && Boolean(display?.cursorBaked));
+    const baked = Boolean(display?.cursorBaked) || prefs?.cursorMode === 'baked';
+    stage.classList.toggle('cursor-baked', !touchViewer && baked);
   };
   const setDisplay = (next) => {
     display = next;
@@ -103,9 +109,17 @@ function startViewer() {
   }
   function streamMode(p = prefs) {
     const dataSaver = Boolean(p?.dataSaver);
+    const explicitFps = Number(p?.fpsMode);
+    const fps = Number.isFinite(explicitFps) && explicitFps > 0
+      ? explicitFps
+      : (dataSaver ? 30 : Math.min(hostRefreshTier(), viewerHz));
+    const explicitMbps = Number(p?.maxBitrateMbps);
+    const maxBitrateMbps = Number.isFinite(explicitMbps) && explicitMbps > 0
+      ? Math.min(50, Math.max(2, Math.round(explicitMbps)))
+      : (dataSaver ? 3 : 0);
     return {
-      fps: dataSaver ? 30 : Math.min(hostRefreshTier(), viewerHz),
-      maxBitrateMbps: dataSaver ? 3 : null,
+      fps,
+      maxBitrateMbps,
     };
   }
 
@@ -134,8 +148,11 @@ function startViewer() {
   const prefKey = () => 'tailremote.display.' + display.id;
   function save() {
     if (!display || !prefs) return;
-    writeStorage('localStorage', prefKey(), JSON.stringify(Object.fromEntries(Object.entries(prefs).filter(([key]) => key !== 'codec'))));
-    window.__picoframeNativeAudio?.save?.(Boolean(prefs.audio), normalizeVolume(prefs.volume, DEFAULTS.volume));
+    writeStorage('localStorage', prefKey(), JSON.stringify(prefs));
+    const persistVol = prefs.audio
+      ? normalizeVolume(prefs.volume, DEFAULTS.volume)
+      : normalizeVolume(prefs.lastVolume ?? prefs.volume, DEFAULTS.volume);
+    window.__picoframeNativeAudio?.save?.(Boolean(prefs.audio), persistVol);
   }
   const setLabel = (id, text) => {
     const el = $(id);
@@ -152,7 +169,10 @@ function startViewer() {
     const curH = isWin ? (display.pixelHeight || display.height) : display.height;
     const mismatch = !phoneViewer && (curW !== target.width || curH !== target.height);
     $('displayMismatchDot').hidden = !mismatch;
-    setLabel('qualityButton', prefs.dataSaver ? t('panel.dataSaver') : t('panel.auto'));
+    const mode = streamMode(prefs);
+    const codecTag = prefs.codec === 'H265' ? 'HEVC' : prefs.codec === 'H264' ? 'H.264' : '';
+    const fpsTag = `${mode.fps} fps`;
+    setLabel('qualityButton', codecTag ? `${codecTag} · ${mode.fps}` : fpsTag);
     $('qualityButton').title = t('toolbar.streamTitle');
   }
 
@@ -280,17 +300,21 @@ function startViewer() {
     if (!prefs) return;
     const volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
     prefs.volume = volume;
+    if (volume > 0) prefs.lastVolume = volume;
     const active = Boolean(prefs.audio) && !video.muted && volume > 0;
-    setLabel('sound', t('toolbar.sound'));
-    $('sound').setAttribute('aria-pressed', String(active));
-    $('sound').title = active ? t('toolbar.mute') : t('toolbar.unmute');
+    const displayedVolume = active ? volume : 0;
+    const soundBtn = $('sound');
+    soundBtn.setAttribute('aria-pressed', String(active));
+    soundBtn.setAttribute('aria-label', active ? t('toolbar.mute') : t('toolbar.unmute'));
+    soundBtn.title = active ? t('toolbar.mute') : t('toolbar.unmute');
+    $('audioControl')?.classList.toggle('is-muted', !active);
     const slider = $('volumeSlider');
     const valueEl = $('volumeValue');
     if (slider) {
-      slider.value = String(volume);
-      slider.setAttribute('aria-valuetext', `${volume}%`);
+      slider.value = String(displayedVolume);
+      slider.setAttribute('aria-valuetext', `${displayedVolume}%`);
     }
-    if (valueEl) valueEl.textContent = `${volume}%`;
+    if (valueEl) valueEl.textContent = `${displayedVolume}%`;
   }
 
   $('sound').onclick = async () => {
@@ -301,21 +325,24 @@ function startViewer() {
     const active = Boolean(prefs.audio) && !video.muted && volumeNow > 0;
     const enable = !active;
     if (!enable) {
+      if (volumeNow > 0) prefs.lastVolume = volumeNow;
       prefs.audio = false;
       save();
       video.muted = true;
       refreshSound();
       logAudioDiag('mute', {
         enabled: false,
-        volume: prefs.volume,
+        volume: 0,
         hasSession: Boolean(activeSession.id),
       });
       restoreStageFocus(sound);
       syncHostAudio(false, 'mute', { fromSoundToggle: true });
       return;
     }
+    const restored = volumeNow > 0 ? volumeNow : normalizeVolume(prefs.lastVolume, 50);
+    prefs.volume = restored > 0 ? restored : 50;
+    prefs.lastVolume = prefs.volume;
     prefs.audio = true;
-    if (prefs.volume <= 0) prefs.volume = 50;
     save();
     activeSession.clearAutoplayBlocked?.();
     video.volume = prefs.volume / 100;
@@ -354,22 +381,25 @@ function startViewer() {
     });
     volumeSlider.addEventListener('input', () => {
       if (!prefs) return;
-      const prevVolume = normalizeVolume(prefs.volume, DEFAULTS.volume);
+      const prevVolume = effectiveAudio(prefs) ? normalizeVolume(prefs.volume, DEFAULTS.volume) : 0;
       const nextVolume = normalizeVolume(volumeSlider.value, DEFAULTS.volume);
-      prefs.volume = nextVolume;
-      save();
-      video.volume = nextVolume / 100;
       const activeSession = getCurrent();
-      const wantAudio = effectiveAudio(prefs);
       if (nextVolume === 0) {
+        if (prefs.volume > 0) prefs.lastVolume = prefs.volume;
+        prefs.audio = false;
+        prefs.volume = 0;
         video.muted = true;
-      } else if (prefs.audio) {
+      } else {
+        prefs.audio = true;
+        prefs.volume = nextVolume;
+        prefs.lastVolume = nextVolume;
+        video.volume = nextVolume / 100;
         activeSession?.clearAutoplayBlocked?.();
         video.muted = false;
         if (video.srcObject && video.paused) video.play().catch(() => {});
-      } else {
-        video.muted = true;
       }
+      save();
+      const wantAudio = effectiveAudio(prefs);
       refreshSound();
       if (nextVolume !== prevVolume) {
         logAudioDiag('volume', {
@@ -570,17 +600,29 @@ function startViewer() {
     }
     prefs.audio = Boolean(prefs.audio);
     prefs.volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
+    prefs.lastVolume = normalizeVolume(saved.lastVolume ?? (prefs.volume > 0 ? prefs.volume : 50), 50);
+    if (prefs.lastVolume <= 0) prefs.lastVolume = 50;
     if (saved.dataSaver === undefined) {
       const oldBitrate = String(saved.maxBitrate ?? '');
       prefs.dataSaver = oldBitrate === '1' || oldBitrate === '6' || (typeof saved.fps === 'number' && saved.fps <= 30);
     } else {
       prefs.dataSaver = Boolean(prefs.dataSaver);
     }
-    prefs.codec = debugCodec;
+    prefs.codec = debugCodec !== 'auto'
+      ? debugCodec
+      : (saved.codec === 'H264' || saved.codec === 'H265' ? saved.codec : 'auto');
+    prefs.fpsMode = [30, 60, 90, 120].includes(Number(saved.fpsMode)) ? Number(saved.fpsMode) : 'auto';
+    const savedMbps = Number(saved.maxBitrateMbps);
+    prefs.maxBitrateMbps = Number.isFinite(savedMbps) && savedMbps >= 2 && savedMbps <= 50 ? Math.round(savedMbps) : 0;
+    prefs.cursorMode = saved.cursorMode === 'baked' ? 'baked' : 'synced';
     prefs.hdr = Boolean(prefs.hdr);
     prefs.fps = streamMode(prefs).fps;
-    const hostCodecs = Array.isArray(host.codecs) ? host.codecs : [];
-    if (prefs.codec !== 'auto' && !hostCodecs.includes(prefs.codec)) prefs.codec = 'auto';
+    const hostCodecs = Array.isArray(host.codecs) ? host.codecs.map((c) => String(c).toUpperCase()) : [];
+    const hasHevc = hostCodecs.includes('H265') || hostCodecs.includes('HEVC');
+    const hasH264 = hostCodecs.includes('H264');
+    if (prefs.codec === 'H265' && !hasHevc) prefs.codec = 'auto';
+    if (prefs.codec === 'H264' && !hasH264) prefs.codec = 'auto';
+    syncCursorBaked();
     save();
     writeStorage('localStorage', 'tailremote.lastDisplay', display.id);
     const path = '/display/' + encodeURIComponent(display.id) + location.search;
@@ -621,7 +663,7 @@ function startViewer() {
           fps: mode.fps,
           maxBitrateMbps: mode.maxBitrateMbps,
           updateBitrate: true,
-          showCursor: touchViewer && prefs.touch === 'touch',
+          showCursor: touchViewer ? prefs.touch === 'touch' : prefs.cursorMode === 'baked',
         });
         prevSession.switching = switchReq.catch(() => {});
         try {
@@ -813,6 +855,7 @@ function startViewer() {
     getCurrent,
     save,
     streamMode,
+    syncCursorBaked,
     selectDisplay,
     beginSelection,
     getSelectionGeneration,

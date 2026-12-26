@@ -1662,7 +1662,7 @@ priv fn handle_offer_post(
     rtc_session_set_bitrate_limits(mut rtc, MIN_ADAPTED_BITRATE_KBPS, bitrate_kbps)
 
     let pref_codec: str = json_get_str(parsed, "codec") ?? (json_get_str(parsed, "preferredCodec") ?? "")
-    let want_hevc: bool = rtc_session_is_hevc(rtc) || pref_codec == "hevc" || pref_codec == "h265"
+    let want_hevc: bool = rtc_session_is_hevc(rtc) || pref_codec == "hevc" || pref_codec == "h265" || pref_codec == "HEVC" || pref_codec == "H265"
     let show_cursor: bool = json_get_bool(parsed, "showCursor") ?? false
     let cap_w: u32 = disp_w.to_u64().to_u32()
     let cap_h: u32 = disp_h.to_u64().to_u32()
@@ -1764,7 +1764,12 @@ priv fn handle_session_request(
         }
         let st: RtcSessionStats = rtc_session_stats(state.sessions[idx].rtc)
         let audio_en: bool = state.sessions[idx].audio_enabled
-        let jb = tr_json.JsonBuilder.with_capacity(256u64)
+        let sess_hevc: bool = state.sessions[idx].hevc
+        let sess_fps: u64 = state.sessions[idx].fps.to_u64()
+        let sess_max_kbps: u64 = state.sessions[idx].max_bitrate_kbps.to_u64()
+        let sess_applied_kbps: u64 = state.sessions[idx].applied_bitrate_kbps.to_u64()
+        let sess_show_cursor: bool = state.sessions[idx].show_cursor
+        let jb = tr_json.JsonBuilder.with_capacity(384u64)
         jb.obj_begin()
         jb.kv_uint("packetsSent", st.packets_sent)
         jb.kv_uint("bytesSent", st.bytes_sent)
@@ -1775,6 +1780,11 @@ priv fn handle_session_request(
         jb.kv_bool("dtlsEstablished", st.dtls_established)
         jb.kv_bool("iceNominated", st.ice_nominated)
         jb.kv_uint("targetBitrateBps", st.target_bitrate_bps)
+        jb.kv_str("codec", if sess_hevc { "hevc" } else { "h264" })
+        jb.kv_uint("fps", sess_fps)
+        jb.kv_uint("maxBitrateKbps", sess_max_kbps)
+        jb.kv_uint("appliedBitrateKbps", sess_applied_kbps)
+        jb.kv_bool("showCursor", sess_show_cursor)
         jb.obj_end()
         return json_response(200i64, take_json_or_empty(move jb), "")
     }
@@ -1854,16 +1864,18 @@ priv fn handle_session_request(
         }
         match json_get_i64(parsed, "maxBitrateMbps") {
             .Some(mbps) => {
-                if mbps > 0i64 {
+                let max_kbps: u32 = if mbps <= 0i64 {
+                    30000u32
+                } else {
                     let k: i64 = mbps * 1000i64
-                    let max_kbps: u32 = if k > 200000i64 { 200000u32 } else { k.to_u32() }
-                    sess.max_bitrate_kbps = max_kbps
-                    sess.bitrate_kbps = max_kbps
-                    sess.applied_bitrate_kbps = max_kbps
-                    rtc_session_set_bitrate_limits(mut sess.rtc, MIN_ADAPTED_BITRATE_KBPS, max_kbps)
-                    if sess.capture_handle > 0i64 && !fps_changed {
-                        tr_macos.capture_set_bitrate(sess.capture_handle, max_kbps)
-                    }
+                    if k > 200000i64 { 200000u32 } else { k.to_u32() }
+                }
+                sess.max_bitrate_kbps = max_kbps
+                sess.bitrate_kbps = max_kbps
+                sess.applied_bitrate_kbps = max_kbps
+                rtc_session_set_bitrate_limits(mut sess.rtc, MIN_ADAPTED_BITRATE_KBPS, max_kbps)
+                if sess.capture_handle > 0i64 && !fps_changed {
+                    tr_macos.capture_set_bitrate(sess.capture_handle, max_kbps)
                 }
             }
             .None => {}
@@ -1871,6 +1883,10 @@ priv fn handle_session_request(
         match json_get_bool(parsed, "showCursor") {
             .Some(sc) => apply_session_show_cursor(mut sess, sc, !fps_changed)
             .None => {}
+        }
+        let keyframe_req: bool = match json_get_bool(parsed, "forceKeyframe") {
+            .Some(v) => v,
+            .None => false,
         }
         let audio_opt: Option<bool> = json_get_bool(parsed, "audio")
         match audio_opt {
@@ -1881,6 +1897,9 @@ priv fn handle_session_request(
         }
         if fps_changed && sess.capture_handle > 0i64 {
             restart_session_capture(mut sess)
+        }
+        if keyframe_req && sess.capture_handle > 0i64 {
+            tr_macos.capture_request_keyframe(sess.capture_handle)
         }
         match audio_opt {
             .Some(want_audio) => {
@@ -1903,9 +1922,12 @@ priv fn handle_session_request(
         }
         let resp_audio: bool = sess.audio_enabled
         state.sessions.push_linear(move sess)
-        let jb = tr_json.JsonBuilder.with_capacity(64u64)
+        let jb = tr_json.JsonBuilder.with_capacity(96u64)
         jb.obj_begin()
         jb.kv_bool("audio", resp_audio)
+        if keyframe_req {
+            jb.kv_bool("keyframeRequested", true)
+        }
         jb.obj_end()
         return json_response(200i64, take_json_or_empty(move jb), "")
     }

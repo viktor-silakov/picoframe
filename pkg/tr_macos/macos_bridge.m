@@ -1535,7 +1535,7 @@ typedef struct {
     const char *shape;
 } TrCursorShapeEntry;
 
-#define TR_CURSOR_TABLE_CAP 16
+#define TR_CURSOR_TABLE_CAP 96
 
 typedef int32_t (*TrCursorSeedFn)(void);
 
@@ -1592,6 +1592,33 @@ static int32_t tr_copy_cursor_shape(const char *shape, uint8_t *buf, size_t cap)
     return (int32_t)n;
 }
 
+static void tr_register_cursor(TrCursorShapeEntry *table, size_t *count, size_t cap, NSCursor *cursor, const char *shape) {
+    if (!table || !count || !cursor || !shape || *count >= cap) return;
+    uint64_t fp = 0;
+    if (!tr_cursor_fingerprint(cursor, &fp)) return;
+    for (size_t j = 0; j < *count; j++) {
+        if (table[j].hash == fp) return;
+    }
+    table[(*count)++] = (TrCursorShapeEntry){ fp, shape };
+}
+
+static void tr_register_cursor_selector(TrCursorShapeEntry *table, size_t *count, size_t cap, const char *selName, const char *shape) {
+    if (!selName || !shape) return;
+    SEL sel = sel_registerName(selName);
+    if (![NSCursor respondsToSelector:sel]) return;
+    @try {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+        id obj = [NSCursor performSelector:sel];
+#pragma clang diagnostic pop
+        if ([obj isKindOfClass:[NSCursor class]]) {
+            tr_register_cursor(table, count, cap, (NSCursor *)obj, shape);
+        }
+    } @catch (NSException *e) {
+        (void)e;
+    }
+}
+
 int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
     if (!buf || cap == 0) return -1;
 #pragma clang diagnostic push
@@ -1613,37 +1640,88 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
         if (sym) memcpy(&s_seed_fn, &sym, sizeof(s_seed_fn));
 
         @autoreleasepool {
-            struct {
-                NSCursor *cursor;
-                const char *shape;
-            } defs[] = {
-                { [NSCursor arrowCursor], "default" },
-                { [NSCursor IBeamCursor], "text" },
-                { [NSCursor IBeamCursorForVerticalLayout], "text" },
-                { [NSCursor pointingHandCursor], "pointer" },
-                { [NSCursor openHandCursor], "grab" },
-                { [NSCursor closedHandCursor], "grabbing" },
-                { [NSCursor resizeLeftRightCursor], "ew-resize" },
-                { [NSCursor resizeLeftCursor], "ew-resize" },
-                { [NSCursor resizeRightCursor], "ew-resize" },
-                { [NSCursor resizeUpDownCursor], "ns-resize" },
-                { [NSCursor resizeUpCursor], "ns-resize" },
-                { [NSCursor resizeDownCursor], "ns-resize" },
-                { [NSCursor crosshairCursor], "crosshair" },
-                { [NSCursor operationNotAllowedCursor], "not-allowed" },
-            };
-            size_t defCount = sizeof(defs) / sizeof(defs[0]);
-            for (size_t i = 0; i < defCount && s_table_count < TR_CURSOR_TABLE_CAP; i++) {
-                uint64_t fp = 0;
-                if (!tr_cursor_fingerprint(defs[i].cursor, &fp)) continue;
-                BOOL dup = NO;
-                for (size_t j = 0; j < s_table_count; j++) {
-                    if (s_table[j].hash == fp) { dup = YES; break; }
+            // Core public AppKit cursors
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor arrowCursor], "default");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor IBeamCursor], "text");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor IBeamCursorForVerticalLayout], "vertical-text");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor pointingHandCursor], "pointer");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor openHandCursor], "grab");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor closedHandCursor], "grabbing");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor crosshairCursor], "crosshair");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor operationNotAllowedCursor], "not-allowed");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor contextualMenuCursor], "context-menu");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor dragCopyCursor], "copy");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor dragLinkCursor], "alias");
+
+            // Splitter / divider cursors (legacy + macOS 15+)
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "columnResizeCursor", "col-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "rowResizeCursor", "row-resize");
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor resizeLeftRightCursor], "col-resize");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor resizeLeftCursor], "w-resize");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor resizeRightCursor], "e-resize");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor resizeUpDownCursor], "row-resize");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor resizeUpCursor], "n-resize");
+            tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor resizeDownCursor], "s-resize");
+#pragma clang diagnostic pop
+
+            // Window edge & corner resize cursors (macOS 15+ public API)
+            if (@available(macOS 15.0, *)) {
+                tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsAll], "col-resize");
+                tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsLeft], "w-resize");
+                tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor columnResizeCursorInDirections:NSHorizontalDirectionsRight], "e-resize");
+                tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor rowResizeCursorInDirections:NSVerticalDirectionsAll], "row-resize");
+                tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor rowResizeCursorInDirections:NSVerticalDirectionsUp], "n-resize");
+                tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor rowResizeCursorInDirections:NSVerticalDirectionsDown], "s-resize");
+
+                struct {
+                    NSCursorFrameResizePosition pos;
+                    const char *shape;
+                } frameDefs[] = {
+                    { NSCursorFrameResizePositionLeft,        "ew-resize" },
+                    { NSCursorFrameResizePositionRight,       "ew-resize" },
+                    { NSCursorFrameResizePositionTop,         "ns-resize" },
+                    { NSCursorFrameResizePositionBottom,      "ns-resize" },
+                    { NSCursorFrameResizePositionTopLeft,     "nwse-resize" },
+                    { NSCursorFrameResizePositionBottomRight, "nwse-resize" },
+                    { NSCursorFrameResizePositionTopRight,    "nesw-resize" },
+                    { NSCursorFrameResizePositionBottomLeft,  "nesw-resize" },
+                };
+                NSCursorFrameResizeDirections dirs[] = {
+                    NSCursorFrameResizeDirectionsAll,
+                    NSCursorFrameResizeDirectionsInward,
+                    NSCursorFrameResizeDirectionsOutward,
+                };
+                for (size_t i = 0; i < sizeof(frameDefs) / sizeof(frameDefs[0]); i++) {
+                    for (size_t d = 0; d < sizeof(dirs) / sizeof(dirs[0]); d++) {
+                        NSCursor *fc = [NSCursor frameResizeCursorFromPosition:frameDefs[i].pos inDirections:dirs[d]];
+                        tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, fc, frameDefs[i].shape);
+                    }
                 }
-                if (!dup) {
-                    s_table[s_table_count++] = (TrCursorShapeEntry){ fp, defs[i].shape };
-                }
+                tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor zoomInCursor], "zoom-in");
+                tr_register_cursor(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, [NSCursor zoomOutCursor], "zoom-out");
             }
+
+            // AppKit system window-resize & utility selectors (covers macOS 13/14 + extra variants)
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeEastWestCursor", "ew-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeEastCursor", "e-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeWestCursor", "w-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeNorthSouthCursor", "ns-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeNorthCursor", "n-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeSouthCursor", "s-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeNorthWestSouthEastCursor", "nwse-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeNorthWestCursor", "nw-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeSouthEastCursor", "se-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeNorthEastSouthWestCursor", "nesw-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeNorthEastCursor", "ne-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_windowResizeSouthWestCursor", "sw-resize");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_moveCursor", "move");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_helpCursor", "help");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_zoomInCursor", "zoom-in");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_zoomOutCursor", "zoom-out");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_waitCursor", "wait");
+            tr_register_cursor_selector(s_table, &s_table_count, TR_CURSOR_TABLE_CAP, "_busyButClickableCursor", "progress");
         }
     });
 

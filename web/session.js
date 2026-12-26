@@ -17,8 +17,15 @@ const AUTO_RECONNECT_DELAYS = [250, 500, 1000, 2000, 3500, 5000];
 const AUTO_RECONNECT_STEADY_DELAY_MS = 5000;
 const AUTO_RECONNECT_MAX_MS = 120000;
 const ALLOWED_CURSOR_SHAPES = new Set([
-  'default', 'none', 'text', 'pointer', 'ew-resize', 'ns-resize', 'nwse-resize',
-  'nesw-resize', 'move', 'wait', 'progress', 'crosshair', 'not-allowed', 'grab', 'grabbing',
+  'default', 'none', 'text', 'vertical-text', 'pointer',
+  'ew-resize', 'ns-resize', 'nwse-resize', 'nesw-resize',
+  'e-resize', 'w-resize', 'n-resize', 's-resize',
+  'ne-resize', 'nw-resize', 'se-resize', 'sw-resize',
+  'col-resize', 'row-resize',
+  'move', 'all-scroll', 'grab', 'grabbing',
+  'zoom-in', 'zoom-out',
+  'wait', 'progress', 'crosshair', 'not-allowed',
+  'help', 'context-menu', 'copy', 'alias',
 ]);
 
 export function normalizeVolume(value, fallback = 100) {
@@ -664,13 +671,15 @@ export function initSession({
         pixelWidth: Math.max(2, Math.floor(Math.round(display.pixelWidth) / 2) * 2),
         pixelHeight: Math.max(2, Math.floor(Math.round(display.pixelHeight) / 2) * 2),
       };
+      const hostCodecsUpper = (host.codecs || []).map((c) => String(c).toUpperCase());
+      const hostHasHevc = hostCodecsUpper.includes('H265') || hostCodecsUpper.includes('HEVC');
       const effectiveCodec = hevcAutoFallback && prefs.codec === 'auto' ? 'H264' : prefs.codec;
-      const wantHdr = Boolean(prefs.hdr && display.hdr && (host.codecs || []).includes('H265') && effectiveCodec !== 'H264');
+      const wantHdr = Boolean(prefs.hdr && display.hdr && hostHasHevc && effectiveCodec !== 'H264');
       const preferHdr = wantHdr && hasMain10HEVC(localCodecs);
       const requestFps = prefs.fps;
       const offerFps = getOfferFps();
       const autoHEVC = !preferHdr && effectiveCodec === 'auto' &&
-        await supportsEfficientHEVC(host.codecs, localCodecs, streamGeometry, requestFps);
+        await supportsEfficientHEVC(hostCodecsUpper.map((c) => (c === 'HEVC' ? 'H265' : c)), localCodecs, streamGeometry, requestFps);
       const preferred = codecName(preferHdr ? 'H265' : (effectiveCodec === 'auto' ? (autoHEVC ? 'H265' : 'H264') : effectiveCodec));
       if (localCodecs.length && transceiver.setCodecPreferences) {
         transceiver.setCodecPreferences(sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr));
@@ -684,10 +693,11 @@ export function initSession({
         displayID: display.id,
         fps: requestFps,
         audio: wantAudioInitial,
-        showCursor: false,
+        showCursor: !touchViewer && prefs.cursorMode === 'baked',
         clientId: getClientId(),
       };
-      if (prefs.dataSaver) request.maxBitrateMbps = 3;
+      if (prefs.maxBitrateMbps > 0) request.maxBitrateMbps = prefs.maxBitrateMbps;
+      else if (prefs.dataSaver) request.maxBitrateMbps = 3;
       if (prefs.codec !== 'auto') request.codec = prefs.codec;
       if (preferHdr) {
         request.hdr = true;

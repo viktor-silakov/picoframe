@@ -210,29 +210,30 @@
           </svg>
           <span class="btnLabel" data-i18n="toolbar.stream">Stream</span>
         </button>
-        <button id="sound" aria-pressed="true">
-          <svg class="icon icon-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M8 3.25 4.75 6H2.5v4h2.25L8 12.75V3.25Z" />
-            <path d="m11 6 3 4m0-4-3 4" />
-          </svg>
-          <svg class="icon icon-on" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M8 3.25 4.75 6H2.5v4h2.25L8 12.75V3.25Z" />
-            <path d="M10.75 5.75a3.2 3.2 0 0 1 0 4.5M12.75 4a5.7 5.7 0 0 1 0 8" />
-          </svg>
-          <span class="btnLabel" data-i18n="toolbar.sound">Sound</span>
-        </button>
-        <div class="volumeControl">
-          <input
-            id="volumeSlider"
-            type="range"
-            min="0"
-            max="100"
-            step="1"
-            value="100"
-            aria-label="Volume"
-            data-i18n-aria="toolbar.volumeAria"
-          />
-          <span id="volumeValue" aria-hidden="true">100%</span>
+        <div id="audioControl" class="audioControl">
+          <button id="sound" class="iconOnly" aria-pressed="true" aria-label="Mute" title="Mute">
+            <svg class="icon icon-off" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 3.25 4.75 6H2.5v4h2.25L8 12.75V3.25Z" />
+              <path d="m11 6 3 4m0-4-3 4" />
+            </svg>
+            <svg class="icon icon-on" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M8 3.25 4.75 6H2.5v4h2.25L8 12.75V3.25Z" />
+              <path d="M10.75 5.75a3.2 3.2 0 0 1 0 4.5M12.75 4a5.7 5.7 0 0 1 0 8" />
+            </svg>
+          </button>
+          <div class="volumeControl">
+            <input
+              id="volumeSlider"
+              type="range"
+              min="0"
+              max="100"
+              step="1"
+              value="100"
+              aria-label="Volume"
+              data-i18n-aria="toolbar.volumeAria"
+            />
+            <span id="volumeValue" aria-hidden="true">100%</span>
+          </div>
         </div>
         <button id="mouseButton" class="touch-only" aria-pressed="false" aria-label="Toggle mouse buttons" data-i18n-aria="toolbar.mouseAria">
           <svg class="icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
