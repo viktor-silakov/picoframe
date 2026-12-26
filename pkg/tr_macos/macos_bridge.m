@@ -14,10 +14,12 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <WebKit/WebKit.h>
 #include <dlfcn.h>
+#include <limits.h>
 #include <math.h>
 #include <os/lock.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -1713,6 +1715,19 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
 }
 @end
 
+static BOOL tr_viewer_is_local_main_frame(WKScriptMessage *message) {
+    if (!message || !message.frameInfo || !message.frameInfo.isMainFrame) {
+        return NO;
+    }
+    NSString *host = message.frameInfo.securityOrigin.host;
+    if (!host) {
+        return NO;
+    }
+    return [host isEqualToString:@"127.0.0.1"]
+        || [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame
+        || [host isEqualToString:@"::1"];
+}
+
 @interface TrAudioPrefsHandler : NSObject <WKScriptMessageHandler>
 @property(nonatomic, copy, readonly) NSString *enabledKey;
 @property(nonatomic, copy, readonly) NSString *volumeKey;
@@ -1732,14 +1747,7 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
-    if (!message || !message.frameInfo || !message.frameInfo.isMainFrame) {
-        return;
-    }
-    NSString *host = message.frameInfo.securityOrigin.host;
-    if (!host
-        || (![host isEqualToString:@"127.0.0.1"]
-            && [host caseInsensitiveCompare:@"localhost"] != NSOrderedSame
-            && ![host isEqualToString:@"::1"])) {
+    if (!tr_viewer_is_local_main_frame(message)) {
         return;
     }
     if (![message.body isKindOfClass:[NSDictionary class]]) {
@@ -1764,6 +1772,103 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
 }
 @end
 
+static long tr_diag_long(NSDictionary *dict, NSString *key, long fallback) {
+    id val = dict[key];
+    if (![val isKindOfClass:[NSNumber class]]) return fallback;
+    double d = [(NSNumber *)val doubleValue];
+    if (!isfinite(d)) return fallback;
+    if (d >= (double)LONG_MAX) return LONG_MAX;
+    if (d <= (double)LONG_MIN) return LONG_MIN;
+    return (long)llround(d);
+}
+
+static int tr_diag_bool(NSDictionary *dict, NSString *key) {
+    id val = dict[key];
+    if ([val isKindOfClass:[NSNumber class]]) {
+        return [(NSNumber *)val boolValue] ? 1 : 0;
+    }
+    return 0;
+}
+
+static void tr_diag_copy_token(NSDictionary *dict, NSString *key, char *out, size_t cap, const char *fallback) {
+    if (!out || cap == 0) return;
+    id val = dict[key];
+    if (![val isKindOfClass:[NSString class]]) {
+        snprintf(out, cap, "%s", fallback);
+        return;
+    }
+    NSString *s = (NSString *)val;
+    size_t j = 0;
+    for (NSUInteger i = 0; i < s.length && j + 1 < cap; i++) {
+        unichar c = [s characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+            || (c >= '0' && c <= '9') || c == '-' || c == '_') {
+            out[j++] = (char)c;
+        }
+    }
+    if (j == 0) {
+        snprintf(out, cap, "%s", fallback);
+    } else {
+        out[j] = '\0';
+    }
+}
+
+static void tr_diag_copy_err(NSDictionary *dict, NSString *key, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    out[0] = '\0';
+    id val = dict[key];
+    if (![val isKindOfClass:[NSString class]]) return;
+    NSString *s = (NSString *)val;
+    size_t maxChars = cap - 1;
+    if (maxChars > 120) maxChars = 120;
+    size_t j = 0;
+    for (NSUInteger i = 0; i < s.length && j < maxChars; i++) {
+        unichar c = [s characterAtIndex:i];
+        if (c >= 0x20 && c <= 0x7E) {
+            out[j++] = (c == '"') ? '\'' : (char)c;
+        } else if (c == '\n' || c == '\r' || c == '\t') {
+            if (j > 0 && out[j - 1] != ' ') out[j++] = ' ';
+        }
+    }
+    out[j] = '\0';
+}
+
+@interface TrViewerDiagHandler : NSObject <WKScriptMessageHandler>
+@end
+
+@implementation TrViewerDiagHandler
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    if (!tr_viewer_is_local_main_frame(message)) {
+        return;
+    }
+    if (![message.body isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSDictionary *dict = (NSDictionary *)message.body;
+    long w = tr_diag_long(dict, @"w", 0);
+    long h = tr_diag_long(dict, @"h", 0);
+    long ready = tr_diag_long(dict, @"ready", 0);
+    int paused = tr_diag_bool(dict, @"paused");
+    int muted = tr_diag_bool(dict, @"muted");
+    long decoded = tr_diag_long(dict, @"decoded", -1);
+    long pkts = tr_diag_long(dict, @"pkts", -1);
+    int overlayHidden = tr_diag_bool(dict, @"overlayHidden");
+    char iceBuf[32];
+    char connBuf[32];
+    char errBuf[121];
+    tr_diag_copy_token(dict, @"ice", iceBuf, sizeof(iceBuf), "none");
+    tr_diag_copy_token(dict, @"conn", connBuf, sizeof(connBuf), "none");
+    tr_diag_copy_err(dict, @"err", errBuf, sizeof(errBuf));
+    fprintf(
+        stderr,
+        "[viewer-diag] w=%ld h=%ld ready=%ld paused=%d muted=%d decoded=%ld pkts=%ld ice=%s conn=%s overlayHidden=%d err=\"%s\"\n",
+        w, h, ready, paused, muted, decoded, pkts, iceBuf, connBuf, overlayHidden, errBuf
+    );
+}
+@end
+
 static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
     NSString *trimmed = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!trimmed || trimmed.length == 0) {
@@ -1784,18 +1889,41 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
     return sanitized.length > 0 ? sanitized : @"TailRemote";
 }
 
-@interface TrViewerDelegate : NSObject <NSWindowDelegate>
+@interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate>
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, weak) WKWebView *webView;
 - (void)quitViewer:(id)sender;
 @end
 
 @implementation TrViewerDelegate
+- (void)webView:(WKWebView *)webView
+didFailNavigation:(WKNavigation *)navigation
+      withError:(NSError *)error {
+    (void)webView;
+    (void)navigation;
+    fprintf(stderr, "[viewer-diag] nav_error code=%ld\n", (long)(error ? error.code : -1));
+}
+
+- (void)webView:(WKWebView *)webView
+didFailProvisionalNavigation:(WKNavigation *)navigation
+      withError:(NSError *)error {
+    (void)webView;
+    (void)navigation;
+    fprintf(stderr, "[viewer-diag] nav_error code=%ld\n", (long)(error ? error.code : -1));
+}
+
+- (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
+    (void)webView;
+    fprintf(stderr, "[viewer-diag] nav_error code=%ld\n", (long)-1);
+}
+
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
     WKWebView *webView = self.webView;
     if (webView) {
+        webView.navigationDelegate = nil;
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeAudio"];
+        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeDiag"];
     }
     [NSApp stop:nil];
     NSEvent *wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
@@ -1910,6 +2038,9 @@ int32_t tr_mac_open_viewer(
             [[TrAudioPrefsHandler alloc] initWithEnabledKey:enabledKey volumeKey:volumeKey];
         [cfg.userContentController addScriptMessageHandler:audioHandler name:@"picoframeAudio"];
 
+        TrViewerDiagHandler *diagHandler = [[TrViewerDiagHandler alloc] init];
+        [cfg.userContentController addScriptMessageHandler:diagHandler name:@"picoframeDiag"];
+
         NSString *audioScriptSrc = [NSString stringWithFormat:
             @"window.__picoframeNativeAudio = {\n"
             @"  initial: { audio: %@, volume: %ld },\n"
@@ -1931,6 +2062,121 @@ int32_t tr_mac_open_viewer(
                                    injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                 forMainFrameOnly:YES];
         [cfg.userContentController addUserScript:audioScript];
+
+        NSString *diagScriptSrc =
+            @"(function(){\n"
+            @"  var latestPc = null, lastErr = '', done = false, timer = null, obs = null, vid = null;\n"
+            @"  var startedAt = Date.now();\n"
+            @"  function cleanErr(v){\n"
+            @"    var s = String(v || '');\n"
+            @"    s = s.replace(/[a-z][a-z0-9+.-]*:\\/\\/\\S+/gi, '[url]');\n"
+            @"    s = s.replace(/\\b\\d{1,3}(?:\\.\\d{1,3}){3}\\b/g, '[ip]');\n"
+            @"    s = s.replace(/([?&](?:token|key|secret|auth|session|sid|sessionId)=)[^&\\s]+/gi, '$1[redacted]');\n"
+            @"    return s.replace(/[\\r\\n\\t]+/g, ' ').slice(0, 120);\n"
+            @"  }\n"
+            @"  var OrigPC = window.RTCPeerConnection;\n"
+            @"  if (typeof OrigPC === 'function') {\n"
+            @"    var WrappedPC = function(cfg, opts) {\n"
+            @"      var pc = arguments.length > 1 ? new OrigPC(cfg, opts) : new OrigPC(cfg);\n"
+            @"      latestPc = pc;\n"
+            @"      return pc;\n"
+            @"    };\n"
+            @"    WrappedPC.prototype = OrigPC.prototype;\n"
+            @"    try { Object.setPrototypeOf(WrappedPC, OrigPC); } catch (_) {}\n"
+            @"    try { if (typeof OrigPC.generateCertificate === 'function') WrappedPC.generateCertificate = OrigPC.generateCertificate.bind(OrigPC); } catch (_) {}\n"
+            @"    window.RTCPeerConnection = WrappedPC;\n"
+            @"  }\n"
+            @"  window.addEventListener('error', function(e) {\n"
+            @"    try { lastErr = cleanErr((e && e.message) || (e && e.error && e.error.message) || 'error'); } catch (_) {}\n"
+            @"  });\n"
+            @"  window.addEventListener('unhandledrejection', function(e) {\n"
+            @"    try {\n"
+            @"      var r = e && e.reason;\n"
+            @"      lastErr = cleanErr((r && typeof r === 'object' && 'message' in r) ? r.message : (r || 'rejection'));\n"
+            @"    } catch (_) {}\n"
+            @"  });\n"
+            @"  var evs = ['resize', 'loadeddata', 'playing', 'canplay'];\n"
+            @"  function cleanup() {\n"
+            @"    if (timer) { clearInterval(timer); timer = null; }\n"
+            @"    if (obs) { obs.disconnect(); obs = null; }\n"
+            @"    if (vid) { for (var i = 0; i < evs.length; i++) vid.removeEventListener(evs[i], onReadyCheck); }\n"
+            @"  }\n"
+            @"  function sendSnap(decoded, pkts) {\n"
+            @"    try {\n"
+            @"      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeDiag;\n"
+            @"      if (!h) return;\n"
+            @"      var v = document.getElementById('screen');\n"
+            @"      var c = document.getElementById('connection');\n"
+            @"      h.postMessage({\n"
+            @"        w: v ? (v.videoWidth || 0) : 0,\n"
+            @"        h: v ? (v.videoHeight || 0) : 0,\n"
+            @"        ready: v ? (v.readyState || 0) : 0,\n"
+            @"        paused: v ? !!v.paused : true,\n"
+            @"        muted: v ? !!v.muted : true,\n"
+            @"        decoded: decoded,\n"
+            @"        pkts: pkts,\n"
+            @"        ice: latestPc ? String(latestPc.iceConnectionState || 'none') : 'none',\n"
+            @"        conn: latestPc ? String(latestPc.connectionState || 'none') : 'none',\n"
+            @"        overlayHidden: c ? !!c.hidden : false,\n"
+            @"        err: lastErr\n"
+            @"      });\n"
+            @"    } catch (_) {}\n"
+            @"  }\n"
+            @"  function postSnap(isFinal) {\n"
+            @"    if (done) return;\n"
+            @"    if (isFinal) { done = true; cleanup(); }\n"
+            @"    var pc = latestPc;\n"
+            @"    if (pc && typeof pc.getStats === 'function' && pc.connectionState !== 'closed') {\n"
+            @"      pc.getStats().then(function(stats) {\n"
+            @"        var decoded = -1, pkts = -1;\n"
+            @"        if (stats && typeof stats.forEach === 'function') {\n"
+            @"          stats.forEach(function(r) {\n"
+            @"            if (r && r.type === 'inbound-rtp' && (r.kind === 'video' || r.mediaType === 'video')) {\n"
+            @"              if (typeof r.framesDecoded === 'number') decoded = r.framesDecoded;\n"
+            @"              if (typeof r.packetsReceived === 'number') pkts = r.packetsReceived;\n"
+            @"            }\n"
+            @"          });\n"
+            @"        }\n"
+            @"        sendSnap(decoded, pkts);\n"
+            @"      }).catch(function() { sendSnap(-1, -1); });\n"
+            @"    } else {\n"
+            @"      sendSnap(-1, -1);\n"
+            @"    }\n"
+            @"  }\n"
+            @"  function onReadyCheck() {\n"
+            @"    if (done) return;\n"
+            @"    var v = document.getElementById('screen');\n"
+            @"    var c = document.getElementById('connection');\n"
+            @"    if (v && v.videoWidth > 0 && c && c.hidden) postSnap(true);\n"
+            @"  }\n"
+            @"  function attachObservers() {\n"
+            @"    if (done) return;\n"
+            @"    vid = document.getElementById('screen');\n"
+            @"    var c = document.getElementById('connection');\n"
+            @"    if (vid) { for (var i = 0; i < evs.length; i++) vid.addEventListener(evs[i], onReadyCheck); }\n"
+            @"    if (c && typeof MutationObserver === 'function') {\n"
+            @"      obs = new MutationObserver(onReadyCheck);\n"
+            @"      obs.observe(c, { attributes: true, attributeFilter: ['hidden'] });\n"
+            @"    }\n"
+            @"    onReadyCheck();\n"
+            @"  }\n"
+            @"  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', attachObservers, { once: true });\n"
+            @"  else attachObservers();\n"
+            @"  timer = setInterval(function() {\n"
+            @"    if (done) { cleanup(); return; }\n"
+            @"    if (Date.now() - startedAt > 12500) { done = true; cleanup(); return; }\n"
+            @"    var v = document.getElementById('screen');\n"
+            @"    var c = document.getElementById('connection');\n"
+            @"    var hidden = c ? !!c.hidden : false;\n"
+            @"    if (v && v.videoWidth > 0 && hidden) { postSnap(true); return; }\n"
+            @"    if (!hidden) postSnap(false);\n"
+            @"  }, 2000);\n"
+            @"})();";
+        WKUserScript *diagScript =
+            [[WKUserScript alloc] initWithSource:diagScriptSrc
+                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                forMainFrameOnly:YES];
+        [cfg.userContentController addUserScript:diagScript];
 
         NSRect frame = NSMakeRect(0.0, 0.0, 1280.0, 820.0);
         NSWindowStyleMask style = NSWindowStyleMaskTitled
@@ -1961,6 +2207,7 @@ int32_t tr_mac_open_viewer(
         TrViewerWebView *webView = [[TrViewerWebView alloc] initWithFrame:win.contentView.bounds
                                                             configuration:cfg];
         delegate.webView = webView;
+        webView.navigationDelegate = delegate;
         webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         if (@available(macOS 12.0, *)) {
             webView.underPageBackgroundColor = bg;
@@ -1968,14 +2215,17 @@ int32_t tr_mac_open_viewer(
         [win setContentView:webView];
         [win makeFirstResponder:webView];
 
+        [win makeKeyAndOrderFront:nil];
+        [app activateIgnoringOtherApps:YES];
+
         NSURLRequest *req = [NSURLRequest requestWithURL:url];
         [webView loadRequest:req];
 
-        [win makeKeyAndOrderFront:nil];
-        [app activateIgnoringOtherApps:YES];
         [app run];
 
+        webView.navigationDelegate = nil;
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeAudio"];
+        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeDiag"];
         [win setDelegate:nil];
         [app setMainMenu:nil];
         return 0;

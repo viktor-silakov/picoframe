@@ -101,6 +101,21 @@ export function initSession({
   const readSessionVideoDiag = (pc) => readInboundVideoDiag(pc, recordRtcStats);
 
   const clearConnectOverlay = () => clearTimeout(connectOverlayTimer);
+  const revealFirstFrame = () => {
+    if (ov()?.hostUpdating) return;
+    if (current?.isInputHealthy()) clearAutoReconnect(true);
+    const updatedVersion = ov()?.completedUpdateVersion ?? null;
+    if (updatedVersion !== null) {
+      getTransfer().showToast(t('update.completedToast', { version: updatedVersion }), 5000);
+      ov()?.clearCompletedUpdateVersion();
+    }
+    clearTimeout(connectOverlayTimer);
+    ov()?.clearSlowConnect();
+    $('connection').hidden = true;
+    refreshSound();
+    if (!panel.open) stage.focus({ preventScroll: true });
+    onFirstFrame();
+  };
   const setSuppressAutoReconnect = (value) => { suppressAutoReconnect = value; };
   const resetStartupRecovery = () => {
     startupRecoveryAttempts = 0;
@@ -174,6 +189,7 @@ export function initSession({
     session.stopInputRecovery?.();
     session.stopJb?.();
     session.stopPresentationWatchdog?.();
+    session.stopFirstFrameListeners?.();
     clearFirstFrameWatchdog(session, false);
     session.sendInput?.cancelPending?.();
     if (session === current) {
@@ -346,17 +362,45 @@ export function initSession({
         const acknowledge = () => session.sendRaw('video-ready');
         if (channel.readyState === 'open') acknowledge();
         else channel.addEventListener('open', acknowledge, { once: true });
+        revealFirstFrame();
       };
+      const firstFrameEvents = ['loadeddata', 'loadedmetadata', 'resize', 'playing', 'canplay'];
+      let checkFirstFrame = () => false;
+      const removeFirstFrameListeners = () => {
+        for (const ev of firstFrameEvents) {
+          video.removeEventListener(ev, checkFirstFrame);
+        }
+      };
+      checkFirstFrame = () => {
+        if (current !== session || video.srcObject !== stream || !(video.videoWidth > 0) || video.paused) return false;
+        clearTimeout(connectOverlayTimer);
+        const startBtn = $('startVideoButton');
+        if (startBtn) {
+          startBtn.hidden = true;
+          startBtn.onclick = null;
+        }
+        removeFirstFrameListeners();
+        markFirstFrameReady();
+        return true;
+      };
+      session.stopFirstFrameListeners = removeFirstFrameListeners;
+      for (const ev of firstFrameEvents) {
+        video.addEventListener(ev, checkFirstFrame);
+      }
       session.onFirstFrame = () => {
-        if (video.srcObject === stream && video.videoWidth > 0) markFirstFrameReady();
+        checkFirstFrame();
       };
       const scheduleFirstFrameWatchdog = () => {
         if (firstFrameReady || session.firstFrameTimer || current !== session ||
             document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+        if (checkFirstFrame()) {
+          ensureVideoPlaying();
+          return;
+        }
         session.firstFrameTimer = setTimeout(async () => {
           session.firstFrameTimer = null;
           if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
-          if (isStreamReady()) {
+          if (checkFirstFrame() || isStreamReady()) {
             markFirstFrameReady();
             ensureVideoPlaying();
             return;
@@ -375,7 +419,7 @@ export function initSession({
           session.firstFrameTimer = setTimeout(async () => {
             session.firstFrameTimer = null;
             if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
-            if (isStreamReady()) {
+            if (checkFirstFrame() || isStreamReady()) {
               markFirstFrameReady();
               ensureVideoPlaying();
               return;
@@ -438,12 +482,6 @@ export function initSession({
         }, 1500);
       };
       session.armFirstFrameWatchdog = scheduleFirstFrameWatchdog;
-      video.onloadeddata = () => {
-        if (current !== session || video.srcObject !== stream || !video.videoWidth) return;
-        clearTimeout(connectOverlayTimer);
-        video.onloadeddata = null;
-        markFirstFrameReady();
-      };
       let autoplayBlocked = false;
       const syncVideoAudioState = () => {
         const p = getPrefs();
@@ -453,16 +491,58 @@ export function initSession({
         video.muted = autoplayBlocked || !enabled || vol === 0;
         return { enabled, vol };
       };
+      const showStartVideoFallback = () => {
+        if (current !== session || firstFrameReady) return;
+        const startBtn = $('startVideoButton');
+        if (!startBtn) return;
+        startBtn.hidden = false;
+        const titleEl = $('connectionTitle');
+        if (titleEl) titleEl.textContent = 'Click to start video';
+        startBtn.onclick = () => {
+          if (current !== session || video.srcObject !== stream) return;
+          autoplayBlocked = false;
+          syncVideoAudioState();
+          refreshSound();
+          video.play().then(() => {
+            if (current === session) {
+              startBtn.hidden = true;
+              checkFirstFrame();
+            }
+          }).catch(() => {
+            if (current !== session) return;
+            autoplayBlocked = true;
+            video.muted = true;
+            refreshSound();
+            video.play().then(() => {
+              if (current === session) {
+                startBtn.hidden = true;
+                checkFirstFrame();
+              }
+            }).catch(() => {});
+          });
+        };
+      };
       const ensureVideoPlaying = () => {
         if (current !== session || video.srcObject !== stream) return;
         syncVideoAudioState();
         refreshSound();
-        video.play().catch(() => {
-          if (current === session && !video.muted) {
+        video.play().then(() => {
+          if (current === session) checkFirstFrame();
+        }).catch((err) => {
+          if (current !== session) return;
+          if (!video.muted) {
             autoplayBlocked = true;
             video.muted = true;
             refreshSound();
-            video.play().catch(() => {});
+            video.play().then(() => {
+              if (current === session) checkFirstFrame();
+            }).catch((err2) => {
+              if (current === session && (err2?.name === 'NotAllowedError' || err?.name === 'NotAllowedError')) {
+                showStartVideoFallback();
+              }
+            });
+          } else if (err?.name === 'NotAllowedError') {
+            showStartVideoFallback();
           }
         });
       };
@@ -516,6 +596,7 @@ export function initSession({
           jb.setReceiver(receiver);
           video.srcObject = stream;
           ensureVideoPlaying();
+          if (video.videoWidth > 0) checkFirstFrame();
           track.onunmute = () => {
             if (current === session && video.paused) ensureVideoPlaying();
           };
@@ -693,21 +774,10 @@ export function initSession({
         if (!video.paused) pauseResumeAttempts = 0;
       }, 2000);
     }
-    if (ov()?.hostUpdating) return;
+    if (ov()?.hostUpdating || video.paused || !(video.videoWidth > 0)) return;
     current?.onFirstFrame?.();
     current?.onPresentationPlaying?.();
-    if (current?.isInputHealthy()) clearAutoReconnect(true);
-    const updatedVersion = ov()?.completedUpdateVersion ?? null;
-    if (updatedVersion !== null) {
-      getTransfer().showToast(t('update.completedToast', { version: updatedVersion }), 5000);
-      ov()?.clearCompletedUpdateVersion();
-    }
-    clearTimeout(connectOverlayTimer);
-    ov()?.clearSlowConnect();
-    $('connection').hidden = true;
-    refreshSound();
-    if (!panel.open) stage.focus({ preventScroll: true });
-    onFirstFrame();
+    revealFirstFrame();
   };
 
   const recoverConnection = (event) => {

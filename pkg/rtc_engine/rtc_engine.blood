@@ -183,6 +183,7 @@ priv fn send_tcp_framed(mut sess: RtcSession, fd: std.os.Fd, data: [u8]) -> bool
         tail.push_bytes(data[first_sent - 2..data.len()])
     }
     let off: u64 = 0
+    let spins: u32 = 0
     while off < tail.len() {
         match (try std.sys.Net.send_from(fd, tail, off)) {
             .Ok(n) => {
@@ -190,9 +191,14 @@ priv fn send_tcp_framed(mut sess: RtcSession, fd: std.os.Fd, data: [u8]) -> bool
                     return false
                 }
                 off = off + n
+                spins = 0
             }
             .Err(e) => {
                 if e.kind is .WouldBlock {
+                    spins = spins + 1
+                    if spins > 64 {
+                        return false
+                    }
                     continue
                 }
                 return false
@@ -204,11 +210,11 @@ priv fn send_tcp_framed(mut sess: RtcSession, fd: std.os.Fd, data: [u8]) -> bool
     true
 }
 
-priv fn send_udp(mut sess: RtcSession, addr: std.sys.SocketAddr, data: [u8]) -> bool needs { std.sys.Net } {
+priv fn send_packet_on(mut sess: RtcSession, addr: std.sys.SocketAddr, data: [u8], via_tcp: bool) -> bool needs { std.sys.Net } {
     if data.len() == 0 {
         return true
     }
-    if sess.use_tcp_transport {
+    if via_tcp {
         match sess.tcp_conn {
             .Some(fd) => return send_tcp_framed(mut sess, fd, data),
             .None => return false,
@@ -222,6 +228,10 @@ priv fn send_udp(mut sess: RtcSession, addr: std.sys.SocketAddr, data: [u8]) -> 
         }
         .Err(_) => false,
     }
+}
+
+priv fn send_udp(mut sess: RtcSession, addr: std.sys.SocketAddr, data: [u8]) -> bool needs { std.sys.Net } {
+    send_packet_on(mut sess, addr, data, sess.use_tcp_transport)
 }
 
 priv fn sctp_assoc_new() -> SctpAssoc needs { CryptoSys } {
@@ -398,9 +408,11 @@ priv fn handle_stun_packet(
         return ()
     }
 
-    sess.peer_addr = .Some(src_addr)
+    if !sess.stats.ice_nominated || req.use_candidate {
+        sess.peer_addr = .Some(src_addr)
+        sess.use_tcp_transport = from_tcp
+    }
     sess.stats.ice_nominated = true
-    sess.use_tcp_transport = from_tcp
 
     let tx_id: [u8] = pkt[req.tx_off..req.tx_off + STUN_TX_ID_LEN]
     let mapped: PeerAddr = socket_addr_to_peer_addr(src_addr)
@@ -423,7 +435,7 @@ priv fn handle_stun_packet(
         }
     }
 
-    let _ = send_udp(mut sess, src_addr, resp_unsigned.view_of())
+    let _ = send_packet_on(mut sess, src_addr, resp_unsigned.view_of(), from_tcp)
 }
 
 // ---- SCTP over DTLS handling ----
@@ -677,8 +689,15 @@ priv fn handle_dtls_packet(
     mut sess: RtcSession,
     pkt: [u8],
     src_addr: std.sys.SocketAddr,
+    from_tcp: bool,
     mut out_payloads: Vec<Vec<u8>>,
 ) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
+    if !sess.dtls.established {
+        sess.use_tcp_transport = from_tcp
+        if !from_tcp {
+            sess.peer_addr = .Some(src_addr)
+        }
+    }
     let reply_addr: std.sys.SocketAddr = match sess.peer_addr {
         .Some(pa) => pa,
         .None => src_addr,
@@ -700,7 +719,7 @@ priv fn handle_dtls_packet(
 
     let i: u64 = 0
     while i < dgrams.len() {
-        let _ = send_udp(mut sess, reply_addr, dgrams[i].view_of())
+        let _ = send_packet_on(mut sess, reply_addr, dgrams[i].view_of(), from_tcp)
         i = i + 1
     }
 
@@ -1019,7 +1038,7 @@ priv fn dispatch_packet(
             handle_stun_packet(mut sess, pkt, src_addr, from_tcp)
         }
         .Dtls => {
-            handle_dtls_packet(mut sess, pkt, src_addr, mut out_payloads)
+            handle_dtls_packet(mut sess, pkt, src_addr, from_tcp, mut out_payloads)
         }
         .Rtcp => {
             handle_rtcp_packet(mut sess, pkt)

@@ -548,8 +548,8 @@ pub fn build_status_json(
     jb.arr_end()
     write_displays_array(mut jb, displays, empty_v)
     jb.kv_arr_begin("codecs")
-    jb.put_str("h264")
-    jb.put_str("hevc")
+    jb.put_str("H264")
+    jb.put_str("HEVC")
     jb.arr_end()
     jb.kv_bool("localSettings", false)
     jb.obj_end()
@@ -593,8 +593,8 @@ priv fn build_state_status_json(
     jb.arr_end()
     write_displays_array(mut jb, displays, state.virtual_displays.view_of())
     jb.kv_arr_begin("codecs")
-    jb.put_str("h264")
-    jb.put_str("hevc")
+    jb.put_str("H264")
+    jb.put_str("HEVC")
     jb.arr_end()
     jb.kv_bool("localSettings", !is_direct)
     jb.kv_obj_begin("direct")
@@ -1201,12 +1201,16 @@ priv fn poll_tcp_media_accept(mut state: HostState) needs { std.sys.Net } {
                         }
                         match find_newest_session_index(state.sessions) {
                             .Some(idx) => {
-                                match (try Vec.swap_remove(mut state.sessions, idx)) {
-                                    .Ok(sess) => {
-                                        rtc_session_attach_tcp(mut sess.rtc, move cfd)
-                                        state.sessions.push_linear(move sess)
+                                if state.sessions[idx].rtc.dtls.established && state.sessions[idx].rtc.use_tcp_transport && state.sessions[idx].rtc.tcp_conn.is_some() {
+                                    std.sys.Net.close_quiet(move cfd)
+                                } else {
+                                    match (try Vec.swap_remove(mut state.sessions, idx)) {
+                                        .Ok(sess) => {
+                                            rtc_session_attach_tcp(mut sess.rtc, move cfd)
+                                            state.sessions.push_linear(move sess)
+                                        }
+                                        .Err(_) => std.sys.Net.close_quiet(move cfd),
                                     }
-                                    .Err(_) => std.sys.Net.close_quiet(move cfd),
                                 }
                             }
                             .None => std.sys.Net.close_quiet(move cfd),

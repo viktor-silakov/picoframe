@@ -163,6 +163,20 @@ test "build_status_json and build_device_json produce valid JSON with display me
     assert t_field_bool(status_val, "screenRecording")
     assert !t_field_bool(status_val, "accessibility")
     assert t_field_i64(status_val, "connections") == 2i64
+    match status_val.get_view("codecs") {
+        .Some(codecs_arr) => {
+            assert codecs_arr.len() == 2u64
+            match codecs_arr.at_view(0u64) {
+                .Some(c0) => assert c0.as_str("") == "H264",
+                .None => assert false,
+            }
+            match codecs_arr.at_view(1u64) {
+                .Some(c1) => assert c1.as_str("") == "HEVC",
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
     match status_val.get_view("displays") {
         .Some(disp_arr) => {
             assert disp_arr.len() == 1u64
