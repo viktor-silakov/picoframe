@@ -540,6 +540,10 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       enqueue(() => onRemoteClipboardAction());
     }
     event.preventDefault();
+    if (code === 'CapsLock') {
+      triggerCapsLockTap();
+      return;
+    }
     let wireCode;
     if (down) {
       held.add(code);
@@ -575,6 +579,20 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       else stage.focus?.({ preventScroll: true });
     }
     hardwareKey(event);
+  }
+  let lastCapsLockTapAt = 0;
+  function triggerCapsLockTap() {
+    const now = performance.now();
+    if (now - lastCapsLockTapAt < 180) return;
+    lastCapsLockTapAt = now;
+    keyTap('CapsLock', false);
+  }
+  if (typeof window !== 'undefined') {
+    window.__picoframeCapsLockTap = () => {
+      if (connectionEl && !connectionEl.hidden) return;
+      if (panelEl?.open) return;
+      triggerCapsLockTap();
+    };
   }
   stage.addEventListener('keydown', hardwareKey);
   stage.addEventListener('keyup', hardwareKey);
