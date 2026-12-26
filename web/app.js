@@ -169,6 +169,113 @@ function startViewer() {
     }
   }
 
+  const effectiveAudio = (p = prefs) => Boolean(p?.audio) && normalizeVolume(p?.volume, DEFAULTS.volume) > 0;
+
+  let audioSyncInFlight = false;
+  let audioSyncInFlightTarget = null;
+  let audioSyncPending = null;
+
+  async function syncHostAudio(wantEnabled, reason, { fromSoundToggle = false } = {}) {
+    const desired = Boolean(wantEnabled);
+    const isSoundToggle = Boolean(fromSoundToggle || reason === 'mute' || reason === 'unmute');
+    if (audioSyncInFlight) {
+      if (audioSyncPending) {
+        audioSyncPending = {
+          wantEnabled: desired,
+          reason,
+          fromSoundToggle: audioSyncPending.wantEnabled === desired
+            ? (audioSyncPending.fromSoundToggle || isSoundToggle)
+            : isSoundToggle,
+        };
+      } else if (desired !== audioSyncInFlightTarget) {
+        audioSyncPending = { wantEnabled: desired, reason, fromSoundToggle: isSoundToggle };
+      }
+      return;
+    }
+    audioSyncInFlight = true;
+    let next = { wantEnabled: desired, reason, fromSoundToggle: isSoundToggle };
+    try {
+      while (next) {
+        const { wantEnabled: targetEnabled, reason: targetReason, fromSoundToggle: targetFromSound } = next;
+        audioSyncPending = null;
+        audioSyncInFlightTarget = targetEnabled;
+        const activeSession = getCurrent();
+        if (!activeSession?.id) {
+          next = audioSyncPending;
+          continue;
+        }
+        const lastConfirmedAudio = Boolean(activeSession.audioStreaming);
+        if (lastConfirmedAudio === targetEnabled) {
+          next = audioSyncPending;
+          continue;
+        }
+        try {
+          if (targetEnabled && !activeSession.audio) {
+            logAudioDiag('renegotiate', {
+              enabled: true,
+              volume: prefs?.volume ?? DEFAULTS.volume,
+              hasSession: Boolean(activeSession.id),
+              reason: targetReason,
+            });
+            const hasAudioTransceiver = activeSession.pc.getTransceivers?.().some(
+              (tr) => tr.receiver?.track?.kind === 'audio'
+            );
+            if (!hasAudioTransceiver) {
+              activeSession.pc.addTransceiver('audio', { direction: 'recvonly' });
+            }
+            await setAudioOffer(activeSession.pc);
+            if (getCurrent() !== activeSession || !activeSession.id) {
+              next = audioSyncPending;
+              continue;
+            }
+            const answer = await api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/audio', 'POST', {
+              sdp: activeSession.pc.localDescription.sdp,
+            });
+            if (getCurrent() !== activeSession || !activeSession.id) {
+              next = audioSyncPending;
+              continue;
+            }
+            await activeSession.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
+            activeSession.audio = true;
+            activeSession.audioStreaming = true;
+            if (getCurrent() === activeSession && effectiveAudio(prefs)) {
+              video.muted = false;
+              if (video.srcObject && video.paused) video.play().catch(() => {});
+              refreshSound();
+            }
+          } else {
+            await api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/stream', 'POST', {
+              audio: targetEnabled,
+            });
+            if (getCurrent() === activeSession) {
+              activeSession.audioStreaming = targetEnabled;
+            }
+          }
+        } catch (err) {
+          logAudioDiag('sync-error', {
+            enabled: targetEnabled,
+            volume: prefs?.volume ?? DEFAULTS.volume,
+            hasSession: Boolean(activeSession?.id),
+            reason: targetReason,
+            status: err?.status || 0,
+          });
+          if (getCurrent() === activeSession && !audioSyncPending) {
+            video.muted = !lastConfirmedAudio;
+            if (targetFromSound && prefs) {
+              prefs.audio = lastConfirmedAudio;
+              save();
+            }
+            refreshSound();
+          }
+        }
+        next = audioSyncPending;
+      }
+    } finally {
+      audioSyncInFlight = false;
+      audioSyncInFlightTarget = null;
+    }
+  }
+
   function refreshSound() {
     if (!prefs) return;
     const volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
@@ -201,12 +308,10 @@ function startViewer() {
       logAudioDiag('mute', {
         enabled: false,
         volume: prefs.volume,
-        sessionId: activeSession.id,
+        hasSession: Boolean(activeSession.id),
       });
       restoreStageFocus(sound);
-      api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/stream', 'POST', {
-        audio: false,
-      }).catch(() => {});
+      syncHostAudio(false, 'mute', { fromSoundToggle: true });
       return;
     }
     prefs.audio = true;
@@ -216,56 +321,28 @@ function startViewer() {
     video.volume = prefs.volume / 100;
     video.muted = false;
     refreshSound();
-    sound.title = t('toolbar.sound');
-    sound.disabled = true;
+    restoreStageFocus(sound);
+    logAudioDiag('unmute', {
+      enabled: true,
+      volume: prefs.volume,
+      hasSession: Boolean(activeSession.id),
+    });
     const playing = video.play().then(() => null, (error) => error);
-    try {
-      if (!activeSession.audio) {
-        logAudioDiag('renegotiate', {
-          enabled: true,
-          volume: prefs.volume,
-          sessionId: activeSession.id,
-        });
-        activeSession.pc.addTransceiver('audio', { direction: 'recvonly' });
-        await setAudioOffer(activeSession.pc);
-        const answer = await api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/audio', 'POST', {
-          sdp: activeSession.pc.localDescription.sdp,
-        });
-        if (getCurrent() !== activeSession) return;
-        await activeSession.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
-        activeSession.audio = true;
-        video.muted = false;
-      } else {
-        logAudioDiag('unmute', {
-          enabled: true,
-          volume: prefs.volume,
-          sessionId: activeSession.id,
-        });
-        await api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/stream', 'POST', {
-          audio: true,
-        });
-        if (getCurrent() !== activeSession) return;
-      }
-      const playbackError = await playing;
-      if (playbackError) throw playbackError;
-      if (getCurrent() !== activeSession) return;
-      video.muted = false;
-      refreshSound();
-    } catch (error) {
-      if (getCurrent() !== activeSession) return;
+    await syncHostAudio(true, 'unmute', { fromSoundToggle: true });
+    const playbackError = await playing;
+    if (playbackError && getCurrent() === activeSession && effectiveAudio(prefs)) {
       video.muted = true;
       prefs.audio = false;
       save();
       refreshSound();
-      sound.title = t('toolbar.unmute');
-      if (activeSession.audio) {
-        api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/stream', 'POST', {
-          audio: false,
-        }).catch(() => {});
-      }
-    } finally {
-      if (getCurrent() === activeSession) sound.disabled = false;
-      restoreStageFocus(sound);
+      logAudioDiag('sync-error', {
+        enabled: true,
+        volume: prefs.volume,
+        hasSession: Boolean(activeSession.id),
+        reason: 'playback',
+        status: 0,
+      });
+      syncHostAudio(false, 'playback-error', { fromSoundToggle: true });
     }
   };
 
@@ -283,20 +360,26 @@ function startViewer() {
       save();
       video.volume = nextVolume / 100;
       const activeSession = getCurrent();
+      const wantAudio = effectiveAudio(prefs);
       if (nextVolume === 0) {
         video.muted = true;
       } else if (prefs.audio) {
         activeSession?.clearAutoplayBlocked?.();
         video.muted = false;
         if (video.srcObject && video.paused) video.play().catch(() => {});
+      } else {
+        video.muted = true;
       }
       refreshSound();
       if (nextVolume !== prevVolume) {
         logAudioDiag('volume', {
-          enabled: Boolean(prefs.audio),
+          enabled: wantAudio,
           volume: nextVolume,
-          sessionId: activeSession?.id ?? null,
+          hasSession: Boolean(activeSession?.id),
         });
+      }
+      if (activeSession?.id && (activeSession.audioStreaming !== wantAudio || audioSyncInFlight)) {
+        syncHostAudio(wantAudio, 'volume');
       }
     });
     const finishSliderPointer = () => {
@@ -514,7 +597,7 @@ function startViewer() {
     refreshBadges();
     refreshTouchMode();
     video.volume = prefs.volume / 100;
-    video.muted = !prefs.audio || prefs.volume === 0;
+    video.muted = !effectiveAudio(prefs);
     refreshSound();
     overlay.resetWeakNetworkDetector();
     overlay.refreshHud();
@@ -525,7 +608,6 @@ function startViewer() {
       !overlay.hostUpdating &&
       prevCodec === prefs.codec &&
       prevHdrActive === Boolean(prefs.hdr && display.hdr) &&
-      !(prefs.audio && !prevSession.audio) &&
       sameOfferMaxSize(prevSession.offerMaxSize, resolveOfferMaxSize(touchViewer, display, Boolean(prefs.dataSaver)))
     ) {
       try {
@@ -550,10 +632,9 @@ function startViewer() {
         if (!isSelectionCurrent(generation) || getCurrent() !== prevSession) return;
         session.claimTab(display.id);
         prevSession.applyAudio?.();
-        if (prevSession.audio) {
-          api('/api/sessions/' + encodeURIComponent(prevSession.id) + '/stream', 'POST', {
-            audio: Boolean(prefs.audio),
-          }).catch(() => {});
+        const want = effectiveAudio(prefs);
+        if (prevSession.audioStreaming !== want || audioSyncInFlight) {
+          syncHostAudio(want, 'display-switch');
         }
         prevSession.sendRaw?.('request-keyframe');
         return;

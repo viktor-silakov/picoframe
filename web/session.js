@@ -28,13 +28,16 @@ export function normalizeVolume(value, fallback = 100) {
   return Math.max(0, Math.min(100, Math.round(n)));
 }
 
-export function logAudioDiag(event, { enabled, volume, sessionId = null } = {}) {
-  console.info('[picoframe:audio]', {
+export function logAudioDiag(event, { enabled, volume, hasSession = false, reason, status } = {}) {
+  const payload = {
     event,
     enabled: Boolean(enabled),
     volume: normalizeVolume(volume),
-    sessionId: sessionId || null,
-  });
+    hasSession: Boolean(hasSession),
+  };
+  if (reason !== undefined && reason !== null) payload.reason = reason;
+  if (status !== undefined && status !== null) payload.status = status;
+  console.info('[picoframe:audio]', payload);
 }
 
 export function initSession({
@@ -267,7 +270,7 @@ export function initSession({
       channel.binaryType = 'arraybuffer';
       let inputFailed = false;
       const mouseChannel = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
-      const wantAudioInitial = Boolean(prefs.audio);
+      const wantAudioInitial = Boolean(prefs.audio) && normalizeVolume(prefs.volume, 100) > 0;
       const session = {
         pc,
         isInputHealthy: () => !inputFailed && channel.readyState === 'open',
@@ -278,6 +281,7 @@ export function initSession({
           return true;
         },
         audio: wantAudioInitial,
+        audioStreaming: wantAudioInitial,
         id: null,
         offerMaxSize: null,
       };
@@ -620,7 +624,7 @@ export function initSession({
       logAudioDiag('reconnect-restore', {
         enabled: wantAudioInitial,
         volume: restoredVolume,
-        sessionId: session.id,
+        hasSession: Boolean(session.id),
       });
       onSessionReady?.();
       $('sound').disabled = false;
