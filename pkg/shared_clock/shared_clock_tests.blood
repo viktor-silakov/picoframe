@@ -1,0 +1,338 @@
+// Port of tests/media/media_clock_contract.c to Blood v0.0.23.
+
+@overflow(wrap)
+priv fn u32_diff_i32(a: u32, b: u32) -> i32 {
+    (a - b).to_i32()
+}
+
+@overflow(wrap)
+priv fn u32_add_wrap(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+priv fn u32_sub_wrap(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+priv fn jitter_tick_at(idx: u64) -> i32 {
+    match idx % 10 {
+        0 => 0,
+        1 => -240,
+        2 => 240,
+        3 => -180,
+        4 => 195,
+        5 => -5,
+        6 => 5,
+        7 => 120,
+        8 => -120,
+        _ => 40,
+    }
+}
+
+priv fn jitter_us_at(idx: u64) -> i64 {
+    match idx % 7 {
+        0 => 0,
+        1 => -5000,
+        2 => 5000,
+        3 => -3200,
+        4 => 4100,
+        5 => -150,
+        _ => 150,
+    }
+}
+
+test "audio clock drift-free over split and continuous buffers" {
+    let anchor: i64 = 123456789
+    let clock: MediaAudioClock = media_audio_clock_new(anchor)
+    loop (buf: u64 = 0) {
+        if buf >= 100000 {
+            break
+        }
+        let pts: i64 = tr_media_audio_take(mut clock, 512, 48000)
+        assert pts == anchor + (buf * 32000 / 3).to_i64()
+        continue(buf + 1)
+    }
+    assert tr_media_audio_take(mut clock, 0, 48000) == anchor + (100000u64 * 32000u64 / 3u64).to_i64()
+
+    // Jump to 24-hour boundary explicitly to verify zero drift with large frame counts
+    let clock_24h: MediaAudioClock = MediaAudioClock {
+        anchor_pts_us: anchor,
+        frames_since_anchor: 8100000 * 512,
+    }
+    assert tr_media_audio_take(mut clock_24h, 0, 48000) == anchor + 86400000000
+
+    // Split 512-sample buffers into 960-sample packets
+    let split_clock: MediaAudioClock = media_audio_clock_new(anchor + 90000000000)
+    let packet: u64 = 0
+    let accumulated: u64 = 0
+    loop (buf: u64 = 0) {
+        if buf >= 100001 {
+            break
+        }
+        let left: u64 = 512
+        while left > 0 {
+            let need: u64 = 960 - accumulated
+            let take: u64 = if left < need { left } else { need }
+            let pts: i64 = tr_media_audio_take(mut split_clock, take, 48000)
+            if accumulated == 0 {
+                assert pts == anchor + 90000000000 + (packet * 20000).to_i64()
+                packet += 1
+            }
+            accumulated = (accumulated + take) % 960
+            left -= take
+        }
+        continue(buf + 1)
+    }
+}
+
+test "audio rtp jitter, wraparound, re-anchor, and negative-drift safety" {
+    let rtp: MediaAudioRtpClock = media_audio_rtp_clock_new()
+    let base_ts: u32 = 0xFFFFFF00
+    let accum: u32 = 0
+    let prev_sent: u32 = 0
+    let packets: u64 = 0
+
+    // 200 x 10 ms (480-sample) buffers with +/- 5 ms (+/- 240 ticks) jitter across u32 wrap
+    loop (i: u64 = 0) {
+        if i >= 200 {
+            break
+        }
+        let noisy_ts: u32 = u32_add_wrap(
+            u32_add_wrap(base_ts, (i * 480).to_u32()),
+            jitter_tick_at(i).to_u32(),
+        )
+        let reset: bool = tr_media_audio_rtp_sync(
+            mut rtp,
+            noisy_ts,
+            accum,
+            960,
+            AudioRtpSyncFlags { has_buffer_ts: true, discontinuity: false },
+        )
+        assert reset == (i == 0)
+        if reset {
+            accum = 0
+        }
+        accum += 480
+        if accum == 960 {
+            let sent: u32 = tr_media_audio_rtp_commit(mut rtp, 960)
+            if packets > 0 {
+                assert u32_sub_wrap(sent, prev_sent) == 960
+            }
+            prev_sent = sent
+            packets += 1
+            accum = 0
+        }
+        continue(i + 1)
+    }
+    assert packets == 100
+
+    // Genuine >50 ms (+80 ms = +3840 ticks) jump re-anchors cleanly
+    let jump_ts: u32 = u32_add_wrap(prev_sent, 960 + 3840)
+    assert tr_media_audio_rtp_sync(
+        mut rtp,
+        jump_ts,
+        0,
+        960,
+        AudioRtpSyncFlags { has_buffer_ts: true, discontinuity: false },
+    )
+    let after_jump: u32 = tr_media_audio_rtp_commit(mut rtp, 960)
+    assert after_jump == jump_ts
+
+    // Discontinuity with backward timestamp never snaps backward
+    let backward_ts: u32 = u32_sub_wrap(after_jump, 4800)
+    assert tr_media_audio_rtp_sync(
+        mut rtp,
+        backward_ts,
+        0,
+        960,
+        AudioRtpSyncFlags { has_buffer_ts: true, discontinuity: true },
+    )
+
+    // Subsequent sub-frame 480-sample buffers behind clock must NOT reset accum
+    accum = 0
+    let neg_prev: u32 = after_jump
+    let neg_packets: u64 = 0
+    loop (i: u64 = 0) {
+        if i >= 10 {
+            break
+        }
+        let lagging_ts: u32 = u32_add_wrap(backward_ts, (i * 480).to_u32())
+        let reset: bool = tr_media_audio_rtp_sync(
+            mut rtp,
+            lagging_ts,
+            accum,
+            960,
+            AudioRtpSyncFlags { has_buffer_ts: true, discontinuity: false },
+        )
+        assert !reset
+        accum += 480
+        if accum == 960 {
+            let sent: u32 = tr_media_audio_rtp_commit(mut rtp, 960)
+            assert u32_diff_i32(sent, neg_prev) == 960
+            neg_prev = sent
+            neg_packets += 1
+            accum = 0
+        }
+        continue(i + 1)
+    }
+    assert neg_packets == 5
+}
+
+test "audio microsecond clock jitter, re-anchor, and negative-drift safety" {
+    let pw: MediaAudioClock = media_audio_clock_new(0)
+    let anchored: bool = false
+    let last_pts: i64 = 0
+    let has_sent: bool = false
+
+    loop (i: u64 = 0) {
+        if i >= 60 {
+            break
+        }
+        let noisy_us: i64 = 10000000 + (i * 20000).to_i64() + jitter_us_at(i)
+        let reset: bool = tr_media_audio_clock_sync(
+            mut pw,
+            noisy_us,
+            last_pts,
+            48000,
+            960,
+            mut anchored,
+            AudioClockSyncFlags { has_buffer_pts: true, has_sent: has_sent, discontinuity: false },
+        )
+        assert reset == (i == 0)
+        let pts: i64 = tr_media_audio_take(mut pw, 960, 48000)
+        if has_sent {
+            assert pts - last_pts == 20000
+            let rtp_now: u32 = ((pts.to_u64() * 48) / 1000).to_u32()
+            let rtp_prev: u32 = ((last_pts.to_u64() * 48) / 1000).to_u32()
+            assert u32_sub_wrap(rtp_now, rtp_prev) == 960
+        }
+        last_pts = pts
+        has_sent = true
+        continue(i + 1)
+    }
+
+    // >50 ms forward jump re-anchors
+    assert tr_media_audio_clock_sync(
+        mut pw,
+        last_pts + 100000,
+        last_pts,
+        48000,
+        960,
+        mut anchored,
+        AudioClockSyncFlags { has_buffer_pts: true, has_sent: has_sent, discontinuity: false },
+    )
+    let jump_pts: i64 = tr_media_audio_take(mut pw, 960, 48000)
+    assert jump_pts == last_pts + 100000
+    last_pts = jump_pts
+
+    // Backward discontinuity + 512-sample sub-frame negative drift must NOT re-anchor
+    let pw_back_us: i64 = last_pts - 100000
+    assert tr_media_audio_clock_sync(
+        mut pw,
+        pw_back_us,
+        last_pts,
+        48000,
+        960,
+        mut anchored,
+        AudioClockSyncFlags { has_buffer_pts: true, has_sent: has_sent, discontinuity: true },
+    )
+    let pw_accum: u64 = 0
+    let pw_frame_pts: i64 = 0
+    let pw_neg_packets: u64 = 0
+    loop (buf: u64 = 0) {
+        if buf >= 16 {
+            break
+        }
+        let lagging_us: i64 = pw_back_us + (buf * 512 * 1000000 / 48000).to_i64()
+        let reset: bool = tr_media_audio_clock_sync(
+            mut pw,
+            lagging_us,
+            last_pts,
+            48000,
+            960,
+            mut anchored,
+            AudioClockSyncFlags { has_buffer_pts: true, has_sent: has_sent, discontinuity: false },
+        )
+        assert !reset
+        let left: u64 = 512
+        while left > 0 {
+            let need: u64 = 960 - pw_accum
+            let take: u64 = if left < need { left } else { need }
+            let pts: i64 = tr_media_audio_take(mut pw, take, 48000)
+            if pw_accum == 0 {
+                pw_frame_pts = pts
+            }
+            pw_accum += take
+            left -= take
+            if pw_accum == 960 {
+                assert pw_frame_pts - last_pts == 20000
+                last_pts = pw_frame_pts
+                pw_neg_packets += 1
+                pw_accum = 0
+            }
+        }
+        continue(buf + 1)
+    }
+    assert pw_neg_packets == 8
+}
+
+test "audio clock drift threshold boundaries before has_sent" {
+    let clock: MediaAudioClock = media_audio_clock_new(0)
+    let anchored: bool = false
+    let flags: AudioClockSyncFlags = AudioClockSyncFlags {
+        has_buffer_pts: true,
+        has_sent: false,
+        discontinuity: false,
+    }
+    assert tr_media_audio_clock_sync(mut clock, 1000000, 0, 48000, 960, mut anchored, flags)
+    // Exact +/- 50000 us drift does not re-anchor
+    assert !tr_media_audio_clock_sync(mut clock, 1050000, 0, 48000, 960, mut anchored, flags)
+    assert !tr_media_audio_clock_sync(mut clock, 950000, 0, 48000, 960, mut anchored, flags)
+    // -50001 us re-anchors when has_sent is false
+    assert tr_media_audio_clock_sync(mut clock, 949999, 0, 48000, 960, mut anchored, flags)
+    assert clock.anchor_pts_us == 949999
+}
+
+test "video clock monotonic 90kHz ticks across wraparound" {
+    loop (base_idx: u64 = 0) {
+        if base_idx >= 3 {
+            break
+        }
+        let base: u64 = match base_idx {
+            0 => 1000000,
+            1 => 47721858000,
+            _ => 95443717000,
+        }
+        let last: u64 = 0
+        let last_rtp: u32 = 0
+        loop (frame: u64 = 0) {
+            if frame >= 6 {
+                break
+            }
+            let offset: u64 = match frame {
+                0 => 0,
+                1 => 250000,
+                2 => 100000,
+                3 => 100000,
+                4 => 250001,
+                _ => 266667,
+            }
+            let input: u64 = base + offset
+            let previous: u64 = last
+            let pts: u64 = tr_media_video_pts_us(mut last, input)
+            let rtp: u32 = (pts * 9 / 100).to_u32()
+            assert pts >= input
+            if frame > 0 {
+                assert pts > previous
+                assert u32_diff_i32(rtp, last_rtp) > 0
+            } else {
+                assert pts == input
+            }
+            last_rtp = rtp
+            continue(frame + 1)
+        }
+        assert last == base + 266667
+        continue(base_idx + 1)
+    }
+}

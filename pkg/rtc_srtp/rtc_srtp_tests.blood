@@ -1,0 +1,369 @@
+// Tests for RFC 3711 SRTP/SRTCP (AES_CM_128_HMAC_SHA1_80) and CommonCrypto helpers.
+
+fn build_rtp_packet(seq: u16, ts: u32, ssrc: u32, payload: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x80) // V=2, P=0, X=0, CC=0
+    b.push_byte(96)   // M=0, PT=96
+    b.push_u16_be(seq)
+    b.push_u32_be(ts)
+    b.push_u32_be(ssrc)
+    b.push_bytes(payload)
+    b
+}
+
+fn build_rtcp_sr_packet(ssrc: u32, body: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x80) // V=2, P=0, RC=0
+    b.push_byte(200)  // PT=SR (200)
+    let words: u16 = (1 + body.len() / 4).to_u16()
+    b.push_u16_be(words)
+    b.push_u32_be(ssrc)
+    b.push_bytes(body)
+    b
+}
+
+fn assert_bytes_eq(got: [u8], want: [u8]) {
+    assert got.len() == want.len()
+    let i: u64 = 0
+    while i < want.len() {
+        assert got[i] == want[i]
+        i = i + 1
+    }
+}
+
+test "RFC 3711 B.3 key derivation vector" {
+    provide { CryptoSys } {
+        let master_key: [u8; 16] = [
+            0xE1, 0xF9, 0x7A, 0x0D, 0x3E, 0x01, 0x8B, 0xE0,
+            0xD6, 0x4F, 0xA3, 0x2C, 0x06, 0xDE, 0x41, 0x39,
+        ]
+        let master_salt: [u8; 14] = [
+            0x0E, 0xC6, 0x75, 0xAD, 0x49, 0x8A, 0xFE, 0xEB,
+            0xB6, 0x96, 0x0B, 0x3A, 0xAB, 0xE6,
+        ]
+        let ctx: SrtpContext = SrtpContext.new(master_key, master_salt)?
+
+        let want_rtp_enc: [u8; 16] = [
+            0xC6, 0x1E, 0x7A, 0x93, 0x74, 0x4F, 0x39, 0xEE,
+            0x10, 0x73, 0x4A, 0xFE, 0x3F, 0xF7, 0xA0, 0x87,
+        ]
+        let want_rtp_salt: [u8; 14] = [
+            0x30, 0xCB, 0xBC, 0x08, 0x86, 0x3D, 0x8C, 0x85,
+            0xD4, 0x9D, 0xB3, 0x4A, 0x9A, 0xE1,
+        ]
+        let want_rtp_auth: [u8; 20] = [
+            0xCE, 0xBE, 0x32, 0x1F, 0x6F, 0xF7, 0x71, 0x6B,
+            0x6F, 0xD4, 0xAB, 0x49, 0xAF, 0x25, 0x6A, 0x15,
+            0x6D, 0x38, 0xBA, 0xA4,
+        ]
+
+        assert_bytes_eq(ctx.rtp_enc_key, want_rtp_enc)
+        assert_bytes_eq(ctx.rtp_salt, want_rtp_salt)
+        assert_bytes_eq(ctx.rtp_auth_key, want_rtp_auth)
+    }
+}
+
+test "RTP protect and unprotect roundtrip preserves header and recovers payload" {
+    provide { CryptoSys } {
+        let mk: [u8; 16] = [
+            0xE1, 0xF9, 0x7A, 0x0D, 0x3E, 0x01, 0x8B, 0xE0,
+            0xD6, 0x4F, 0xA3, 0x2C, 0x06, 0xDE, 0x41, 0x39,
+        ]
+        let ms: [u8; 14] = [
+            0x0E, 0xC6, 0x75, 0xAD, 0x49, 0x8A, 0xFE, 0xEB,
+            0xB6, 0x96, 0x0B, 0x3A, 0xAB, 0xE6,
+        ]
+        let tx: SrtpContext = SrtpContext.new(mk, ms)?
+        let rx: SrtpContext = SrtpContext.new(mk, ms)?
+
+        let payload: [u8; 21] = [
+            0x48, 0x65, 0x6C, 0x6C, 0x6F, 0x2C, 0x20, 0x53,
+            0x52, 0x54, 0x50, 0x20, 0x70, 0x61, 0x79, 0x6C,
+            0x6F, 0x61, 0x64, 0x21, 0x00,
+        ]
+        let pkt: std.bytes.Bytes = build_rtp_packet(42, 90000, 0x11223344, payload)
+        let orig_hdr: [u8; 12] = [0; 12]
+        let i: u64 = 0
+        while i < 12 {
+            orig_hdr[i] = pkt.byte(i)
+            i = i + 1
+        }
+
+        protect_rtp(mut tx, mut pkt)?
+        assert pkt.len() == 12 + 21 + 10
+        assert_bytes_eq(pkt.view_range(0, 12), orig_hdr)
+
+        let same_count: u64 = 0
+        i = 0
+        while i < 21 {
+            if pkt.byte(12 + i) == payload[i] {
+                same_count = same_count + 1
+            }
+            i = i + 1
+        }
+        assert same_count < 21
+
+        unprotect_rtp(mut rx, mut pkt)?
+        assert pkt.len() == 12 + 21
+        assert_bytes_eq(pkt.view_range(0, 12), orig_hdr)
+        assert_bytes_eq(pkt.view_range(12, 33), payload)
+    }
+}
+
+test "RTP with CSRC and header extension preserves full header" {
+    provide { CryptoSys } {
+        let mk: [u8; 16] = [0x01; 16]
+        let ms: [u8; 14] = [0x02; 14]
+        let tx: SrtpContext = SrtpContext.new(mk, ms)?
+        let rx: SrtpContext = SrtpContext.new(mk, ms)?
+
+        // V=2, P=0, X=1, CC=1 -> 12 + 4 (CSRC) + 8 (1-word ext) = 24 byte header
+        let pkt: std.bytes.Bytes = std.bytes.Bytes.new()
+        pkt.push_byte(0x91)
+        pkt.push_byte(96)
+        pkt.push_u16_be(7)
+        pkt.push_u32_be(48000)
+        pkt.push_u32_be(0x55667788)
+        pkt.push_u32_be(0x99AABBCC) // CSRC[0]
+        pkt.push_u16_be(0xBEDE)     // RFC 8285 one-byte ext profile
+        pkt.push_u16_be(1)          // 1 x 32-bit word
+        pkt.push_u32_be(0x12345600) // ext data
+        let payload: [u8; 5] = [0xDE, 0xAD, 0xBE, 0xEF, 0x42]
+        pkt.push_bytes(payload)
+
+        let orig_hdr: [u8; 24] = [0; 24]
+        let i: u64 = 0
+        while i < 24 {
+            orig_hdr[i] = pkt.byte(i)
+            i = i + 1
+        }
+
+        protect_rtp(mut tx, mut pkt)?
+        assert pkt.len() == 24 + 5 + 10
+        assert_bytes_eq(pkt.view_range(0, 24), orig_hdr)
+
+        unprotect_rtp(mut rx, mut pkt)?
+        assert pkt.len() == 24 + 5
+        assert_bytes_eq(pkt.view_range(0, 24), orig_hdr)
+        assert_bytes_eq(pkt.view_range(24, 29), payload)
+    }
+}
+
+test "tampered RTP packet rejected (header, payload, and tag)" {
+    provide { CryptoSys } {
+        let mk: [u8; 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        let ms: [u8; 14] = [21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]
+        let tx: SrtpContext = SrtpContext.new(mk, ms)?
+        let rx: SrtpContext = SrtpContext.new(mk, ms)?
+
+        let payload: [u8; 8] = [0xAA, 0xBB, 0xCC, 0xDD, 0x11, 0x22, 0x33, 0x44]
+        let pkt: std.bytes.Bytes = build_rtp_packet(100, 12345, 0xCAFEBABE, payload)
+        protect_rtp(mut tx, mut pkt)?
+
+        // 1. Flip bit in header (timestamp byte)
+        let bad_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_hdr.push_bytes(pkt.view_of())
+        bad_hdr.set(5, bad_hdr.byte(5) ^ 0x01)
+        let r1: Result<(), SrtpError> = try unprotect_rtp(mut rx, mut bad_hdr)
+        assert r1.is_err()
+
+        // 2. Flip bit in encrypted payload
+        let bad_pay: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_pay.push_bytes(pkt.view_of())
+        bad_pay.set(14, bad_pay.byte(14) ^ 0x80)
+        let r2: Result<(), SrtpError> = try unprotect_rtp(mut rx, mut bad_pay)
+        assert r2.is_err()
+
+        // 3. Flip bit in auth tag
+        let bad_tag: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad_tag.push_bytes(pkt.view_of())
+        let last: u64 = bad_tag.len() - 1
+        bad_tag.set(last, bad_tag.byte(last) ^ 0x04)
+        let r3: Result<(), SrtpError> = try unprotect_rtp(mut rx, mut bad_tag)
+        assert r3.is_err()
+
+        // Authentic packet still succeeds after rejected tampered packets
+        unprotect_rtp(mut rx, mut pkt)?
+        assert_bytes_eq(pkt.view_range(12, 20), payload)
+    }
+}
+
+test "RTP replay rejection and out-of-order within 64-pkt window" {
+    provide { CryptoSys } {
+        let mk: [u8; 16] = [0x10; 16]
+        let ms: [u8; 14] = [0x20; 14]
+        let tx: SrtpContext = SrtpContext.new(mk, ms)?
+        let rx: SrtpContext = SrtpContext.new(mk, ms)?
+
+        let p100: std.bytes.Bytes = build_rtp_packet(100, 1000, 0xABCD0001, [1, 2, 3, 4])
+        let p101: std.bytes.Bytes = build_rtp_packet(101, 2000, 0xABCD0001, [5, 6, 7, 8])
+        let p102: std.bytes.Bytes = build_rtp_packet(102, 3000, 0xABCD0001, [9, 10, 11, 12])
+        let p165: std.bytes.Bytes = build_rtp_packet(165, 4000, 0xABCD0001, [13, 14, 15, 16])
+
+        protect_rtp(mut tx, mut p100)?
+        protect_rtp(mut tx, mut p101)?
+        protect_rtp(mut tx, mut p102)?
+        protect_rtp(mut tx, mut p165)?
+
+        let p102_dup: std.bytes.Bytes = std.bytes.Bytes.new()
+        p102_dup.push_bytes(p102.view_of())
+
+        // Deliver p102 first, then out-of-order p101 (delta = -1)
+        unprotect_rtp(mut rx, mut p102)?
+        unprotect_rtp(mut rx, mut p101)?
+        assert_bytes_eq(p101.view_range(12, 16), [5, 6, 7, 8])
+
+        // Duplicate p102 must be rejected
+        let dup_res: Result<(), SrtpError> = try unprotect_rtp(mut rx, mut p102_dup)
+        assert dup_res.is_err()
+
+        // Advance window to 165: p100 is at delta = -65 (outside 64-pkt window), rejected
+        unprotect_rtp(mut rx, mut p165)?
+        let old_res: Result<(), SrtpError> = try unprotect_rtp(mut rx, mut p100)
+        assert old_res.is_err()
+    }
+}
+
+test "ROC rollover across 16-bit seq wrap 65535 -> 0 and delayed pre-wrap packet" {
+    provide { CryptoSys } {
+        let mk: [u8; 16] = [0x33; 16]
+        let ms: [u8; 14] = [0x44; 14]
+        let tx: SrtpContext = SrtpContext.new(mk, ms)?
+        let rx: SrtpContext = SrtpContext.new(mk, ms)?
+
+        let p_a: std.bytes.Bytes = build_rtp_packet(65534, 100, 0x77889900, [0x11, 0x22, 0x33])
+        let p_b: std.bytes.Bytes = build_rtp_packet(65535, 200, 0x77889900, [0x44, 0x55, 0x66])
+        let p_c: std.bytes.Bytes = build_rtp_packet(0, 300, 0x77889900, [0x77, 0x88, 0x99])
+        let p_d: std.bytes.Bytes = build_rtp_packet(1, 400, 0x77889900, [0xAA, 0xBB, 0xCC])
+
+        protect_rtp(mut tx, mut p_a)?
+        assert tx.roc == 0
+        assert tx.s_l == 65534
+
+        protect_rtp(mut tx, mut p_b)?
+        assert tx.roc == 0
+        assert tx.s_l == 65535
+
+        protect_rtp(mut tx, mut p_c)?
+        assert tx.roc == 1
+        assert tx.s_l == 0
+
+        protect_rtp(mut tx, mut p_d)?
+        assert tx.roc == 1
+        assert tx.s_l == 1
+
+        // Receive 65534, then skip 65535 and receive 0 -> 1, then late 65535 (ROC estimates v = 0)
+        unprotect_rtp(mut rx, mut p_a)?
+        unprotect_rtp(mut rx, mut p_c)?
+        assert rx.roc == 1
+        assert rx.s_l == 0
+        unprotect_rtp(mut rx, mut p_d)?
+        assert rx.roc == 1
+        assert rx.s_l == 1
+        unprotect_rtp(mut rx, mut p_b)?
+        assert rx.roc == 1
+        assert rx.s_l == 1
+        assert_bytes_eq(p_b.view_range(12, 15), [0x44, 0x55, 0x66])
+        assert_bytes_eq(p_c.view_range(12, 15), [0x77, 0x88, 0x99])
+        assert_bytes_eq(p_d.view_range(12, 15), [0xAA, 0xBB, 0xCC])
+    }
+}
+
+test "SRTCP protect, unprotect roundtrip and tamper rejection" {
+    provide { CryptoSys } {
+        let mk: [u8; 16] = [0x55; 16]
+        let ms: [u8; 14] = [0x66; 14]
+        let tx: SrtpContext = SrtpContext.new(mk, ms)?
+        let rx: SrtpContext = SrtpContext.new(mk, ms)?
+
+        let body: [u8; 20] = [
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+            0x09, 0x0A, 0x0B, 0x0C, 0x0D, 0x0E, 0x0F, 0x10,
+            0x11, 0x12, 0x13, 0x14,
+        ]
+        let pkt: std.bytes.Bytes = build_rtcp_sr_packet(0x13572468, body)
+        let orig_len: u64 = pkt.len()
+        assert orig_len == 28
+
+        protect_rtcp(mut tx, mut pkt)?
+        assert pkt.len() == orig_len + SRTCP_TRAILER_LEN
+        assert tx.srtcp_index == 1
+
+        // Tamper check on encrypted RTCP body
+        let bad: std.bytes.Bytes = std.bytes.Bytes.new()
+        bad.push_bytes(pkt.view_of())
+        bad.set(10, bad.byte(10) ^ 0xFF)
+        let err_res: Result<(), SrtpError> = try unprotect_rtcp(mut rx, mut bad)
+        assert err_res.is_err()
+
+        // Valid unprotect succeeds and recovers body
+        let dup: std.bytes.Bytes = std.bytes.Bytes.new()
+        dup.push_bytes(pkt.view_of())
+
+        unprotect_rtcp(mut rx, mut pkt)?
+        assert pkt.len() == orig_len
+        assert_bytes_eq(pkt.view_range(8, orig_len), body)
+
+        // Replay of same SRTCP index rejected
+        let rep_res: Result<(), SrtpError> = try unprotect_rtcp(mut rx, mut dup)
+        assert rep_res.is_err()
+    }
+}
+
+test "invalid key/salt lengths and malformed packets rejected" {
+    provide { CryptoSys } {
+        let short_k: [u8; 15] = [0; 15]
+        let ms: [u8; 14] = [0; 14]
+        let k_res: Result<SrtpContext, SrtpError> = try SrtpContext.new(short_k, ms)
+        assert k_res.is_err()
+
+        let mk: [u8; 16] = [0; 16]
+        let short_s: [u8; 13] = [0; 13]
+        let s_res: Result<SrtpContext, SrtpError> = try SrtpContext.new(mk, short_s)
+        assert s_res.is_err()
+
+        let ctx: SrtpContext = SrtpContext.new(mk, ms)?
+        let too_short: std.bytes.Bytes = std.bytes.Bytes.new()
+        too_short.push_bytes(b"\x80\x60\x00\x01")
+        let p_res: Result<(), SrtpError> = try protect_rtp(mut ctx, mut too_short)
+        assert p_res.is_err()
+
+        let u_res: Result<(), SrtpError> = try unprotect_rtcp(mut ctx, mut too_short)
+        assert u_res.is_err()
+    }
+}
+
+test "sha256 NIST vector and random_bytes" {
+    provide { CryptoSys } {
+        let digest: Vec<u8> = sha256(b"abc")
+        let want: [u8; 32] = [
+            0xBA, 0x78, 0x16, 0xBF, 0x8F, 0x01, 0xCF, 0xEA,
+            0x41, 0x41, 0x40, 0xDE, 0x5D, 0xAE, 0x22, 0x23,
+            0xB0, 0x03, 0x61, 0xA3, 0x96, 0x17, 0x7A, 0x9C,
+            0xB4, 0x10, 0xFF, 0x61, 0xF2, 0x00, 0x15, 0xAD,
+        ]
+        assert_bytes_eq(digest.view_of(), want)
+
+        let empty_digest: Vec<u8> = sha256(b"")
+        assert empty_digest.len() == 32
+        assert empty_digest[0] == 0xE3
+        assert empty_digest[31] == 0x55
+
+        let empty_rand: Vec<u8> = random_bytes(0)
+        assert empty_rand.len() == 0
+
+        let r1: Vec<u8> = random_bytes(32)
+        let r2: Vec<u8> = random_bytes(32)
+        assert r1.len() == 32
+        assert r2.len() == 32
+        let same: bool = true
+        let i: u64 = 0
+        while i < 32 {
+            if r1[i] != r2[i] {
+                same = false
+            }
+            i = i + 1
+        }
+        assert !same
+    }
+}

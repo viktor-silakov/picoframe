@@ -1,0 +1,418 @@
+/// Idiomatic Blood wrapper for the macOS native FFI bridge (displays,
+/// permissions, clipboard, CGEvent input injection, power management,
+/// virtual displays, ScreenCaptureKit + VideoToolbox + AudioToolbox Opus).
+namespace tr_macos
+
+pub extern service MacSys {
+    fn display_count() -> i32 = "tr_mac_display_count";
+    fn display_info(
+        index: i32,
+        @ptr mut id_out: [u32],
+        @ptr mut w_out: [u32],
+        @ptr mut h_out: [u32],
+        @ptr mut scale_x100_out: [u32],
+        @ptr mut hz_out: [u32],
+        @ptr mut primary_out: [u32],
+    ) -> i32 = "tr_mac_display_info";
+
+    fn virtual_display_create(
+        width: u32,
+        height: u32,
+        ppi: u32,
+        refresh_hz: u32,
+    ) -> u32 = "tr_mac_virtual_display_create";
+    fn virtual_display_destroy(display_id: u32) -> i32 = "tr_mac_virtual_display_destroy";
+    fn display_set_mode(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        hidpi: i32,
+        refresh_hz: u32,
+    ) -> i32 = "tr_mac_display_set_mode";
+    fn display_restore_mode(display_id: u32) -> i32 = "tr_mac_display_restore_mode";
+
+    fn has_screen_recording() -> i32 = "tr_mac_has_screen_recording";
+    fn has_accessibility() -> i32 = "tr_mac_has_accessibility";
+
+    fn clipboard_get(@ptr mut buf: [u8], cap: std.ffi.CSize) -> i32 = "tr_mac_clipboard_get";
+    fn clipboard_set(@ptr buf: [u8], len: std.ffi.CSize) -> i32 = "tr_mac_clipboard_set";
+
+    fn mouse_move(x: f64, y: f64) = "tr_mac_mouse_move";
+    fn mouse_button(x: f64, y: f64, button: i32, down: i32) = "tr_mac_mouse_button";
+    fn mouse_wheel(dx: i32, dy: i32) = "tr_mac_mouse_wheel";
+    fn key_event(keycode: u16, down: i32, flags: u64) = "tr_mac_key_event";
+    fn text_input(@ptr utf8: [u8], len: std.ffi.CSize) = "tr_mac_text_input";
+    fn magnify(x: f64, y: f64, delta: f64) = "tr_mac_magnify";
+
+    fn power_prevent_sleep(enable: i32) -> i32 = "tr_mac_power_prevent_sleep";
+    fn power_wake_display() = "tr_mac_power_wake_display";
+
+    fn capture_start(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        hevc: i32,
+    ) -> i64 = "tr_mac_capture_start";
+    fn capture_start_ex(
+        display_id: u32,
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_kbps: u32,
+        hevc: i32,
+        capture_audio: i32,
+        show_cursor: i32,
+    ) -> i64 = "tr_mac_capture_start_ex";
+    fn capture_peek_len(handle: i64) -> i32 = "tr_mac_capture_peek_len";
+    fn capture_poll_frame(
+        handle: i64,
+        @ptr mut buf: [u8],
+        cap: std.ffi.CSize,
+        @ptr mut pts_us_out: [i64],
+        @ptr mut keyframe_out: [i32],
+    ) -> i32 = "tr_mac_capture_poll_frame";
+    fn audio_poll_packet(
+        handle: i64,
+        @ptr mut buf: [u8],
+        cap: std.ffi.CSize,
+        @ptr mut pts_us_out: [i64],
+    ) -> i32 = "tr_mac_audio_poll_packet";
+    fn capture_request_keyframe(handle: i64) = "tr_mac_capture_request_keyframe";
+    fn capture_set_bitrate(handle: i64, bitrate_kbps: u32) = "tr_mac_capture_set_bitrate";
+    fn capture_set_show_cursor(handle: i64, show_cursor: i32) = "tr_mac_capture_set_show_cursor";
+    fn capture_stop(handle: i64) = "tr_mac_capture_stop";
+    fn cursor_shape(@ptr mut buf: [u8], cap: std.ffi.CSize) -> i32 = "tr_mac_cursor_shape";
+    fn test_opus_encode_sine(
+        @ptr mut out_buf: [u8],
+        out_cap: std.ffi.CSize,
+    ) -> i32 = "tr_mac_test_opus_encode_sine";
+}
+
+@derive(Copy, Eq, std.Show)
+pub enum MacError {
+    DisplayQueryFailed
+    ClipboardFailed
+    InvalidHandle
+    CaptureStartFailed
+    InvalidUtf8
+    PowerFailed
+    VirtualDisplayFailed
+    DisplayModeFailed
+}
+
+@derive(Copy, Eq)
+pub struct MacDisplay {
+    pub id: u32
+    pub width: u32
+    pub height: u32
+    pub scale_x100: u32
+    pub hz: u32
+    pub is_primary: bool
+}
+
+@derive(Copy, Eq)
+pub struct MacCaptureConfig {
+    pub display_id: u32
+    pub width: u32
+    pub height: u32
+    pub fps: u32
+    pub bitrate_kbps: u32
+    pub hevc: bool
+    pub capture_audio: bool
+    pub show_cursor: bool
+}
+
+pub struct MacEncodedFrame {
+    pub data: Vec<u8>
+    pub pts_us: i64
+    pub is_keyframe: bool
+}
+
+pub struct MacAudioPacket {
+    pub data: Vec<u8>
+    pub pts_us: i64
+}
+
+const CLIPBOARD_BUF_CAP: u64 = 65536
+const AUDIO_PACKET_BUF_CAP: u64 = 4096
+const CURSOR_SHAPE_BUF_CAP: u64 = 64
+
+pub fn list_displays() -> Vec<MacDisplay> needs { MacSys } fails { MacError } {
+    let count = MacSys.display_count()
+    if count < 0 {
+        fail MacError.DisplayQueryFailed
+    }
+    let out: Vec<MacDisplay> = []
+    let id_buf: [u32; 1] = [0]
+    let w_buf: [u32; 1] = [0]
+    let h_buf: [u32; 1] = [0]
+    let scale_buf: [u32; 1] = [0]
+    let hz_buf: [u32; 1] = [0]
+    let primary_buf: [u32; 1] = [0]
+    let i: i32 = 0
+    while i < count {
+        let rc = MacSys.display_info(
+            i,
+            mut id_buf,
+            mut w_buf,
+            mut h_buf,
+            mut scale_buf,
+            mut hz_buf,
+            mut primary_buf,
+        )
+        if rc != 0 {
+            fail MacError.DisplayQueryFailed
+        }
+        out.push(MacDisplay {
+            id: id_buf[0],
+            width: w_buf[0],
+            height: h_buf[0],
+            scale_x100: scale_buf[0],
+            hz: hz_buf[0],
+            is_primary: primary_buf[0] != 0,
+        })
+        i = i + 1
+    }
+    out
+}
+
+pub fn virtual_display_create(
+    width: u32,
+    height: u32,
+    ppi: u32,
+    refresh_hz: u32,
+) -> u32 needs { MacSys } fails { MacError } {
+    let id = MacSys.virtual_display_create(width, height, ppi, refresh_hz)
+    if id == 0 {
+        fail MacError.VirtualDisplayFailed
+    }
+    id
+}
+
+pub fn virtual_display_destroy(display_id: u32) needs { MacSys } fails { MacError } {
+    let rc = MacSys.virtual_display_destroy(display_id)
+    if rc != 0 {
+        fail MacError.VirtualDisplayFailed
+    }
+}
+
+pub fn display_set_mode(
+    display_id: u32,
+    width: u32,
+    height: u32,
+    hidpi: bool,
+    refresh_hz: u32,
+) needs { MacSys } fails { MacError } {
+    let rc = MacSys.display_set_mode(
+        display_id,
+        width,
+        height,
+        if hidpi { 1 } else { 0 },
+        refresh_hz,
+    )
+    if rc != 0 {
+        fail MacError.DisplayModeFailed
+    }
+}
+
+pub fn display_restore_mode(display_id: u32) needs { MacSys } fails { MacError } {
+    let rc = MacSys.display_restore_mode(display_id)
+    if rc != 0 {
+        fail MacError.DisplayModeFailed
+    }
+}
+
+pub fn has_screen_recording() -> bool needs { MacSys } {
+    MacSys.has_screen_recording() != 0
+}
+
+pub fn has_accessibility() -> bool needs { MacSys } {
+    MacSys.has_accessibility() != 0
+}
+
+pub fn clipboard_get() -> str needs { MacSys } fails { MacError } {
+    let buf = Vec.zeroed_u8(CLIPBOARD_BUF_CAP)
+    let n = MacSys.clipboard_get(mut buf, std.ffi.CSize.from_u64(CLIPBOARD_BUF_CAP))
+    if n < 0 {
+        fail MacError.ClipboardFailed
+    }
+    try { buf.to_str_range(0, n.to_u64())? } catch { std.Malformed => fail MacError.InvalidUtf8 }
+}
+
+pub fn clipboard_set(text: str) needs { MacSys } fails { MacError } {
+    let bytes = std.bytes.of_str(text)
+    let rc = MacSys.clipboard_set(bytes, std.ffi.CSize.from_u64(bytes.len()))
+    if rc < 0 {
+        fail MacError.ClipboardFailed
+    }
+}
+
+pub fn mouse_move(x: f64, y: f64) needs { MacSys } {
+    MacSys.mouse_move(x, y)
+}
+
+pub fn mouse_button(x: f64, y: f64, button: i32, down: bool) needs { MacSys } {
+    MacSys.mouse_button(x, y, button, if down { 1 } else { 0 })
+}
+
+pub fn mouse_wheel(dx: i32, dy: i32) needs { MacSys } {
+    MacSys.mouse_wheel(dx, dy)
+}
+
+pub fn key_event(keycode: u16, down: bool, flags: u64) needs { MacSys } {
+    MacSys.key_event(keycode, if down { 1 } else { 0 }, flags)
+}
+
+pub fn text_input(text: str) needs { MacSys } {
+    let bytes = std.bytes.of_str(text)
+    MacSys.text_input(bytes, std.ffi.CSize.from_u64(bytes.len()))
+}
+
+pub fn magnify(x: f64, y: f64, delta: f64) needs { MacSys } {
+    MacSys.magnify(x, y, delta)
+}
+
+pub fn power_prevent_sleep(enable: bool) needs { MacSys } fails { MacError } {
+    let rc = MacSys.power_prevent_sleep(if enable { 1 } else { 0 })
+    if rc != 0 {
+        fail MacError.PowerFailed
+    }
+}
+
+pub fn power_wake_display() needs { MacSys } {
+    MacSys.power_wake_display()
+}
+
+pub fn capture_start(
+    display_id: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    hevc: bool,
+) -> i64 needs { MacSys } fails { MacError } {
+    let handle = MacSys.capture_start(
+        display_id,
+        width,
+        height,
+        fps,
+        bitrate_kbps,
+        if hevc { 1 } else { 0 },
+    )
+    if handle <= 0 {
+        fail MacError.CaptureStartFailed
+    }
+    handle
+}
+
+pub fn capture_start_ex(config: MacCaptureConfig) -> i64 needs { MacSys } fails { MacError } {
+    let handle = MacSys.capture_start_ex(
+        config.display_id,
+        config.width,
+        config.height,
+        config.fps,
+        config.bitrate_kbps,
+        if config.hevc { 1 } else { 0 },
+        if config.capture_audio { 1 } else { 0 },
+        if config.show_cursor { 1 } else { 0 },
+    )
+    if handle <= 0 {
+        fail MacError.CaptureStartFailed
+    }
+    handle
+}
+
+pub fn capture_poll_frame(handle: i64) -> Option<MacEncodedFrame> needs { MacSys } fails { MacError } {
+    let peek_len = MacSys.capture_peek_len(handle)
+    if peek_len < 0 {
+        fail MacError.InvalidHandle
+    }
+    if peek_len == 0 {
+        return .None
+    }
+    let cap = peek_len.to_u64()
+    let buf = Vec.zeroed_u8(cap)
+    let pts_buf: [i64; 1] = [0]
+    let kf_buf: [i32; 1] = [0]
+    let n = MacSys.capture_poll_frame(
+        handle,
+        mut buf,
+        std.ffi.CSize.from_u64(cap),
+        mut pts_buf,
+        mut kf_buf,
+    )
+    if n < 0 {
+        fail MacError.InvalidHandle
+    }
+    if n == 0 {
+        return .None
+    }
+    buf.truncate(n.to_u64())
+    .Some(MacEncodedFrame {
+        data: buf,
+        pts_us: pts_buf[0],
+        is_keyframe: kf_buf[0] != 0,
+    })
+}
+
+pub fn audio_poll_packet(handle: i64) -> Option<MacAudioPacket> needs { MacSys } fails { MacError } {
+    let buf = Vec.zeroed_u8(AUDIO_PACKET_BUF_CAP)
+    let pts_buf: [i64; 1] = [0]
+    let n = MacSys.audio_poll_packet(
+        handle,
+        mut buf,
+        std.ffi.CSize.from_u64(AUDIO_PACKET_BUF_CAP),
+        mut pts_buf,
+    )
+    if n < 0 {
+        fail MacError.InvalidHandle
+    }
+    if n == 0 {
+        return .None
+    }
+    buf.truncate(n.to_u64())
+    .Some(MacAudioPacket {
+        data: buf,
+        pts_us: pts_buf[0],
+    })
+}
+
+pub fn capture_request_keyframe(handle: i64) needs { MacSys } {
+    MacSys.capture_request_keyframe(handle)
+}
+
+pub fn capture_set_bitrate(handle: i64, bitrate_kbps: u32) needs { MacSys } {
+    MacSys.capture_set_bitrate(handle, bitrate_kbps)
+}
+
+pub fn capture_set_show_cursor(handle: i64, show_cursor: bool) needs { MacSys } {
+    MacSys.capture_set_show_cursor(handle, if show_cursor { 1 } else { 0 })
+}
+
+pub fn capture_stop(handle: i64) needs { MacSys } {
+    MacSys.capture_stop(handle)
+}
+
+pub fn cursor_shape() -> str needs { MacSys } {
+    let buf = Vec.zeroed_u8(CURSOR_SHAPE_BUF_CAP)
+    let n = MacSys.cursor_shape(mut buf, std.ffi.CSize.from_u64(CURSOR_SHAPE_BUF_CAP))
+    if n <= 0 {
+        return "default"
+    }
+    try { buf.to_str_range(0, n.to_u64())? } catch { std.Malformed => "default" }
+}
+
+pub fn test_opus_encode_sine() -> Vec<u8> needs { MacSys } fails { MacError } {
+    let buf = Vec.zeroed_u8(AUDIO_PACKET_BUF_CAP)
+    let n = MacSys.test_opus_encode_sine(
+        mut buf,
+        std.ffi.CSize.from_u64(AUDIO_PACKET_BUF_CAP),
+    )
+    if n <= 0 {
+        fail MacError.CaptureStartFailed
+    }
+    buf.truncate(n.to_u64())
+    buf
+}

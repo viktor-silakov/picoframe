@@ -1,0 +1,15 @@
+Package {
+    name: "rtc_engine"
+    caps: [.Net, .Clock, .Random]
+    test_caps: [.Net, .Clock, .Random]
+    deps: [
+        Dep { name: "rtc_types", caps: [] }
+        Dep { name: "rtc_sdp", caps: [] }
+        Dep { name: "rtc_ice", caps: [] }
+        Dep { name: "rtc_dtls", caps: [], allow_ffi: true }
+        Dep { name: "rtc_srtp", caps: [], allow_ffi: true }
+        Dep { name: "rtc_rtp", caps: [] }
+        Dep { name: "rtc_bwe", caps: [] }
+        Dep { name: "rtc_sctp", caps: [] }
+    ]
+}

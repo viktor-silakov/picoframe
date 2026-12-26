@@ -1,0 +1,146 @@
+// Unit tests for shared_pacer
+
+test "pacer constants match header" {
+    assert TR_PACER_BITRATE_DROP_PERCENT == 5
+    assert TR_PACER_INITIAL_BYTES_PER_SEC == 2097152
+    assert TR_PACER_MIN_BYTES_PER_SEC == 524288
+    assert TR_PACER_MAX_BYTES_PER_SEC == 33554432
+    assert TR_PACER_COOLDOWN_NS == 500000000
+    assert TR_PACER_RECOVERY_DELAY_NS == 2000000000
+    assert TR_PACER_RECOVERY_STEP_NS == 1000000000
+    assert TR_PACER_MAX_BURST_NS == 20000000
+    assert TR_PACER_MIN_WAIT_NS == 1000000
+    assert TR_PACER_MAX_WAIT_NS == 250000000
+    assert TR_PACER_ABORT_SLICE_NS == 50000000
+}
+
+test "bitrate_dropped threshold and edge cases" {
+    assert !tr_pacer_bitrate_dropped(0, 0)
+    assert !tr_pacer_bitrate_dropped(-100, -200)
+    assert tr_pacer_bitrate_dropped(100, 0)
+    assert tr_pacer_bitrate_dropped(100, -5)
+    assert tr_pacer_bitrate_dropped(100, 95)
+    assert !tr_pacer_bitrate_dropped(100, 96)
+    assert tr_pacer_bitrate_dropped(101, 95)
+    assert !tr_pacer_bitrate_dropped(101, 96)
+    assert tr_pacer_bitrate_dropped(102, 96)
+    assert !tr_pacer_bitrate_dropped(102, 97)
+}
+
+test "bitrate_dropped does not overflow near i64 max" {
+    let huge: i64 = std.i64.MAX
+    assert !tr_pacer_bitrate_dropped(huge, huge)
+    assert tr_pacer_bitrate_dropped(huge, huge / 2)
+    assert tr_pacer_bitrate_dropped(huge, 1)
+}
+
+test "congest initializes, respects cooldown, halves, and floors at min" {
+    let c0: PacerClock = pacer_clock_new()
+    // Unlimited cap (0) transitions immediately to initial cap
+    let r1: PacerAdjustResult = tr_pacer_congest(c0, 0, 1000000000)
+    assert r1.cap == TR_PACER_INITIAL_BYTES_PER_SEC
+    assert r1.clock.last_congestion_ns == 1000000000
+    assert r1.clock.last_adjust_ns == 1000000000
+
+    // Inside cooldown window: cap unchanged, last_congestion_ns updated
+    let r2: PacerAdjustResult = tr_pacer_congest(r1.clock, r1.cap, 1200000000)
+    assert r2.cap == TR_PACER_INITIAL_BYTES_PER_SEC
+    assert r2.clock.last_congestion_ns == 1200000000
+    assert r2.clock.last_adjust_ns == 1000000000
+
+    // Backward clock also skips adjust when cap != 0
+    let r_back: PacerAdjustResult = tr_pacer_congest(r1.clock, r1.cap, 500000000)
+    assert r_back.cap == TR_PACER_INITIAL_BYTES_PER_SEC
+    assert r_back.clock.last_congestion_ns == 500000000
+    assert r_back.clock.last_adjust_ns == 1000000000
+
+    // After cooldown: halves cap
+    let r3: PacerAdjustResult = tr_pacer_congest(r2.clock, r2.cap, 1600000000)
+    assert r3.cap == TR_PACER_INITIAL_BYTES_PER_SEC / 2
+    assert r3.clock.last_adjust_ns == 1600000000
+
+    // Halving again hits TR_PACER_MIN_BYTES_PER_SEC (512 KiB/s)
+    let r4: PacerAdjustResult = tr_pacer_congest(r3.clock, r3.cap, 2200000000)
+    assert r4.cap == TR_PACER_MIN_BYTES_PER_SEC
+
+    // Cannot go below minimum
+    let r5: PacerAdjustResult = tr_pacer_congest(r4.clock, r4.cap, 3000000000)
+    assert r5.cap == TR_PACER_MIN_BYTES_PER_SEC
+}
+
+test "recover waits for delay, steps by 1.5x, and clears at max" {
+    let c: PacerClock = PacerClock {
+        last_congestion_ns: 1000000000,
+        last_adjust_ns: 1000000000,
+        next_allowed_ns: 0,
+    }
+    // Before 2s recovery delay
+    let r_early: PacerAdjustResult = tr_pacer_recover(c, 1000000, 2999999999)
+    assert r_early.cap == 1000000
+    assert r_early.clock.last_adjust_ns == 1000000000
+
+    // At exactly +2s: start = 3s, base = 2s, steps = 1 -> 1.5x
+    let r1: PacerAdjustResult = tr_pacer_recover(c, 1000000, 3000000000)
+    assert r1.cap == 1500000
+    assert r1.clock.last_adjust_ns == 3000000000
+
+    // At +3s from last adjust: 1 more step -> 2250000
+    let r2: PacerAdjustResult = tr_pacer_recover(r1.clock, r1.cap, 4000000000)
+    assert r2.cap == 2250000
+    assert r2.clock.last_adjust_ns == 4000000000
+
+    // Jump far ahead: hits TR_PACER_MAX_BYTES_PER_SEC and returns 0 (unlimited)
+    let r_max: PacerAdjustResult = tr_pacer_recover(r2.clock, r2.cap, 50000000000)
+    assert r_max.cap == 0
+    assert r_max.clock.last_adjust_ns == r2.clock.last_adjust_ns
+}
+
+test "recover guards against timestamp overflow" {
+    let c: PacerClock = PacerClock {
+        last_congestion_ns: std.u64.MAX - 100,
+        last_adjust_ns: 0,
+        next_allowed_ns: 0,
+    }
+    let r: PacerAdjustResult = tr_pacer_recover(c, 1000000, std.u64.MAX)
+    assert r.cap == 1000000
+    assert r.clock.last_congestion_ns == c.last_congestion_ns
+}
+
+test "reserve handles unlimited, burst floor, queueing, and byte overflow" {
+    let c0: PacerClock = pacer_clock_new()
+    // Unlimited cap or zero bytes returns 0 immediately
+    let r_unlim: PacerReserveResult = tr_pacer_reserve(c0, 0, 1000000000, 4096)
+    assert r_unlim.wait_until_ns == 0
+    assert r_unlim.cap == 0
+
+    let r_zero: PacerReserveResult = tr_pacer_reserve(c0, 1000000, 1000000000, 0)
+    assert r_zero.wait_until_ns == 0
+    assert r_zero.cap == 1000000
+
+    // Burst floor allows absorbing up to TR_PACER_MAX_BURST_NS (20ms) before waiting
+    let c1: PacerClock = PacerClock {
+        last_congestion_ns: 1000000000,
+        last_adjust_ns: 1000000000,
+        next_allowed_ns: 0,
+    }
+    // 10000 bytes at 1000000 B/s = 10ms slot; floor = 1000ms - 20ms = 980ms; next = 990ms <= 1000ms
+    let r_burst: PacerReserveResult = tr_pacer_reserve(c1, 1000000, 1000000000, 10000)
+    assert r_burst.wait_until_ns == 0
+    assert r_burst.clock.next_allowed_ns == 990000000
+
+    // Another 20000 bytes (20ms slot): next = 990ms + 20ms = 1010ms > 1000ms
+    let r_wait: PacerReserveResult = tr_pacer_reserve(r_burst.clock, r_burst.cap, 1000000000, 20000)
+    assert r_wait.wait_until_ns == 1010000000
+    assert r_wait.clock.next_allowed_ns == 1010000000
+
+    // Huge bytes clamps slot to TR_PACER_MAX_WAIT_NS (250ms)
+    let r_huge: PacerReserveResult = tr_pacer_reserve(c1, 1000000, 1000000000, std.u64.MAX)
+    assert r_huge.clock.next_allowed_ns == 980000000 + TR_PACER_MAX_WAIT_NS
+    assert r_huge.wait_until_ns == 980000000 + TR_PACER_MAX_WAIT_NS
+
+    // Recovery inside reserve clears cap and next_allowed_ns
+    let r_rec: PacerReserveResult = tr_pacer_reserve(r_wait.clock, r_wait.cap, 50000000000, 10000)
+    assert r_rec.cap == 0
+    assert r_rec.wait_until_ns == 0
+    assert r_rec.clock.next_allowed_ns == 0
+}

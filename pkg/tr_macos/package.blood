@@ -1,0 +1,23 @@
+Package {
+    name: "tr_macos"
+    caps: []
+    ffi: Ffi {
+        symbols: ["tr_mac_*"]
+        macos: Link {
+            c_sources: ["macos_bridge.m"]
+            c_flags: ["-fobjc-arc", "-Oz"]
+            frameworks: [
+                "ScreenCaptureKit",
+                "VideoToolbox",
+                "AudioToolbox",
+                "CoreMedia",
+                "CoreVideo",
+                "CoreGraphics",
+                "ApplicationServices",
+                "IOKit",
+                "AppKit",
+                "Foundation",
+            ]
+        }
+    }
+}

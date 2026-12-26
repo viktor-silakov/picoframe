@@ -1,0 +1,139 @@
+namespace tr_json
+
+test "builder emits nested object and array" {
+    let jb = JsonBuilder.new()
+    jb.obj_begin()
+    jb.kv_str("name", "tail\"remote")
+    jb.kv_int("port", -8080)
+    jb.kv_uint("bytes", 42)
+    jb.kv_bool("ok", true)
+    jb.kv_null("err")
+    jb.kv_arr_begin("items")
+    jb.put_str("a\nb")
+    jb.put_bool(false)
+    jb.put_null()
+    jb.arr_end()
+    jb.kv_obj_begin("meta")
+    jb.kv_double("ratio", 1.5)
+    jb.obj_end()
+    jb.obj_end()
+    let out = (move jb).take()?
+    assert out == "{\"name\":\"tail\\\"remote\",\"port\":-8080,\"bytes\":42,\"ok\":true,\"err\":null,\"items\":[\"a\\nb\",false,null],\"meta\":{\"ratio\":1.5}}"
+}
+
+test "builder escapes control characters" {
+    let jb = JsonBuilder.new()
+    jb.put_str("a\t\r\n\\b")
+    let out = (move jb).take()?
+    assert out == "\"a\\t\\r\\n\\\\b\""
+}
+
+test "builder formats non-finite floats as null" {
+    let jb = JsonBuilder.new()
+    jb.arr_begin()
+    jb.put_double(0.0 / 0.0)
+    jb.put_double(1.0 / 0.0)
+    jb.arr_end()
+    let out = (move jb).take()?
+    assert out == "[null,null]"
+}
+
+test "escape_inline_script escapes html and line separators" {
+    let input = std.bytes.Bytes.new()
+    input.push_str("<script>&")
+    // U+2028 = E2 80 A8, U+2029 = E2 80 A9
+    input.push_byte(226)
+    input.push_byte(128)
+    input.push_byte(168)
+    input.push_byte(226)
+    input.push_byte(128)
+    input.push_byte(169)
+    let raw = input.into_str()?
+    let escaped = escape_inline_script(raw)
+    assert escaped == "\\u003cscript\\u003e\\u0026\\u2028\\u2029"
+}
+
+test "parse object, array, primitives, and accessors" {
+    let doc = parse(" { \"name\" : \"tr\", \"count\": 7, \"ratio\": 2.25, \"ok\": true, \"none\": null, \"list\": [1, -2, \"x\"] } ")?
+    assert doc.is_obj()
+    assert doc.len() == 6
+
+    let .Some(name) = doc.get_view("name") else { assert false }
+    assert name.is_str()
+    assert name.as_str("") == "tr"
+    assert name.len() == 2
+
+    let .Some(count) = doc.get_view("count") else { assert false }
+    assert count.is_num()
+    assert count.is_int()
+    assert count.as_i64(0) == 7
+
+    let .Some(ratio) = doc.get_view("ratio") else { assert false }
+    assert ratio.is_num()
+    assert !ratio.is_int()
+    assert ratio.as_num(0.0) == 2.25
+
+    let .Some(ok) = doc.get_view("ok") else { assert false }
+    assert ok.is_bool()
+    assert ok.as_bool(false)
+
+    let .Some(none) = doc.get_view("none") else { assert false }
+    assert none.is_null()
+
+    let .Some(list) = doc.get_view("list") else { assert false }
+    assert list.is_arr()
+    assert list.len() == 3
+    let .Some(item1) = list.at_view(1) else { assert false }
+    assert item1.as_i64(0) == -2
+    assert list.at_view(3) is .None
+    assert doc.get_view("missing") is .None
+}
+
+test "parse string escapes and surrogate pair" {
+    let doc = parse("\"a\\nb\\t\\\\\\/\\\"\\u0041\\uD83D\\uDE00\"")?
+    assert doc.is_str()
+    assert doc.as_str("") == "a\nb\t\\/\"A😀"
+}
+
+test "parse rejects trailing garbage and bad escapes" {
+    let bad1 = try {
+        let _ = parse("123 456")?
+        false
+    } catch {
+        JsonError { .. } => true
+    }
+    assert bad1
+
+    let bad2 = try {
+        let _ = parse("\"\\x\"")?
+        false
+    } catch {
+        JsonError { .. } => true
+    }
+    assert bad2
+
+    let bad3 = try {
+        let _ = parse("[1,]")?
+        false
+    } catch {
+        JsonError { .. } => true
+    }
+    assert bad3
+}
+
+test "builder and parser roundtrip" {
+    let jb = JsonBuilder.new()
+    jb.obj_begin()
+    jb.kv_str("msg", "hello\n\"world\"")
+    jb.kv_int("n", -123456)
+    jb.kv_bool("flag", true)
+    jb.obj_end()
+    let encoded = (move jb).take()?
+    let decoded = parse(encoded)?
+    let .Some(msg) = decoded.get_view("msg") else { assert false }
+    assert msg.as_str("") == "hello\n\"world\""
+    let .Some(n) = decoded.get_view("n") else { assert false }
+    assert n.as_i64(0) == -123456
+    let .Some(flag) = decoded.get_view("flag") else { assert false }
+    assert flag.as_bool(false)
+}

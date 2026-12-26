@@ -1,0 +1,1139 @@
+// Pure RTP/RTCP header codec, SR/RR/PLI/FIR/NACK/TWCC builders and parsers,
+// RFC 4588 RTX builder, and H.264/H.265 NALU framing helpers.
+// Ported from tailrtc/src/rtp_rtcp.c to Blood v0.0.23.
+
+pub const RTP_HDR_LEN: u64 = 12
+pub const NTP_UNIX_EPOCH_DELTA: u64 = 2208988800
+pub const DEFAULT_MAX_PAYLOAD: u16 = 1180
+pub const DEFAULT_CLOCK_RATE_HZ: u32 = 90000
+
+pub const RTCP_PT_SR: u8 = 200
+pub const RTCP_PT_RR: u8 = 201
+pub const RTCP_PT_RTPFB: u8 = 205
+pub const RTCP_PT_PSFB: u8 = 206
+
+pub const RTCP_FMT_NACK: u8 = 1
+pub const RTCP_FMT_TWCC: u8 = 15
+pub const RTCP_FMT_PLI: u8 = 1
+pub const RTCP_FMT_FIR: u8 = 4
+
+pub const MAX_NACK_SEQS: u64 = 256
+
+pub const H264_NAL_STAP_A: u8 = 24
+pub const H264_NAL_FU_A: u8 = 28
+pub const H265_NAL_AP: u8 = 48
+pub const H265_NAL_FU: u8 = 49
+
+@derive(Copy)
+pub enum RtpError {
+    BufferTooShort,
+    InvalidHeader,
+    InvalidParam,
+    InvalidVersion,
+}
+
+// ---- Wrapping arithmetic helpers ----
+
+@overflow(wrap)
+pub fn add_u16_wrap(a: u16, b: u16) -> u16 {
+    a + b
+}
+
+@overflow(wrap)
+pub fn add_u32_wrap(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+@overflow(wrap)
+pub fn sub_u32_wrap(a: u32, b: u32) -> u32 {
+    a - b
+}
+
+// ---- Big-endian decode helpers ----
+
+pub fn rd_be16(buf: [u8], off: u64) -> u16 {
+    let b0: u16 = buf[off].to_u16()
+    let b1: u16 = buf[off + 1].to_u16()
+    (b0 << 8) | b1
+}
+
+pub fn rd_be32(buf: [u8], off: u64) -> u32 {
+    let b0: u32 = buf[off].to_u32()
+    let b1: u32 = buf[off + 1].to_u32()
+    let b2: u32 = buf[off + 2].to_u32()
+    let b3: u32 = buf[off + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+fn push_slice(mut out: std.bytes.Bytes, src: [u8], start: u64, len: u64) {
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(src[start + i])
+        i = i + 1
+    }
+}
+
+// ---- RTP sender state & RFC 8285 header extensions ----
+
+@derive(Copy)
+pub struct RtpSender {
+    pub ssrc: u32,
+    pub seq: u16,
+    pub pt: u8,
+    pub playout_delay_ext_id: u8,
+    pub twcc_ext_id: u8,
+    pub max_payload: u16,
+    pub playout_delay_packed: u32,
+    pub packets_sent: u32,
+    pub octets_sent: u32,
+    pub last_rtp_ts: u32,
+    pub last_rtp_mono_ms: u64,
+    pub clock_mono_ms: u64,
+    pub clock_rtp_ts: u32,
+}
+
+pub fn rtp_sender_new(ssrc: u32, pt: u8, max_payload: u16) -> RtpSender {
+    let eff_max: u16 = if max_payload > 256 { max_payload } else { DEFAULT_MAX_PAYLOAD }
+    RtpSender {
+        ssrc: ssrc,
+        seq: 1,
+        pt: pt,
+        playout_delay_ext_id: 0,
+        twcc_ext_id: 0,
+        max_payload: eff_max,
+        playout_delay_packed: 0,
+        packets_sent: 0,
+        octets_sent: 0,
+        last_rtp_ts: 0,
+        last_rtp_mono_ms: 0,
+        clock_mono_ms: 0,
+        clock_rtp_ts: 0,
+    }
+}
+
+fn valid_ext_id(ext_id: u8) -> bool {
+    ext_id >= 1 && ext_id <= 14
+}
+
+pub fn rtp_sender_set_playout_delay(mut sender: RtpSender, ext_id: u8) {
+    sender.playout_delay_ext_id = if valid_ext_id(ext_id) { ext_id } else { 0 }
+}
+
+pub fn rtp_sender_set_playout_delay_bounds(mut sender: RtpSender, min_10ms: u32, max_10ms: u32) {
+    sender.playout_delay_packed = ((min_10ms & 0x0FFF) << 12) | (max_10ms & 0x0FFF)
+}
+
+pub fn rtp_sender_update_playout_delay(mut sender: RtpSender, rtt_ms: f64) {
+    if !(rtt_ms > 0.0) {
+        return
+    }
+    let max_10ms: u32 = if rtt_ms < 3.0 {
+        0
+    } else if rtt_ms < 15.0 {
+        2
+    } else if rtt_ms >= 20.0 {
+        10
+    } else {
+        0xFFFF
+    }
+    if max_10ms <= 0x0FFF {
+        rtp_sender_set_playout_delay_bounds(mut sender, 0, max_10ms)
+    }
+}
+
+pub fn rtp_sender_set_twcc(mut sender: RtpSender, ext_id: u8) {
+    sender.twcc_ext_id = if valid_ext_id(ext_id) { ext_id } else { 0 }
+}
+
+pub fn rtp_ext_len(sender: RtpSender) -> u64 {
+    let has_pd: bool = valid_ext_id(sender.playout_delay_ext_id)
+    let has_twcc: bool = valid_ext_id(sender.twcc_ext_id)
+    if !has_pd && !has_twcc {
+        return 0
+    }
+    let body: u64 = 0
+    if has_pd {
+        body = body + 4
+    }
+    if has_twcc {
+        body = body + 3
+    }
+    // Pad to 4-byte boundary (RFC 8285)
+    let padded: u64 = ((body + 3) / 4) * 4
+    4 + padded
+}
+
+pub fn rtp_sender_header_len(sender: RtpSender) -> u64 {
+    RTP_HDR_LEN + rtp_ext_len(sender)
+}
+
+pub fn rtp_sender_twcc_offset(sender: RtpSender) -> u8 {
+    if !valid_ext_id(sender.twcc_ext_id) {
+        return 0
+    }
+    let has_pd: bool = valid_ext_id(sender.playout_delay_ext_id)
+    let pd_len: u64 = if has_pd { 4 } else { 0 }
+    // 12-byte RTP hdr + 4-byte ext hdr + optional 4-byte playout-delay + 1-byte TWCC element hdr
+    (RTP_HDR_LEN + 4 + pd_len + 1).to_u8()
+}
+
+pub fn rtp_effective_max_payload(sender: RtpSender) -> u64 {
+    let ext: u64 = rtp_ext_len(sender)
+    let mp: u64 = sender.max_payload.to_u64()
+    if mp > ext + 16 {
+        mp - ext
+    } else {
+        mp
+    }
+}
+
+fn take_next_seq(mut sender: RtpSender) -> u16 {
+    let s: u16 = sender.seq
+    sender.seq = add_u16_wrap(s, 1)
+    s
+}
+
+// ---- RTP header encoder & decoder ----
+
+@derive(Copy)
+pub struct RtpHeader {
+    pub version: u8,
+    pub padding: bool,
+    pub has_ext: bool,
+    pub csrc_count: u8,
+    pub marker: bool,
+    pub pt: u8,
+    pub seq: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+    pub header_len: u64,
+    pub has_playout_delay: bool,
+    pub playout_delay_ext_id: u8,
+    pub playout_delay_min_10ms: u16,
+    pub playout_delay_max_10ms: u16,
+    pub has_twcc: bool,
+    pub twcc_ext_id: u8,
+    pub twcc_seq: u16,
+    pub twcc_offset: u64,
+}
+
+pub fn write_rtp_header(sender: RtpSender, marker: bool, seq: u16, ts: u32, mut out: std.bytes.Bytes) -> u64 {
+    let has_pd: bool = valid_ext_id(sender.playout_delay_ext_id)
+    let has_twcc: bool = valid_ext_id(sender.twcc_ext_id)
+    let has_ext: bool = has_pd || has_twcc
+
+    let b0: u8 = if has_ext { 0x90 } else { 0x80 }
+    let m_bit: u8 = if marker { 0x80 } else { 0x00 }
+    let b1: u8 = m_bit | (sender.pt & 0x7F)
+    out.push_byte(b0)
+    out.push_byte(b1)
+    out.push_u16_be(seq)
+    out.push_u32_be(ts)
+    out.push_u32_be(sender.ssrc)
+    if !has_ext {
+        return RTP_HDR_LEN
+    }
+
+    let ext_total: u64 = rtp_ext_len(sender)
+    let ext_words: u16 = ((ext_total - 4) / 4).to_u16()
+    out.push_byte(0xBE)
+    out.push_byte(0xDE)
+    out.push_u16_be(ext_words)
+
+    let written: u64 = 4
+    if has_pd {
+        let packed: u32 = sender.playout_delay_packed
+        let min_d: u16 = ((packed >> 12) & 0x0FFF).to_u16()
+        let max_d: u16 = (packed & 0x0FFF).to_u16()
+        let id_len: u8 = (sender.playout_delay_ext_id << 4) | 2
+        out.push_byte(id_len)
+        out.push_byte(((min_d >> 4) & 0xFF).to_u8())
+        out.push_byte((((min_d & 0x0F) << 4) | ((max_d >> 8) & 0x0F)).to_u8())
+        out.push_byte((max_d & 0xFF).to_u8())
+        written = written + 4
+    }
+    if has_twcc {
+        // RFC 8285 1-byte header extension: transport-wide-cc (2-byte seq, stamped on send)
+        let id_len: u8 = (sender.twcc_ext_id << 4) | 1
+        out.push_byte(id_len)
+        out.push_byte(0x00)
+        out.push_byte(0x00)
+        written = written + 3
+    }
+    while written < ext_total {
+        out.push_byte(0x00)
+        written = written + 1
+    }
+    RTP_HDR_LEN + ext_total
+}
+
+pub fn parse_rtp_header(pkt: [u8]) -> RtpHeader fails { RtpError } {
+    if pkt.len() < RTP_HDR_LEN {
+        fail RtpError.BufferTooShort
+    }
+    let b0: u8 = pkt[0]
+    let b1: u8 = pkt[1]
+    let version: u8 = b0 >> 6
+    if version != 2 {
+        fail RtpError.InvalidVersion
+    }
+    let padding: bool = (b0 & 0x20) != 0
+    let has_ext: bool = (b0 & 0x10) != 0
+    let cc: u8 = b0 & 0x0F
+    let marker: bool = (b1 & 0x80) != 0
+    let pt: u8 = b1 & 0x7F
+    let seq: u16 = rd_be16(pkt, 2)
+    let ts: u32 = rd_be32(pkt, 4)
+    let ssrc: u32 = rd_be32(pkt, 8)
+
+    let hdr_len: u64 = RTP_HDR_LEN + (cc.to_u64() * 4)
+    if pkt.len() < hdr_len {
+        fail RtpError.BufferTooShort
+    }
+
+    let has_pd: bool = false
+    let pd_id: u8 = 0
+    let pd_min: u16 = 0
+    let pd_max: u16 = 0
+    let has_twcc: bool = false
+    let twcc_id: u8 = 0
+    let twcc_seq: u16 = 0
+    let twcc_off: u64 = 0
+
+    if has_ext {
+        if pkt.len() < hdr_len + 4 {
+            fail RtpError.BufferTooShort
+        }
+        let prof_hi: u8 = pkt[hdr_len]
+        let prof_lo: u8 = pkt[hdr_len + 1]
+        let ext_words: u64 = rd_be16(pkt, hdr_len + 2).to_u64()
+        let ext_body_start: u64 = hdr_len + 4
+        let ext_body_end: u64 = ext_body_start + (ext_words * 4)
+        if pkt.len() < ext_body_end {
+            fail RtpError.BufferTooShort
+        }
+        // Parse RFC 8285 1-byte header extensions (0xBEDE)
+        if prof_hi == 0xBE && prof_lo == 0xDE {
+            let pos: u64 = ext_body_start
+            while pos < ext_body_end {
+                let tag: u8 = pkt[pos]
+                if tag == 0x00 {
+                    // padding byte
+                    pos = pos + 1
+                } else if tag == 0x0F {
+                    // reserved 1-byte end marker
+                    break
+                } else {
+                    let ext_id: u8 = tag >> 4
+                    let ext_data_len: u64 = (tag & 0x0F).to_u64() + 1
+                    let data_pos: u64 = pos + 1
+                    if data_pos + ext_data_len > ext_body_end {
+                        fail RtpError.InvalidHeader
+                    }
+                    if ext_data_len == 3 && !has_pd {
+                        let d0: u16 = pkt[data_pos].to_u16()
+                        let d1: u16 = pkt[data_pos + 1].to_u16()
+                        let d2: u16 = pkt[data_pos + 2].to_u16()
+                        has_pd = true
+                        pd_id = ext_id
+                        pd_min = (d0 << 4) | (d1 >> 4)
+                        pd_max = ((d1 & 0x0F) << 8) | d2
+                    } else if ext_data_len == 2 && !has_twcc {
+                        has_twcc = true
+                        twcc_id = ext_id
+                        twcc_seq = rd_be16(pkt, data_pos)
+                        twcc_off = data_pos
+                    }
+                    pos = data_pos + ext_data_len
+                }
+            }
+        }
+        hdr_len = ext_body_end
+    }
+
+    RtpHeader {
+        version: version,
+        padding: padding,
+        has_ext: has_ext,
+        csrc_count: cc,
+        marker: marker,
+        pt: pt,
+        seq: seq,
+        timestamp: ts,
+        ssrc: ssrc,
+        header_len: hdr_len,
+        has_playout_delay: has_pd,
+        playout_delay_ext_id: pd_id,
+        playout_delay_min_10ms: pd_min,
+        playout_delay_max_10ms: pd_max,
+        has_twcc: has_twcc,
+        twcc_ext_id: twcc_id,
+        twcc_seq: twcc_seq,
+        twcc_offset: twcc_off,
+    }
+}
+
+// ---- RFC 4588 RTX packet builder ----
+
+pub fn rtp_build_rtx_packet(
+    orig_pkt: [u8],
+    orig_hdr_len: u64,
+    orig_payload_len: u64,
+    rtx_pt: u8,
+    rtx_ssrc: u32,
+    rtx_seq: u16,
+    twcc_offset: u8,
+    twcc_seq: u16,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { RtpError } {
+    if orig_hdr_len < RTP_HDR_LEN || orig_pkt.len() < orig_hdr_len + orig_payload_len {
+        fail RtpError.BufferTooShort
+    }
+    let orig_seq: u16 = rd_be16(orig_pkt, 2)
+    let stamp_twcc: bool = twcc_offset >= (RTP_HDR_LEN + 4).to_u8() &&
+        (twcc_offset.to_u64() + 2) <= orig_hdr_len
+    let twcc_off_u64: u64 = twcc_offset.to_u64()
+
+    // Bytes 0..12 with updated PT, seq, SSRC
+    out.push_byte(orig_pkt[0])
+    out.push_byte((orig_pkt[1] & 0x80) | (rtx_pt & 0x7F))
+    out.push_u16_be(rtx_seq)
+    push_slice(mut out, orig_pkt, 4, 4)
+    out.push_u32_be(rtx_ssrc)
+
+    // Header extensions (optional TWCC seq overwrite)
+    if orig_hdr_len > RTP_HDR_LEN {
+        if stamp_twcc {
+            push_slice(mut out, orig_pkt, RTP_HDR_LEN, twcc_off_u64 - RTP_HDR_LEN)
+            out.push_u16_be(twcc_seq)
+            let after: u64 = twcc_off_u64 + 2
+            if after < orig_hdr_len {
+                push_slice(mut out, orig_pkt, after, orig_hdr_len - after)
+            }
+        } else {
+            push_slice(mut out, orig_pkt, RTP_HDR_LEN, orig_hdr_len - RTP_HDR_LEN)
+        }
+    }
+
+    // RTX OSN (original sequence number) + payload
+    out.push_u16_be(orig_seq)
+    if orig_payload_len > 0 {
+        push_slice(mut out, orig_pkt, orig_hdr_len, orig_payload_len)
+    }
+    orig_hdr_len + 2 + orig_payload_len
+}
+
+// ---- RTCP SR / RR / PLI / FIR / NACK / TWCC builders ----
+
+pub fn rtcp_build_sr_clock(
+    sender: RtpSender,
+    clock_rate_hz: u32,
+    now_us_unix: u64,
+    now_ms_mono: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { RtpError } {
+    if clock_rate_hz == 0 {
+        fail RtpError.InvalidParam
+    }
+    let sec: u64 = (now_us_unix / 1000000) + NTP_UNIX_EPOCH_DELTA
+    let usec: u64 = now_us_unix % 1000000
+    let ntp_msw: u32 = sec.to_u32()
+    let ntp_lsw: u32 = ((usec << 32) / 1000000).to_u32()
+
+    let sr_rtp_ts: u32 = sender.last_rtp_ts
+    if sender.clock_mono_ms > 0 && now_ms_mono >= sender.clock_mono_ms {
+        let delta: u64 = ((now_ms_mono - sender.clock_mono_ms) * clock_rate_hz.to_u64()) / 1000
+        sr_rtp_ts = add_u32_wrap(sender.clock_rtp_ts, delta.to_u32())
+    } else if sender.last_rtp_mono_ms > 0 && now_ms_mono > sender.last_rtp_mono_ms {
+        let delta: u64 = ((now_ms_mono - sender.last_rtp_mono_ms) * clock_rate_hz.to_u64()) / 1000
+        sr_rtp_ts = add_u32_wrap(sr_rtp_ts, delta.to_u32())
+    }
+
+    out.push_byte(0x80)
+    out.push_byte(RTCP_PT_SR)
+    out.push_u16_be(6) // (28 / 4) - 1
+    out.push_u32_be(sender.ssrc)
+    out.push_u32_be(ntp_msw)
+    out.push_u32_be(ntp_lsw)
+    out.push_u32_be(sr_rtp_ts)
+    out.push_u32_be(sender.packets_sent)
+    out.push_u32_be(sender.octets_sent)
+    28
+}
+
+pub fn rtcp_build_sr(
+    sender: RtpSender,
+    now_us_unix: u64,
+    now_ms_mono: u64,
+    mut out: std.bytes.Bytes,
+) -> u64 fails { RtpError } {
+    rtcp_build_sr_clock(sender, DEFAULT_CLOCK_RATE_HZ, now_us_unix, now_ms_mono, mut out)?
+}
+
+@derive(Copy)
+pub struct RtcpSr {
+    pub ssrc: u32,
+    pub ntp_msw: u32,
+    pub ntp_lsw: u32,
+    pub rtp_ts: u32,
+    pub packets_sent: u32,
+    pub octets_sent: u32,
+}
+
+pub fn rtcp_parse_sr(pkt: [u8]) -> RtcpSr fails { RtpError } {
+    if pkt.len() < 28 {
+        fail RtpError.BufferTooShort
+    }
+    let v: u8 = pkt[0] >> 6
+    if v != 2 {
+        fail RtpError.InvalidVersion
+    }
+    if pkt[1] != RTCP_PT_SR {
+        fail RtpError.InvalidHeader
+    }
+    let words: u64 = rd_be16(pkt, 2).to_u64()
+    let pkt_bytes: u64 = (words + 1) * 4
+    if pkt_bytes < 28 || pkt_bytes > pkt.len() {
+        fail RtpError.BufferTooShort
+    }
+    RtcpSr {
+        ssrc: rd_be32(pkt, 4),
+        ntp_msw: rd_be32(pkt, 8),
+        ntp_lsw: rd_be32(pkt, 12),
+        rtp_ts: rd_be32(pkt, 16),
+        packets_sent: rd_be32(pkt, 20),
+        octets_sent: rd_be32(pkt, 24),
+    }
+}
+
+@derive(Copy)
+pub struct RtcpReportBlock {
+    pub ssrc: u32,
+    pub fraction_lost: u8,
+    pub cumulative_lost: u32,
+    pub ext_highest_seq: u32,
+    pub jitter: u32,
+    pub lsr: u32,
+    pub dlsr: u32,
+}
+
+pub fn rtcp_build_rr_empty(sender_ssrc: u32, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(0x80) // V=2, P=0, RC=0
+    out.push_byte(RTCP_PT_RR)
+    out.push_u16_be(1) // (8 / 4) - 1
+    out.push_u32_be(sender_ssrc)
+    8
+}
+
+pub fn rtcp_build_rr(sender_ssrc: u32, rb: RtcpReportBlock, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(0x81) // V=2, P=0, RC=1
+    out.push_byte(RTCP_PT_RR)
+    out.push_u16_be(7) // (32 / 4) - 1
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(rb.ssrc)
+    let lost_word: u32 = (rb.fraction_lost.to_u32() << 24) | (rb.cumulative_lost & 0x00FFFFFF)
+    out.push_u32_be(lost_word)
+    out.push_u32_be(rb.ext_highest_seq)
+    out.push_u32_be(rb.jitter)
+    out.push_u32_be(rb.lsr)
+    out.push_u32_be(rb.dlsr)
+    32
+}
+
+pub fn rtcp_build_pli(sender_ssrc: u32, media_ssrc: u32, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(0x80 | RTCP_FMT_PLI)
+    out.push_byte(RTCP_PT_PSFB)
+    out.push_u16_be(2) // (12 / 4) - 1
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(media_ssrc)
+    12
+}
+
+pub fn rtcp_build_fir(sender_ssrc: u32, media_ssrc: u32, fir_seq: u8, mut out: std.bytes.Bytes) -> u64 {
+    out.push_byte(0x80 | RTCP_FMT_FIR)
+    out.push_byte(RTCP_PT_PSFB)
+    out.push_u16_be(4) // (20 / 4) - 1
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(0) // unused media source SSRC for FIR
+    out.push_u32_be(media_ssrc)
+    out.push_byte(fir_seq)
+    out.push_byte(0)
+    out.push_byte(0)
+    out.push_byte(0)
+    20
+}
+
+pub fn rtcp_build_nack_fci(
+    sender_ssrc: u32,
+    media_ssrc: u32,
+    pid: u16,
+    blp: u16,
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    out.push_byte(0x80 | RTCP_FMT_NACK)
+    out.push_byte(RTCP_PT_RTPFB)
+    out.push_u16_be(3) // (16 / 4) - 1
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(media_ssrc)
+    out.push_u16_be(pid)
+    out.push_u16_be(blp)
+    16
+}
+
+pub fn rtcp_build_twcc(
+    sender_ssrc: u32,
+    media_ssrc: u32,
+    base_seq: u16,
+    packet_status_count: u16,
+    ref_time_64ms: u32,
+    fb_pkt_count: u8,
+    body: [u8],
+    mut out: std.bytes.Bytes,
+) -> u64 {
+    let raw_len: u64 = 20 + body.len()
+    let pad_len: u64 = (4 - (raw_len % 4)) % 4
+    let total_len: u64 = raw_len + pad_len
+    let words: u16 = ((total_len / 4) - 1).to_u16()
+    let p_bit: u8 = if pad_len > 0 { 0x20 } else { 0x00 }
+
+    out.push_byte(0x80 | p_bit | RTCP_FMT_TWCC)
+    out.push_byte(RTCP_PT_RTPFB)
+    out.push_u16_be(words)
+    out.push_u32_be(sender_ssrc)
+    out.push_u32_be(media_ssrc)
+    out.push_u16_be(base_seq)
+    out.push_u16_be(packet_status_count)
+    // 24-bit reference time + 8-bit fb_pkt_count
+    let ref_word: u32 = ((ref_time_64ms & 0x00FFFFFF) << 8) | fb_pkt_count.to_u32()
+    out.push_u32_be(ref_word)
+    out.push_bytes(body)
+    if pad_len > 0 {
+        let p: u64 = 0
+        while p + 1 < pad_len {
+            out.push_byte(0)
+            p = p + 1
+        }
+        out.push_byte(pad_len.to_u8())
+    }
+    total_len
+}
+
+// ---- RTCP compound packet parser ----
+
+@derive(Copy)
+pub struct RtcpFirState {
+    pub has_seq: bool,
+    pub last_seq: u8,
+}
+
+pub fn rtcp_fir_state_new() -> RtcpFirState {
+    RtcpFirState { has_seq: false, last_seq: 0 }
+}
+
+pub struct RtcpEvents {
+    pub got_sr: bool,
+    pub got_rr: bool,
+    pub got_pli: bool,
+    pub got_fir: bool,
+    pub got_nack: bool,
+    pub got_twcc: bool,
+    pub rtt_ms: f64,
+    pub nack_seqs: Vec<u16>,
+    pub twcc_offset: u64,
+    pub twcc_len: u64,
+}
+
+pub fn rtcp_compute_rtt_ms(now_us_unix: u64, lsr: u32, dlsr: u32) -> f64 {
+    if lsr == 0 {
+        return 0.0
+    }
+    let sec: u64 = (now_us_unix / 1000000) + NTP_UNIX_EPOCH_DELTA
+    let usec: u64 = now_us_unix % 1000000
+    let now_ntp_mid: u32 = (((sec & 0xFFFF) << 16) | (((usec << 16) / 1000000) & 0xFFFF)).to_u32()
+    let rtt_fixed: u32 = sub_u32_wrap(sub_u32_wrap(now_ntp_mid, lsr), dlsr)
+    if rtt_fixed < 0x80000000 {
+        (rtt_fixed.to_f64() / 65536.0) * 1000.0
+    } else {
+        0.0
+    }
+}
+
+pub fn rtcp_parse_compound(
+    pkt: [u8],
+    local_ssrc: u32,
+    now_us_unix: u64,
+    mut fir_state: RtcpFirState,
+) -> RtcpEvents {
+    let ev: RtcpEvents = RtcpEvents {
+        got_sr: false,
+        got_rr: false,
+        got_pli: false,
+        got_fir: false,
+        got_nack: false,
+        got_twcc: false,
+        rtt_ms: 0.0,
+        nack_seqs: Vec.new(),
+        twcc_offset: 0,
+        twcc_len: 0,
+    }
+    let len: u64 = pkt.len()
+    if len < 8 {
+        return ev
+    }
+
+    let off: u64 = 0
+    while off + 4 <= len {
+        let v: u8 = pkt[off] >> 6
+        let fmt_rc: u8 = pkt[off] & 0x1F
+        let pt: u8 = pkt[off + 1]
+        let words: u64 = rd_be16(pkt, off + 2).to_u64()
+        let pkt_bytes: u64 = (words + 1) * 4
+        if v != 2 || pkt_bytes > len - off {
+            break
+        }
+
+        if pt == RTCP_PT_SR && pkt_bytes >= 28 {
+            ev.got_sr = true
+        } else if pt == RTCP_PT_RR && pkt_bytes >= 8 {
+            ev.got_rr = true
+            let rb_off: u64 = off + 8
+            let i: u8 = 0
+            while i < fmt_rc && rb_off + 24 <= off + pkt_bytes {
+                let rb_ssrc: u32 = rd_be32(pkt, rb_off)
+                if rb_ssrc == local_ssrc {
+                    let lsr: u32 = rd_be32(pkt, rb_off + 16)
+                    let dlsr: u32 = rd_be32(pkt, rb_off + 20)
+                    let rtt: f64 = rtcp_compute_rtt_ms(now_us_unix, lsr, dlsr)
+                    if rtt > 0.0 {
+                        ev.rtt_ms = rtt
+                    }
+                }
+                rb_off = rb_off + 24
+                i = i + 1
+            }
+        } else if pt == RTCP_PT_RTPFB && pkt_bytes >= 12 {
+            if fmt_rc == RTCP_FMT_NACK && pkt_bytes >= 16 {
+                let media_ssrc: u32 = rd_be32(pkt, off + 8)
+                if media_ssrc == local_ssrc {
+                    ev.got_nack = true
+                    let fci: u64 = off + 12
+                    while fci + 4 <= off + pkt_bytes {
+                        let pid: u16 = rd_be16(pkt, fci)
+                        let blp: u16 = rd_be16(pkt, fci + 2)
+                        if ev.nack_seqs.len() < MAX_NACK_SEQS {
+                            ev.nack_seqs.push(pid)
+                        }
+                        let bit: u16 = 0
+                        while bit < 16 {
+                            let mask: u16 = 1 << bit
+                            if (blp & mask) != 0 && ev.nack_seqs.len() < MAX_NACK_SEQS {
+                                ev.nack_seqs.push(add_u16_wrap(pid, 1 + bit))
+                            }
+                            bit = bit + 1
+                        }
+                        fci = fci + 4
+                    }
+                }
+            } else if fmt_rc == RTCP_FMT_TWCC && pkt_bytes >= 20 {
+                ev.got_twcc = true
+                ev.twcc_offset = off
+                ev.twcc_len = pkt_bytes
+            }
+        } else if pt == RTCP_PT_PSFB && pkt_bytes >= 12 {
+            if fmt_rc == RTCP_FMT_PLI {
+                let media_ssrc: u32 = rd_be32(pkt, off + 8)
+                if media_ssrc == local_ssrc {
+                    ev.got_pli = true
+                }
+            } else if fmt_rc == RTCP_FMT_FIR && pkt_bytes >= 20 {
+                let fci: u64 = off + 12
+                while fci + 8 <= off + pkt_bytes {
+                    let fci_ssrc: u32 = rd_be32(pkt, fci)
+                    if fci_ssrc == local_ssrc {
+                        let fir_seq: u8 = pkt[fci + 4]
+                        if !fir_state.has_seq || fir_seq != fir_state.last_seq {
+                            ev.got_fir = true
+                            fir_state.has_seq = true
+                            fir_state.last_seq = fir_seq
+                        }
+                    }
+                    fci = fci + 8
+                }
+            }
+        }
+
+        off = off + pkt_bytes
+    }
+
+    ev
+}
+
+// ---- H.264 / H.265 NALU cursor & packetization helpers ----
+
+@derive(Copy)
+pub struct NalSpan {
+    pub start: u64,
+    pub len: u64,
+}
+
+@derive(Copy)
+pub struct NalCursor {
+    pub len: u64,
+    pub off: u64,
+    pub is_avcc: bool,
+}
+
+pub fn nal_cursor_new(buf_len: u64, is_avcc: bool) -> NalCursor {
+    NalCursor {
+        len: buf_len,
+        off: 0,
+        is_avcc: is_avcc,
+    }
+}
+
+fn is_start_code_4(buf: [u8], i: u64, len: u64) -> bool {
+    i + 4 <= len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1
+}
+
+fn is_start_code_3(buf: [u8], i: u64, len: u64) -> bool {
+    i + 3 <= len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1
+}
+
+pub fn nal_next(buf: [u8], mut cur: NalCursor) -> Option<NalSpan> {
+    if cur.is_avcc {
+        if cur.off + 4 > cur.len {
+            return .None
+        }
+        let nlen: u64 = rd_be32(buf, cur.off).to_u64()
+        cur.off = cur.off + 4
+        if nlen == 0 || nlen > cur.len - cur.off {
+            cur.off = cur.len
+            return .None
+        }
+        let start: u64 = cur.off
+        cur.off = cur.off + nlen
+        return .Some(NalSpan { start: start, len: nlen })
+    }
+
+    // Annex B: scan for 00 00 00 01 or 00 00 01 start codes
+    let len: u64 = cur.len
+    let i: u64 = cur.off
+    while i + 3 <= len {
+        let sc_len: u64 = if is_start_code_4(buf, i, len) {
+            4
+        } else if is_start_code_3(buf, i, len) {
+            3
+        } else {
+            0
+        }
+        if sc_len == 0 {
+            i = i + 1
+        } else {
+            let nal_start: u64 = i + sc_len
+            let j: u64 = nal_start
+            while j + 3 <= len {
+                if is_start_code_4(buf, j, len) || is_start_code_3(buf, j, len) {
+                    break
+                }
+                j = j + 1
+            }
+            let nal_end: u64 = if j + 3 <= len { j } else { len }
+            cur.off = nal_end
+            if nal_end > nal_start {
+                return .Some(NalSpan { start: nal_start, len: nal_end - nal_start })
+            }
+            i = nal_end
+        }
+    }
+    cur.off = len
+    .None
+}
+
+pub fn build_single_nal_packet(
+    mut sender: RtpSender,
+    nal: [u8],
+    rtp_ts: u32,
+    marker: bool,
+) -> std.bytes.Bytes {
+    let seq: u16 = take_next_seq(mut sender)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_rtp_header(sender, marker, seq, rtp_ts, mut out)
+    out.push_bytes(nal)
+    sender.packets_sent = add_u32_wrap(sender.packets_sent, 1)
+    sender.octets_sent = add_u32_wrap(sender.octets_sent, nal.len().to_u32())
+    sender.last_rtp_ts = rtp_ts
+    out
+}
+
+pub fn build_stap_a_packet(
+    mut sender: RtpSender,
+    sps: [u8],
+    pps: [u8],
+    rtp_ts: u32,
+) -> std.bytes.Bytes {
+    let seq: u16 = take_next_seq(mut sender)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_rtp_header(sender, false, seq, rtp_ts, mut out)
+
+    let sps_nri: u8 = sps[0] & 0x60
+    let pps_nri: u8 = pps[0] & 0x60
+    let nri: u8 = if sps_nri > pps_nri { sps_nri } else { pps_nri }
+    out.push_byte(nri | H264_NAL_STAP_A)
+    out.push_u16_be(sps.len().to_u16())
+    out.push_bytes(sps)
+    out.push_u16_be(pps.len().to_u16())
+    out.push_bytes(pps)
+
+    let payload_len: u32 = (1 + 2 + sps.len() + 2 + pps.len()).to_u32()
+    sender.packets_sent = add_u32_wrap(sender.packets_sent, 1)
+    sender.octets_sent = add_u32_wrap(sender.octets_sent, payload_len)
+    sender.last_rtp_ts = rtp_ts
+    out
+}
+
+pub fn build_hevc_ap_packet(
+    mut sender: RtpSender,
+    vps: [u8],
+    sps: [u8],
+    pps: [u8],
+    rtp_ts: u32,
+) -> std.bytes.Bytes fails { RtpError } {
+    if vps.len() < 2 || sps.len() < 2 || pps.len() < 2 {
+        fail RtpError.InvalidParam
+    }
+    let seq: u16 = take_next_seq(mut sender)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_rtp_header(sender, false, seq, rtp_ts, mut out)
+
+    let f_bit: u8 = (vps[0] | sps[0] | pps[0]) & 0x80
+    let t0: u8 = vps[1] & 0x07
+    let t1: u8 = sps[1] & 0x07
+    let t2: u8 = pps[1] & 0x07
+    let min_tid: u8 = if t0 < t1 { t0 } else { t1 }
+    if t2 < min_tid {
+        min_tid = t2
+    }
+    if min_tid == 0 {
+        min_tid = 1
+    }
+
+    out.push_byte(f_bit | (H265_NAL_AP << 1))
+    out.push_byte(min_tid)
+    out.push_u16_be(vps.len().to_u16())
+    out.push_bytes(vps)
+    out.push_u16_be(sps.len().to_u16())
+    out.push_bytes(sps)
+    out.push_u16_be(pps.len().to_u16())
+    out.push_bytes(pps)
+
+    let payload_len: u32 = (2 + 2 + vps.len() + 2 + sps.len() + 2 + pps.len()).to_u32()
+    sender.packets_sent = add_u32_wrap(sender.packets_sent, 1)
+    sender.octets_sent = add_u32_wrap(sender.octets_sent, payload_len)
+    sender.last_rtp_ts = rtp_ts
+    out
+}
+
+@derive(Copy)
+pub enum NalFraming {
+    AnnexB,
+    Avcc,
+}
+
+@derive(Copy)
+pub enum RtpVideoCodec {
+    H264,
+    H265,
+}
+
+pub fn build_fu_fragments(
+    mut sender: RtpSender,
+    nal: [u8],
+    rtp_ts: u32,
+    is_last_nal: bool,
+    codec: RtpVideoCodec,
+) -> Vec<std.bytes.Bytes> {
+    let is_h265: bool = match codec {
+        RtpVideoCodec.H265 => true,
+        RtpVideoCodec.H264 => false,
+    }
+    let pkts: Vec<std.bytes.Bytes> = Vec.new()
+    let nal_len: u64 = nal.len()
+    if is_h265 && nal_len <= 2 {
+        pkts.push(build_single_nal_packet(mut sender, nal, rtp_ts, is_last_nal))
+        return pkts
+    }
+    if !is_h265 && nal_len <= 1 {
+        pkts.push(build_single_nal_packet(mut sender, nal, rtp_ts, is_last_nal))
+        return pkts
+    }
+
+    let nal_hdr_len: u64 = if is_h265 { 2 } else { 1 }
+    let fu_hdr_len: u64 = if is_h265 { 3 } else { 2 }
+    let fu_type: u8 = if is_h265 {
+        (nal[0] >> 1) & 0x3F
+    } else {
+        nal[0] & 0x1F
+    }
+    let fu_p0: u8 = if is_h265 {
+        (nal[0] & 0x81) | (H265_NAL_FU << 1)
+    } else {
+        (nal[0] & 0xE0) | H264_NAL_FU_A
+    }
+    let fu_p1: u8 = if is_h265 { nal[1] } else { 0 }
+
+    let max_frag: u64 = rtp_effective_max_payload(sender) - fu_hdr_len
+    let offset: u64 = nal_hdr_len
+    while offset < nal_len {
+        let rem: u64 = nal_len - offset
+        let chunk: u64 = if rem > max_frag { max_frag } else { rem }
+        let is_first: bool = offset == nal_hdr_len
+        let is_end: bool = (offset + chunk) == nal_len
+        let marker: bool = is_last_nal && is_end
+
+        let seq: u16 = take_next_seq(mut sender)
+        let pkt: std.bytes.Bytes = std.bytes.Bytes.new()
+        write_rtp_header(sender, marker, seq, rtp_ts, mut pkt)
+
+        let fu_hdr: u8 = fu_type
+        if is_first {
+            fu_hdr = fu_hdr | 0x80
+        }
+        if is_end {
+            fu_hdr = fu_hdr | 0x40
+        }
+        pkt.push_byte(fu_p0)
+        if is_h265 {
+            pkt.push_byte(fu_p1)
+        }
+        pkt.push_byte(fu_hdr)
+        push_slice(mut pkt, nal, offset, chunk)
+
+        let payload_len: u32 = (fu_hdr_len + chunk).to_u32()
+        sender.packets_sent = add_u32_wrap(sender.packets_sent, 1)
+        sender.octets_sent = add_u32_wrap(sender.octets_sent, payload_len)
+        sender.last_rtp_ts = rtp_ts
+        pkts.push(pkt)
+        offset = offset + chunk
+    }
+    pkts
+}
+
+fn packetize_nal_stream(
+    mut sender: RtpSender,
+    frame: [u8],
+    mut cur: NalCursor,
+    first_span: NalSpan,
+    rtp_ts: u32,
+    codec: RtpVideoCodec,
+    mut out: Vec<std.bytes.Bytes>,
+) {
+    let max_pay: u64 = rtp_effective_max_payload(sender)
+    let cur_span: NalSpan = first_span
+    while true {
+        let next_opt: Option<NalSpan> = nal_next(frame, mut cur)
+        let is_last: bool = match next_opt {
+            .Some(_) => false,
+            .None => true,
+        }
+        let nal: [u8] = frame[cur_span.start..cur_span.start + cur_span.len]
+        if cur_span.len <= max_pay {
+            out.push(build_single_nal_packet(mut sender, nal, rtp_ts, is_last))
+        } else {
+            let frags: Vec<std.bytes.Bytes> = build_fu_fragments(mut sender, nal, rtp_ts, is_last, codec)
+            let fi: u64 = 0
+            while fi < frags.len() {
+                out.push(frags[fi].clone())
+                fi = fi + 1
+            }
+        }
+        match next_opt {
+            .Some(ns) => {
+                cur_span = ns
+            }
+            .None => {
+                break
+            }
+        }
+    }
+}
+
+pub fn h264_packetize_frame(
+    mut sender: RtpSender,
+    frame: [u8],
+    framing: NalFraming,
+    rtp_ts: u32,
+    is_keyframe: bool,
+    sps: [u8],
+    pps: [u8],
+) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.new()
+    if frame.len() == 0 {
+        return out
+    }
+    let is_avcc: bool = match framing {
+        NalFraming.Avcc => true,
+        NalFraming.AnnexB => false,
+    }
+    let cur: NalCursor = nal_cursor_new(frame.len(), is_avcc)
+    let first_span: NalSpan = match nal_next(frame, mut cur) {
+        .Some(sp) => sp,
+        .None => {
+            return out
+        }
+    }
+    if is_keyframe && sps.len() > 0 && pps.len() > 0 {
+        let max_pay: u64 = rtp_effective_max_payload(sender)
+        let stap_len: u64 = 1 + 2 + sps.len() + 2 + pps.len()
+        if stap_len <= max_pay {
+            out.push(build_stap_a_packet(mut sender, sps, pps, rtp_ts))
+        } else {
+            out.push(build_single_nal_packet(mut sender, sps, rtp_ts, false))
+            out.push(build_single_nal_packet(mut sender, pps, rtp_ts, false))
+        }
+    }
+    packetize_nal_stream(mut sender, frame, mut cur, first_span, rtp_ts, RtpVideoCodec.H264, mut out)
+    out
+}
+
+pub fn h265_packetize_frame(
+    mut sender: RtpSender,
+    frame: [u8],
+    framing: NalFraming,
+    rtp_ts: u32,
+    is_keyframe: bool,
+    vps: [u8],
+    sps: [u8],
+    pps: [u8],
+) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.new()
+    if frame.len() == 0 {
+        return out
+    }
+    let is_avcc: bool = match framing {
+        NalFraming.Avcc => true,
+        NalFraming.AnnexB => false,
+    }
+    let cur: NalCursor = nal_cursor_new(frame.len(), is_avcc)
+    let first_span: NalSpan = match nal_next(frame, mut cur) {
+        .Some(sp) => sp,
+        .None => {
+            return out
+        }
+    }
+    if is_keyframe && vps.len() > 0 && sps.len() > 0 && pps.len() > 0 {
+        let max_pay: u64 = rtp_effective_max_payload(sender)
+        let ap_len: u64 = 2 + 2 + vps.len() + 2 + sps.len() + 2 + pps.len()
+        if ap_len <= max_pay && vps.len() >= 2 && sps.len() >= 2 && pps.len() >= 2 {
+            match (try build_hevc_ap_packet(mut sender, vps, sps, pps, rtp_ts)) {
+                Ok(ap) => out.push(ap)
+                Err(_) => {}
+            }
+        } else {
+            out.push(build_single_nal_packet(mut sender, vps, rtp_ts, false))
+            out.push(build_single_nal_packet(mut sender, sps, rtp_ts, false))
+            out.push(build_single_nal_packet(mut sender, pps, rtp_ts, false))
+        }
+    }
+    packetize_nal_stream(mut sender, frame, mut cur, first_span, rtp_ts, RtpVideoCodec.H265, mut out)
+    out
+}

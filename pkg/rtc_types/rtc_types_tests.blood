@@ -1,0 +1,145 @@
+// Unit tests for rtc_types (tailrtc.h types/constants and slab.c ring buffer).
+
+test "constants match tailrtc headers" {
+    assert AUDIO_MAX_PAYLOAD == 1200
+    assert DEFAULT_MIN_BITRATE_BPS == 300000
+    assert SLAB_SLOTS == 2048
+    assert SLAB_MASK == 2047
+    assert SLAB_SLOT_SIZE == 1500
+    assert DATACHANNEL_MAX_MESSAGE_SIZE == 262144
+}
+
+test "video codec enum roundtrip" {
+    let h264: RtcVideoCodec = RtcVideoCodec.H264
+    let h265: RtcVideoCodec = RtcVideoCodec.H265
+    assert video_codec_to_u32(h264) == 0
+    assert video_codec_to_u32(h265) == 1
+    assert video_codec_to_u32(video_codec_from_u32(0)) == 0
+    assert video_codec_to_u32(video_codec_from_u32(1)) == 1
+    assert video_codec_to_u32(video_codec_from_u32(99)) == 0
+}
+
+test "config and stats defaults" {
+    let cfg: Config = config_default()
+    assert cfg.min_bitrate_bps == 300000
+    assert cfg.max_bitrate_bps == 0
+    assert cfg.mtu == 1200
+    assert cfg.tailscale_only == false
+
+    let st: Stats = stats_default()
+    assert st.connected == false
+    assert st.ice_connected == false
+    assert st.dtls_connected == false
+    assert st.packets_sent == 0
+    assert st.slab_drops == 0
+    assert video_codec_to_u32(st.negotiated_codec) == 0
+    assert st.negotiated_h265_profile_id == 0
+}
+
+test "be16 and be32 read write helpers" {
+    let buf: Vec<u8> = [0, 0, 0, 0]
+    wr_be16(mut buf, 0, 0x1234)
+    assert buf[0] == 0x12
+    assert buf[1] == 0x34
+    assert rtc_rd_be16(buf, 0) == 0x1234
+
+    wr_be32(mut buf, 0, 0x89ABCDEF)
+    assert buf[0] == 0x89
+    assert buf[1] == 0xAB
+    assert buf[2] == 0xCD
+    assert buf[3] == 0xEF
+    assert rtc_rd_be32(buf, 0) == 0x89ABCDEF
+}
+
+test "slab acquire commit peek release basic" {
+    let s: Slab = slab_with_capacity(4)
+    assert slab_used(s) == 0
+    assert slab_is_empty(s) == true
+    assert slab_is_full(s) == false
+
+    let empty_peek: SlabPeekResult = slab_peek_slot(s)
+    match empty_peek.idx {
+        .None => assert true,
+        .Some(_) => assert false,
+    }
+
+    let acq: Option<u32> = slab_acquire_write(mut s)
+    match acq {
+        .Some(idx) => {
+            assert idx == 0
+            let pkt: Vec<u8> = [0x80, 0x60, 0x00, 0x01]
+            slab_commit_write_ex(mut s, idx, pkt, 12, 16, 4200)
+            assert slab_used(s) == 1
+            assert slab_is_empty(s) == false
+
+            let peek: SlabPeekResult = slab_peek_slot(s)
+            match peek.idx {
+                .Some(pidx) => assert pidx == 0,
+                .None => assert false,
+            }
+            match peek.slot {
+                .Some(slot) => {
+                    assert slot.len == 4
+                    assert slot.hdr_len == 12
+                    assert slot.twcc_offset == 16
+                    assert slot.enqueue_ms == 4200
+                    assert slot.data[0] == 0x80
+                    assert slot.data[3] == 0x01
+                }
+                .None => assert false,
+            }
+
+            slab_release_read(mut s, 0)
+            assert slab_used(s) == 0
+            assert slab_is_empty(s) == true
+        }
+        .None => assert false,
+    }
+}
+
+test "slab full drops and wraparound" {
+    let s: Slab = slab_with_capacity(2)
+    let a0: Option<u32> = slab_acquire_write(mut s)
+    match a0 {
+        .Some(idx) => slab_commit_write(mut s, idx, [10], 100),
+        .None => assert false,
+    }
+    let a1: Option<u32> = slab_acquire_write(mut s)
+    match a1 {
+        .Some(idx) => slab_commit_write(mut s, idx, [20], 200),
+        .None => assert false,
+    }
+
+    assert slab_used(s) == 2
+    assert slab_is_full(s) == true
+
+    // Third write must drop and increment drops counter
+    let a2: Option<u32> = slab_acquire_write(mut s)
+    match a2 {
+        .None => assert true,
+        .Some(_) => assert false,
+    }
+    assert slab_drops(s) == 1
+
+    // Release one slot and verify wraparound write succeeds
+    slab_release_read(mut s, 0)
+    assert slab_used(s) == 1
+    let a3: Option<u32> = slab_acquire_write(mut s)
+    match a3 {
+        .Some(idx) => {
+            assert idx == 2
+            slab_commit_write(mut s, idx, [30], 300)
+            assert slab_used(s) == 2
+            slab_release_read(mut s, 1)
+            let p: SlabPeekResult = slab_peek_slot(s)
+            match p.slot {
+                .Some(slot) => {
+                    assert slot.data[0] == 30
+                    assert slot.enqueue_ms == 300
+                }
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+}

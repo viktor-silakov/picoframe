@@ -1,0 +1,154 @@
+// Unit tests for pure STUN/ICE codec, parser/builder, CRC-32, demux, and Tailscale IP checks.
+
+fn make_tx_id() -> std.bytes.Bytes {
+    let tx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u8 = 1
+    while i <= 12 {
+        tx.push_byte(i)
+        i = i + 1
+    }
+    tx
+}
+
+fn make_dummy_hmac(len: u64, fill: u8) -> std.bytes.Bytes {
+    let h: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < len {
+        h.push_byte(fill)
+        i = i + 1
+    }
+    h
+}
+
+fn make_rfrag() -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x72) // 'r'
+    b.push_byte(0x66) // 'f'
+    b.push_byte(0x72) // 'r'
+    b.push_byte(0x61) // 'a'
+    b.push_byte(0x67) // 'g'
+    b
+}
+
+fn make_lfrag() -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_byte(0x6C) // 'l'
+    b.push_byte(0x66) // 'f'
+    b.push_byte(0x72) // 'r'
+    b.push_byte(0x61) // 'a'
+    b.push_byte(0x67) // 'g'
+    b
+}
+
+test "crc32 standard check value" {
+    // IEEE 802.3 CRC-32("123456789") == 0xCBF43926
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_byte(0x31)
+    data.push_byte(0x32)
+    data.push_byte(0x33)
+    data.push_byte(0x34)
+    data.push_byte(0x35)
+    data.push_byte(0x36)
+    data.push_byte(0x37)
+    data.push_byte(0x38)
+    data.push_byte(0x39)
+    assert crc32(data.view_of()) == 0xCBF43926
+}
+
+test "demux packet kinds RFC 5761 and RFC 7983" {
+    let pkt: std.bytes.Bytes = std.bytes.Bytes.new()
+    pkt.push_byte(0x00)
+    pkt.push_byte(0x01)
+    assert demux_packet(pkt.view_of()) == PktKind.Stun
+
+    let dtls: std.bytes.Bytes = std.bytes.Bytes.new()
+    dtls.push_byte(22)
+    dtls.push_byte(0xFE)
+    assert demux_packet(dtls.view_of()) == PktKind.Dtls
+
+    let rtp: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtp.push_byte(128)
+    rtp.push_byte(96)
+    assert demux_packet(rtp.view_of()) == PktKind.Rtp
+
+    let rtcp: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp.push_byte(128)
+    rtcp.push_byte(200)
+    assert demux_packet(rtcp.view_of()) == PktKind.Rtcp
+
+    let short: std.bytes.Bytes = std.bytes.Bytes.new()
+    short.push_byte(0)
+    assert demux_packet(short.view_of()) == PktKind.Unknown
+}
+
+test "tailscale IPv4 and IPv6 range checks" {
+    assert is_tailscale_ipv4(ipv4_from_octets(100, 64, 0, 1))
+    assert is_tailscale_ipv4(ipv4_from_octets(100, 127, 255, 254))
+    assert !is_tailscale_ipv4(ipv4_from_octets(100, 63, 255, 255))
+    assert !is_tailscale_ipv4(ipv4_from_octets(100, 128, 0, 0))
+    assert !is_tailscale_ipv4(ipv4_from_octets(192, 168, 1, 10))
+
+    // Tailscale ULA fd7a:115c:a1e0::1
+    assert is_tailscale_ipv6(0xFD7A115C, 0xA1E00000, 0, 1)
+    // Non-Tailscale ULA fd7a:115c:a1e1::1
+    assert !is_tailscale_ipv6(0xFD7A115C, 0xA1E10000, 0, 1)
+    // IPv4-mapped ::ffff:100.100.100.100
+    let mapped_ts: u32 = ipv4_from_octets(100, 100, 100, 100)
+    assert is_tailscale_ipv6(0, 0, 0x0000FFFF, mapped_ts)
+    // IPv4-mapped ::ffff:10.0.0.1
+    assert !is_tailscale_ipv6(0, 0, 0x0000FFFF, ipv4_from_octets(10, 0, 0, 1))
+}
+
+test "peer_addr_eq handles IPv4-mapped IPv6 equivalence" {
+    let ip: u32 = ipv4_from_octets(100, 80, 1, 2)
+    let a: PeerAddr = peer_addr_v4(ip, 5000)
+    let b: PeerAddr = peer_addr_v6(0, 0, 0x0000FFFF, ip, 5000, 0)
+    let c: PeerAddr = peer_addr_v4(ip, 5001)
+    assert peer_addr_eq(a, b)
+    assert !peer_addr_eq(a, c)
+}
+
+test "build and parse binding request roundtrip" {
+    let tx: std.bytes.Bytes = make_tx_id()
+    let remote: std.bytes.Bytes = make_rfrag()
+    let local: std.bytes.Bytes = make_lfrag()
+    let mi: std.bytes.Bytes = make_dummy_hmac(20, 0xAB)
+    let uname: std.bytes.Bytes = build_username(remote.view_of(), local.view_of())?
+    let pkt: std.bytes.Bytes = build_binding_request(
+        remote.view_of(),
+        local.view_of(),
+        0x0102030405060708,
+        tx.view_of(),
+        mi.view_of(),
+    )?
+    let parsed: ParsedBindingRequest = parse_binding_request(pkt.view_of(), uname.view_of())?
+    assert parsed.saw_username && !parsed.use_candidate && !parsed.mi_is_sha256 && parsed.mi_len == 20 && parsed.has_fp && parsed.fp_valid
+}
+
+test "build and parse binding response IPv4 and IPv6 XOR-MAPPED-ADDRESS" {
+    let tx: std.bytes.Bytes = make_tx_id()
+    let mapped4: PeerAddr = peer_addr_v4(ipv4_from_octets(100, 64, 1, 2), 49152)
+    let mi1: std.bytes.Bytes = make_dummy_hmac(20, 0x11)
+    let resp4: std.bytes.Bytes = build_binding_response(tx.view_of(), mapped4, mi1.view_of(), false)?
+    let parsed4: ParsedBindingResponse = parse_binding_response(resp4.view_of())?
+    let decoded4: PeerAddr = decode_xor_mapped_addr(resp4.view_of(), 24, 8, tx.view_of())?
+    assert !parsed4.is_error && !parsed4.mi_is_sha256 && parsed4.has_fp && parsed4.fp_valid && peer_addr_eq(decoded4, mapped4)
+
+    let mapped6: PeerAddr = peer_addr_v6(0xFD7A115C, 0xA1E01234, 0x56789ABC, 0xDEF00001, 51820, 0)
+    let mi256: std.bytes.Bytes = make_dummy_hmac(32, 0x22)
+    let resp6: std.bytes.Bytes = build_binding_response(tx.view_of(), mapped6, mi256.view_of(), true)?
+    let parsed6: ParsedBindingResponse = parse_binding_response(resp6.view_of())?
+    let decoded6: PeerAddr = decode_xor_mapped_addr(resp6.view_of(), 24, 20, tx.view_of())?
+    assert !parsed6.is_error && parsed6.mi_is_sha256 && parsed6.mi_len == 32 && parsed6.has_fp && parsed6.fp_valid && peer_addr_eq(decoded6, mapped6)
+}
+
+test "is_zero_tx_id and pad4 helpers" {
+    let z: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_zero_bytes(mut z, 12)
+    assert is_zero_tx_id(z.view_of())
+    assert !is_zero_tx_id(make_tx_id().view_of())
+    assert pad4(0) == 0
+    assert pad4(1) == 4
+    assert pad4(4) == 4
+    assert pad4(5) == 8
+}

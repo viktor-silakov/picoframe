@@ -1,0 +1,1245 @@
+// Port of tailrtc/src/tailrtc_bwe.h and tailrtc/src/bwe/{rate,trend,owd,loss}.h
+// Pure TWCC + Trendline delay-based GCC bandwidth estimator.
+
+pub const BWE_PKT_RING: u64 = 4096
+pub const BWE_PKT_MASK: u64 = 4095
+pub const BWE_FB_WIN: u64 = 16384
+pub const BWE_FB_MASK: u64 = 16383
+pub const BWE_TREND_WINDOW: u64 = 20
+pub const BWE_ACK_WINDOW: u64 = 64
+
+pub const BWE_DEFAULT_MIN_BPS: u64 = 300000
+pub const BWE_DEFAULT_MAX_BPS: u64 = 25000000
+
+// Rate estimator windows (microseconds)
+pub const BWE_ACK_WINDOW_US: i64 = 350000
+pub const BWE_FAST_ACK_WINDOW_US: i64 = 120000
+pub const BWE_SENT_BUCKET_US: i64 = 20000
+
+// Trendline delay estimator constants
+pub const BWE_BURST_GROUP_US: i64 = 5000
+pub const BWE_BURST_MAX_RECV_US: i64 = 35000
+pub const BWE_TREND_GAIN: f64 = 4.0
+pub const BWE_TREND_SMOOTH: f64 = 0.9
+pub const BWE_K_UP: f64 = 0.0087
+pub const BWE_K_DOWN: f64 = 0.00018
+pub const BWE_MIN_THRESH_MS: f64 = 6.0
+pub const BWE_MAX_THRESH_MS: f64 = 600.0
+pub const BWE_MAX_THRESH_DT_MS: f64 = 100.0
+pub const BWE_OVERUSE_TIME_MS: f64 = 85.0
+
+// OWD baseline constants (microseconds)
+pub const BWE_OWD_WIN_US: i64 = 10000000
+pub const BWE_OWD_FLOOR_EPOCH_US: i64 = 800000
+pub const BWE_OWD_SILENCE_US: i64 = 1200000
+
+// Bandwidth usage states
+pub const BW_NORMAL: i64 = 0
+pub const BW_UNDERUSE: i64 = 1
+pub const BW_OVERUSE: i64 = 2
+
+// AIMD rate controller states
+pub const RATE_INCREASE: i64 = 0
+pub const RATE_HOLD: i64 = 1
+pub const RATE_DECREASE: i64 = 2
+
+@derive(Copy)
+pub struct BweSentPkt {
+    pub twcc_seq: u64,
+    pub size_bytes: u64,
+    pub valid: bool,
+    pub reported: bool,
+    pub loss_win_id: u64,
+    pub send_time_us: i64,
+}
+
+@derive(Copy)
+pub struct BweBurst {
+    pub valid: bool,
+    pub first_send_us: i64,
+    pub last_send_us: i64,
+    pub first_recv_us: i64,
+    pub last_recv_us: i64,
+}
+
+@derive(Copy)
+pub struct BweTrendPt {
+    pub arrival_ms: f64,
+    pub smoothed_delay_ms: f64,
+}
+
+@derive(Copy)
+pub struct BweAckSample {
+    pub time_us: i64,
+    pub bytes: u64,
+}
+
+pub struct Bwe {
+    pub min_bps: u64,
+    pub max_bps: u64,
+    pub delay_target_bps: u64,
+    pub loss_target_bps: u64,
+    pub target_bps: u64,
+    pub last_notified_bps: u64,
+    pub last_notify_us: i64,
+
+    // Reference time unwrapping for 24-bit TWCC ref_time (64 ms units)
+    pub has_ref_time: bool,
+    pub last_ref_time_24: i64,
+    pub ref_time_base_us: i64,
+
+    // 5 ms send-burst inter-arrival state
+    pub prev_burst: BweBurst,
+    pub cur_burst: BweBurst,
+
+    // Trendline delay estimator
+    pub accumulated_delay_ms: f64,
+    pub smoothed_delay_ms: f64,
+    pub first_arrival_ms: f64,
+    pub has_first_arrival: bool,
+    pub last_trend_arrival_ms: f64,
+    pub prev_modified_trend: f64,
+    pub threshold_ms: f64,
+    pub overuse_time_ms: f64,
+    pub overuse_counter: i64,
+    pub num_deltas: u64,
+    pub trend_hist: [BweTrendPt; 20],
+    pub trend_count: u64,
+    pub trend_head: u64,
+    pub bw_state: i64,
+
+    // AIMD rate controller
+    pub rate_state: i64,
+    pub last_rate_update_us: i64,
+    pub last_overuse_us: i64,
+    pub transient_overuse_since_us: i64,
+    pub last_decrease_us: i64,
+    pub fb_max_send_us: i64,
+    pub has_fb_max_send: bool,
+    pub had_overuse: bool,
+    pub was_idle_alr: bool,
+    pub idle_exit_us: i64,
+    pub burst_ramp_until_us: i64,
+    pub roam_pause_until_us: i64,
+    pub last_pkt_recv_us: i64,
+    pub last_pkt_send_us: i64,
+    pub last_send_us: i64,
+    pub sender_idle_gap_us: i64,
+    pub last_pkt_seq: u64,
+    pub overuse_ep_start_us: i64,
+    pub overuse_ep_owd_us: i64,
+    pub overuse_ep_min_owd_us: i64,
+    pub overuse_ep_max_owd_us: i64,
+    pub last_fb_min_owd_us: i64,
+    pub overuse_ep_sent_bps: f64,
+    pub last_delay_max_bps: u64,
+    pub last_delay_max_us: i64,
+
+    // Acknowledged bitrate estimator (350 ms sliding window + 120 ms fast window)
+    pub ack_ring: [BweAckSample; 64],
+    pub ack_head: u64,
+    pub ack_count: u64,
+    pub acked_bps: f64,
+    pub fast_acked_bps: f64,
+
+    // Relative one-way queuing delay tracker (2-bucket windowed min-OWD)
+    pub has_owd: bool,
+    pub last_owd_us: i64,
+    pub owd_win_cur_us: i64,
+    pub owd_win_prev_us: i64,
+    pub owd_win_start_us: i64,
+    pub owd_anchor_us: i64,
+    pub owd_anchor_sent_bps: f64,
+    pub owd_anchor_acked_bps: f64,
+    pub last_owd_change_us: i64,
+    pub owd_floor_cur_us: i64,
+    pub owd_floor_prev_us: i64,
+    pub owd_floor_start_us: i64,
+    pub owd_floor_ref_sent_bps: f64,
+    pub owd_step_jump_us: i64,
+    pub owd_floor_flat_epochs: i64,
+    pub owd_base_dropped: bool,
+    pub owd_drop_us: i64,
+    pub qdelay_high_since_us: i64,
+    pub qdelay_elev_since_us: i64,
+    pub rev_shift_since_us: i64,
+    pub rev_shift_owd_us: i64,
+    pub rev_shift_rtt_ms: f64,
+    pub last_min_q_ms: f64,
+    pub qdelay_ms: f64,
+
+    // Sent bitrate estimator (350 ms sliding window, 20 ms buckets)
+    pub sent_rate_ring: [BweAckSample; 64],
+    pub sent_rate_head: u64,
+    pub sent_rate_count: u64,
+    pub sent_bucket_start_us: i64,
+    pub sent_bps: f64,
+
+    // Loss-based controller
+    pub loss_win_id: u64,
+    pub loss_win_recv: u64,
+    pub loss_win_lost: u64,
+    pub loss_win_start_us: i64,
+    pub last_loss_decrease_us: i64,
+    pub last_loss_rate: f64,
+
+    // Propagation RTT tracking (2-bucket windowed min-RTT in ms; 0 if unmeasured)
+    pub rtt_ms: f64,
+    pub min_rtt_ms: f64,
+    pub rtt_win_cur_ms: f64,
+    pub rtt_win_prev_ms: f64,
+    pub rtt_win_start_us: i64,
+}
+
+// ---- Math / clamp helpers ----
+
+priv fn clamp_bps(v: f64, lo: u64, hi: u64) -> u64 {
+    if v < lo.to_f64() {
+        return lo
+    }
+    if v > hi.to_f64() {
+        return hi
+    }
+    v.to_u64()
+}
+
+priv fn fabs(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    x
+}
+
+priv fn i64_abs(x: i64) -> i64 {
+    if x < 0 {
+        return 0 - x
+    }
+    x
+}
+
+priv fn i64_min(a: i64, b: i64) -> i64 {
+    if a < b {
+        return a
+    }
+    b
+}
+
+priv fn u64_min(a: u64, b: u64) -> u64 {
+    if a < b {
+        return a
+    }
+    b
+}
+
+priv fn is_finite_pos(x: f64) -> bool {
+    x > 0.0 && x == x && x < 1.0e300
+}
+
+priv fn empty_burst() -> BweBurst {
+    BweBurst {
+        valid: false,
+        first_send_us: 0,
+        last_send_us: 0,
+        first_recv_us: 0,
+        last_recv_us: 0,
+    }
+}
+
+priv fn empty_trend_pt() -> BweTrendPt {
+    BweTrendPt {
+        arrival_ms: 0.0,
+        smoothed_delay_ms: 0.0,
+    }
+}
+
+priv fn empty_ack_sample() -> BweAckSample {
+    BweAckSample {
+        time_us: 0,
+        bytes: 0,
+    }
+}
+
+// ---- Initialization & RTT (tailrtc_bwe.h / bwe.c) ----
+
+pub fn bwe_new(min_bps_in: u64, max_bps_in: u64) -> Bwe {
+    let min_bps: u64 = if min_bps_in > 0 { min_bps_in } else { BWE_DEFAULT_MIN_BPS }
+    let raw_max: u64 = if max_bps_in > 0 { max_bps_in } else { BWE_DEFAULT_MAX_BPS }
+    let max_bps: u64 = if raw_max < min_bps { min_bps } else { raw_max }
+    let start_bps: u64 = clamp_bps(4000000.0, min_bps, max_bps)
+    let z_pt = empty_trend_pt()
+    let z_ack = empty_ack_sample()
+
+    Bwe {
+        min_bps: min_bps,
+        max_bps: max_bps,
+        delay_target_bps: start_bps,
+        loss_target_bps: max_bps,
+        target_bps: start_bps,
+        last_notified_bps: start_bps,
+        last_notify_us: 0,
+
+        has_ref_time: false,
+        last_ref_time_24: 0,
+        ref_time_base_us: 0,
+
+        prev_burst: empty_burst(),
+        cur_burst: empty_burst(),
+
+        accumulated_delay_ms: 0.0,
+        smoothed_delay_ms: 0.0,
+        first_arrival_ms: 0.0,
+        has_first_arrival: false,
+        last_trend_arrival_ms: 0.0,
+        prev_modified_trend: 0.0,
+        threshold_ms: 12.5,
+        overuse_time_ms: -1.0,
+        overuse_counter: 0,
+        num_deltas: 0,
+        trend_hist: [z_pt; 20],
+        trend_count: 0,
+        trend_head: 0,
+        bw_state: BW_NORMAL,
+
+        rate_state: RATE_INCREASE,
+        last_rate_update_us: 0,
+        last_overuse_us: 0,
+        transient_overuse_since_us: 0,
+        last_decrease_us: 0,
+        fb_max_send_us: 0,
+        has_fb_max_send: false,
+        had_overuse: false,
+        was_idle_alr: false,
+        idle_exit_us: 0,
+        burst_ramp_until_us: 0,
+        roam_pause_until_us: 0,
+        last_pkt_recv_us: 0,
+        last_pkt_send_us: 0,
+        last_send_us: 0,
+        sender_idle_gap_us: 0,
+        last_pkt_seq: 0,
+        overuse_ep_start_us: 0,
+        overuse_ep_owd_us: 0,
+        overuse_ep_min_owd_us: 0,
+        overuse_ep_max_owd_us: 0,
+        last_fb_min_owd_us: 0,
+        overuse_ep_sent_bps: 0.0,
+        last_delay_max_bps: 0,
+        last_delay_max_us: 0,
+
+        ack_ring: [z_ack; 64],
+        ack_head: 0,
+        ack_count: 0,
+        acked_bps: 0.0,
+        fast_acked_bps: 0.0,
+
+        has_owd: false,
+        last_owd_us: 0,
+        owd_win_cur_us: 0,
+        owd_win_prev_us: 0,
+        owd_win_start_us: 0,
+        owd_anchor_us: 0,
+        owd_anchor_sent_bps: 0.0,
+        owd_anchor_acked_bps: 0.0,
+        last_owd_change_us: 0,
+        owd_floor_cur_us: 0,
+        owd_floor_prev_us: 0,
+        owd_floor_start_us: 0,
+        owd_floor_ref_sent_bps: 0.0,
+        owd_step_jump_us: 0,
+        owd_floor_flat_epochs: 0,
+        owd_base_dropped: false,
+        owd_drop_us: 0,
+        qdelay_high_since_us: 0,
+        qdelay_elev_since_us: 0,
+        rev_shift_since_us: 0,
+        rev_shift_owd_us: 0,
+        rev_shift_rtt_ms: 0.0,
+        last_min_q_ms: 0.0,
+        qdelay_ms: 0.0,
+
+        sent_rate_ring: [z_ack; 64],
+        sent_rate_head: 0,
+        sent_rate_count: 0,
+        sent_bucket_start_us: 0,
+        sent_bps: 0.0,
+
+        loss_win_id: 1,
+        loss_win_recv: 0,
+        loss_win_lost: 0,
+        loss_win_start_us: 0,
+        last_loss_decrease_us: 0,
+        last_loss_rate: 0.0,
+
+        rtt_ms: 0.0,
+        min_rtt_ms: 0.0,
+        rtt_win_cur_ms: 0.0,
+        rtt_win_prev_ms: 0.0,
+        rtt_win_start_us: 0,
+    }
+}
+
+pub fn bwe_set_limits(mut bwe: Bwe, min_bps_in: u64, max_bps_in: u64) {
+    if min_bps_in > 0 {
+        bwe.min_bps = min_bps_in
+    }
+    if max_bps_in > 0 {
+        bwe.max_bps = max_bps_in
+    }
+    if bwe.max_bps < bwe.min_bps {
+        bwe.max_bps = bwe.min_bps
+    }
+    bwe.delay_target_bps = clamp_bps(bwe.delay_target_bps.to_f64(), bwe.min_bps, bwe.max_bps)
+    bwe.loss_target_bps = clamp_bps(bwe.loss_target_bps.to_f64(), bwe.min_bps, bwe.max_bps)
+    let combined: u64 = u64_min(bwe.delay_target_bps, bwe.loss_target_bps)
+    bwe.target_bps = clamp_bps(combined.to_f64(), bwe.min_bps, bwe.max_bps)
+}
+
+pub fn bwe_on_rtt(mut bwe: Bwe, rtt_ms: f64, now_us: i64) {
+    if !is_finite_pos(rtt_ms) {
+        return
+    }
+    bwe.rtt_ms = rtt_ms
+    if bwe.rtt_win_cur_ms <= 0.0 {
+        bwe.rtt_win_cur_ms = rtt_ms
+        bwe.rtt_win_prev_ms = rtt_ms
+        bwe.rtt_win_start_us = now_us
+    } else if now_us > 0 && bwe.rtt_win_start_us == 0 {
+        bwe.rtt_win_start_us = now_us
+        if rtt_ms < bwe.rtt_win_cur_ms {
+            bwe.rtt_win_cur_ms = rtt_ms
+        }
+    } else if now_us > bwe.rtt_win_start_us && (now_us - bwe.rtt_win_start_us) >= 5000000 {
+        if (now_us - bwe.rtt_win_start_us) >= 10000000 {
+            bwe.rtt_win_prev_ms = rtt_ms
+        } else {
+            bwe.rtt_win_prev_ms = bwe.rtt_win_cur_ms
+        }
+        bwe.rtt_win_cur_ms = rtt_ms
+        bwe.rtt_win_start_us = now_us
+    } else if rtt_ms < bwe.rtt_win_cur_ms {
+        bwe.rtt_win_cur_ms = rtt_ms
+    }
+    if bwe.rtt_win_prev_ms > 0.0 && bwe.rtt_win_prev_ms < bwe.rtt_win_cur_ms {
+        bwe.min_rtt_ms = bwe.rtt_win_prev_ms
+    } else {
+        bwe.min_rtt_ms = bwe.rtt_win_cur_ms
+    }
+}
+
+pub struct InitialRttResult {
+    pub bwe: Bwe,
+    pub updated_target_bps: Option<u64>,
+}
+
+pub fn bwe_on_initial_rtt(move bwe: Bwe, rtt_ms: f64) -> InitialRttResult {
+    if !is_finite_pos(rtt_ms) {
+        return InitialRttResult { bwe: bwe, updated_target_bps: .None }
+    }
+    let now_us: i64 = bwe.last_rate_update_us
+    bwe_on_rtt(mut bwe, rtt_ms, now_us)
+    if rtt_ms >= 20.0 {
+        return InitialRttResult { bwe: bwe, updated_target_bps: .None }
+    }
+    if bwe.had_overuse || bwe.num_deltas != 0 {
+        return InitialRttResult { bwe: bwe, updated_target_bps: .None }
+    }
+    let start_bps: f64 = if rtt_ms < 15.0 {
+        if bwe.max_bps >= 30000000 { 18000000.0 } else { 12000000.0 }
+    } else {
+        10000000.0
+    }
+    let init_start: u64 = clamp_bps(start_bps, bwe.min_bps, bwe.max_bps)
+    if init_start <= bwe.delay_target_bps {
+        return InitialRttResult { bwe: bwe, updated_target_bps: .None }
+    }
+    bwe.delay_target_bps = init_start
+    let combined: u64 = u64_min(bwe.delay_target_bps, bwe.loss_target_bps)
+    bwe.target_bps = clamp_bps(combined.to_f64(), bwe.min_bps, bwe.max_bps)
+    bwe.last_notified_bps = bwe.target_bps
+    let out: u64 = bwe.target_bps
+    InitialRttResult { bwe: bwe, updated_target_bps: .Some(out) }
+}
+
+// ---- Rate estimators (bwe/rate.h) ----
+
+priv fn rate_window_estimate(
+    ring: [BweAckSample; 64],
+    count: u64,
+    now_us: i64,
+    window_us: i64,
+    use_ema: bool,
+    cur_bps: f64
+) -> f64 {
+    let win_res = loop (i: u64 = 0, ws: i64 = now_us, fb: i64 = 0, has_fb: bool = false) {
+        if i >= count {
+            break (ws, fb, has_fb)
+        }
+        let t: i64 = ring[i].time_us
+        if now_us > t {
+            let age: i64 = now_us - t
+            if age <= window_us {
+                let nws: i64 = if t < ws { t } else { ws }
+                continue(i + 1, nws, fb, has_fb)
+            } else if age <= 1000000 {
+                if !has_fb || t > fb {
+                    continue(i + 1, ws, t, true)
+                }
+            }
+        }
+        continue(i + 1, ws, fb, has_fb)
+    }
+
+    let raw_win_start: i64 = win_res.0
+    let fallback_start: i64 = win_res.1
+    let has_fallback: bool = win_res.2
+
+    if raw_win_start == now_us && !use_ema {
+        return 0.0
+    }
+    let win_start_us: i64 = if raw_win_start == now_us && has_fallback {
+        fallback_start
+    } else {
+        raw_win_start
+    }
+    if now_us <= win_start_us {
+        return cur_bps
+    }
+    let span_us: i64 = now_us - win_start_us
+    if span_us < 40000 {
+        return cur_bps
+    }
+
+    let sum_bytes: u64 = loop (i: u64 = 0, acc: u64 = 0) {
+        if i >= count {
+            break acc
+        }
+        let t: i64 = ring[i].time_us
+        let add: u64 = if t > win_start_us && t <= now_us { ring[i].bytes } else { 0 }
+        continue(i + 1, acc + add)
+    }
+
+    if sum_bytes == 0 {
+        return cur_bps
+    }
+    if !use_ema && sum_bytes < 2400 {
+        return 0.0
+    }
+    let inst_bps: f64 = (sum_bytes.to_f64() * 8.0 * 1000000.0) / span_us.to_f64()
+    if !use_ema || cur_bps <= 0.0 {
+        return inst_bps
+    }
+    let alpha: f64 = if inst_bps < cur_bps { 0.55 } else { 0.35 }
+    (1.0 - alpha) * cur_bps + alpha * inst_bps
+}
+
+pub fn sent_estimator_update(mut bwe: Bwe, send_time_us: i64, sent_bytes: u64) {
+    if sent_bytes == 0 {
+        return
+    }
+    if bwe.sent_rate_count > 0 &&
+       send_time_us >= bwe.sent_bucket_start_us &&
+       (send_time_us - bwe.sent_bucket_start_us) < BWE_SENT_BUCKET_US {
+        let last: u64 = (bwe.sent_rate_head + BWE_ACK_WINDOW - 1) % BWE_ACK_WINDOW
+        let prev = bwe.sent_rate_ring[last]
+        bwe.sent_rate_ring[last] = BweAckSample {
+            time_us: send_time_us,
+            bytes: prev.bytes + sent_bytes,
+        }
+        return
+    }
+    let head: u64 = bwe.sent_rate_head
+    bwe.sent_rate_ring[head] = BweAckSample {
+        time_us: send_time_us,
+        bytes: sent_bytes,
+    }
+    bwe.sent_rate_head = (head + 1) % BWE_ACK_WINDOW
+    if bwe.sent_rate_count < BWE_ACK_WINDOW {
+        bwe.sent_rate_count = bwe.sent_rate_count + 1
+    }
+    bwe.sent_bucket_start_us = send_time_us
+    bwe.sent_bps = rate_window_estimate(
+        bwe.sent_rate_ring,
+        bwe.sent_rate_count,
+        send_time_us,
+        BWE_ACK_WINDOW_US,
+        true,
+        bwe.sent_bps
+    )
+}
+
+pub fn ack_estimator_update(mut bwe: Bwe, now_us: i64, acked_bytes: u64) {
+    if acked_bytes == 0 {
+        return
+    }
+    let head: u64 = bwe.ack_head
+    bwe.ack_ring[head] = BweAckSample {
+        time_us: now_us,
+        bytes: acked_bytes,
+    }
+    bwe.ack_head = (head + 1) % BWE_ACK_WINDOW
+    if bwe.ack_count < BWE_ACK_WINDOW {
+        bwe.ack_count = bwe.ack_count + 1
+    }
+    bwe.acked_bps = rate_window_estimate(
+        bwe.ack_ring,
+        bwe.ack_count,
+        now_us,
+        BWE_ACK_WINDOW_US,
+        true,
+        bwe.acked_bps
+    )
+    bwe.fast_acked_bps = rate_window_estimate(
+        bwe.ack_ring,
+        bwe.ack_count,
+        now_us,
+        BWE_FAST_ACK_WINDOW_US,
+        false,
+        bwe.fast_acked_bps
+    )
+}
+
+pub fn bwe_is_idle_alr(bwe: Bwe) -> bool {
+    bwe.sent_bps > 0.0 &&
+    bwe.sent_bps < 500000.0 &&
+    bwe.sent_bps < 0.5 * bwe.delay_target_bps.to_f64() &&
+    bwe.sent_bps < 0.5 * bwe.target_bps.to_f64()
+}
+
+pub fn bwe_is_low_idle(bwe: Bwe) -> bool {
+    bwe_is_idle_alr(bwe) ||
+    (bwe.sent_bps > 0.0 &&
+     bwe.sent_bps < 1000000.0 &&
+     bwe.sent_bps < 0.25 * bwe.delay_target_bps.to_f64() &&
+     bwe.acked_bps >= 0.50 * bwe.sent_bps &&
+     bwe.last_loss_rate < 0.02)
+}
+
+pub fn bwe_is_semi_idle_healthy(bwe: Bwe) -> bool {
+    bwe.sent_bps > 0.0 &&
+    bwe.sent_bps < 2500000.0 &&
+    bwe.sent_bps < 0.20 * bwe.delay_target_bps.to_f64() &&
+    bwe.acked_bps >= 0.50 * bwe.sent_bps &&
+    bwe.last_loss_rate < 0.02
+}
+
+pub fn bwe_is_severe_mismatch(bwe: Bwe) -> bool {
+    bwe.qdelay_ms > 75.0 &&
+    bwe.fast_acked_bps > 0.0 &&
+    bwe.sent_bps >= 2500000.0 &&
+    bwe.fast_acked_bps < 0.55 * bwe.sent_bps &&
+    (bwe.acked_bps <= 0.0 || bwe.acked_bps < 0.72 * bwe.sent_bps)
+}
+
+pub fn bwe_wan_factor(bwe: Bwe) -> f64 {
+    let rtt_ms: f64 = if bwe.min_rtt_ms > 0.0 { bwe.min_rtt_ms } else { bwe.rtt_ms }
+    if rtt_ms <= 20.0 {
+        return 0.0
+    }
+    if rtt_ms >= 80.0 {
+        return 1.0
+    }
+    (rtt_ms - 20.0) / 60.0
+}
+
+// ---- Trendline delay estimator (bwe/trend.h) ----
+
+pub fn trendline_reset_bursts(mut bwe: Bwe) {
+    bwe.prev_burst = empty_burst()
+    bwe.cur_burst = empty_burst()
+    bwe.accumulated_delay_ms = 0.0
+    bwe.smoothed_delay_ms = 0.0
+    bwe.has_first_arrival = false
+    bwe.prev_modified_trend = 0.0
+    bwe.threshold_ms = 12.5
+    bwe.trend_count = 0
+    bwe.trend_head = 0
+    bwe.overuse_time_ms = -1.0
+    bwe.overuse_counter = 0
+    bwe.bw_state = BW_NORMAL
+}
+
+priv fn trendline_linear_fit(bwe: Bwe) -> f64 {
+    if bwe.trend_count < 2 {
+        return 0.0
+    }
+    let sums = loop (i: u64 = 0, sx: f64 = 0.0, sy: f64 = 0.0) {
+        if i >= bwe.trend_count {
+            break (sx, sy)
+        }
+        let pt = bwe.trend_hist[i]
+        continue(i + 1, sx + pt.arrival_ms, sy + pt.smoothed_delay_ms)
+    }
+    let n: f64 = bwe.trend_count.to_f64()
+    let x_avg: f64 = sums.0 / n
+    let y_avg: f64 = sums.1 / n
+    let cov = loop (i: u64 = 0, num: f64 = 0.0, den: f64 = 0.0) {
+        if i >= bwe.trend_count {
+            break (num, den)
+        }
+        let pt = bwe.trend_hist[i]
+        let dx: f64 = pt.arrival_ms - x_avg
+        let dy: f64 = pt.smoothed_delay_ms - y_avg
+        continue(i + 1, num + dx * dy, den + dx * dx)
+    }
+    if cov.1 <= 1.0e-9 {
+        return 0.0
+    }
+    cov.0 / cov.1
+}
+
+pub fn trendline_update(mut bwe: Bwe, recv_time_ms: f64, delay_delta_ms: f64) {
+    if !bwe.has_first_arrival {
+        bwe.has_first_arrival = true
+        bwe.first_arrival_ms = recv_time_ms
+        bwe.last_trend_arrival_ms = recv_time_ms
+    }
+
+    let raw_dt: f64 = recv_time_ms - bwe.last_trend_arrival_ms
+    let clamped_lo: f64 = if raw_dt < 0.0 { 0.0 } else { raw_dt }
+    let delta_t_ms: f64 = if clamped_lo > 500.0 { 500.0 } else { clamped_lo }
+    bwe.last_trend_arrival_ms = recv_time_ms
+
+    let next_deltas: u64 = bwe.num_deltas + 1
+    bwe.num_deltas = if next_deltas > 1000 { 1000 } else { next_deltas }
+
+    bwe.accumulated_delay_ms = bwe.accumulated_delay_ms + delay_delta_ms
+    bwe.smoothed_delay_ms = BWE_TREND_SMOOTH * bwe.smoothed_delay_ms +
+                            (1.0 - BWE_TREND_SMOOTH) * bwe.accumulated_delay_ms
+
+    let rel_arrival_ms: f64 = recv_time_ms - bwe.first_arrival_ms
+    let head: u64 = bwe.trend_head
+    bwe.trend_hist[head] = BweTrendPt {
+        arrival_ms: rel_arrival_ms,
+        smoothed_delay_ms: bwe.smoothed_delay_ms,
+    }
+    bwe.trend_head = (head + 1) % BWE_TREND_WINDOW
+    if bwe.trend_count < BWE_TREND_WINDOW {
+        bwe.trend_count = bwe.trend_count + 1
+    }
+
+    let trend: f64 = if bwe.trend_count >= 5 { trendline_linear_fit(bwe) } else { 0.0 }
+    let min_deltas: f64 = if bwe.num_deltas < 60 { bwe.num_deltas.to_f64() } else { 60.0 }
+    let modified_trend: f64 = min_deltas * trend * BWE_TREND_GAIN
+
+    if modified_trend > bwe.threshold_ms {
+        if bwe.overuse_time_ms < 0.0 {
+            bwe.overuse_time_ms = delta_t_ms * 0.5
+        } else {
+            bwe.overuse_time_ms = bwe.overuse_time_ms + delta_t_ms
+        }
+        bwe.overuse_counter = bwe.overuse_counter + 1
+        if bwe.overuse_time_ms > BWE_OVERUSE_TIME_MS &&
+           bwe.overuse_counter > 1 &&
+           modified_trend >= bwe.prev_modified_trend {
+            bwe.overuse_time_ms = 0.0
+            bwe.overuse_counter = 0
+            bwe.bw_state = BW_OVERUSE
+        }
+    } else if modified_trend < (0.0 - bwe.threshold_ms) {
+        bwe.overuse_time_ms = -1.0
+        bwe.overuse_counter = 0
+        bwe.bw_state = BW_UNDERUSE
+    } else {
+        bwe.overuse_time_ms = -1.0
+        bwe.overuse_counter = 0
+        bwe.bw_state = BW_NORMAL
+    }
+
+    let abs_trend: f64 = fabs(modified_trend)
+    if abs_trend <= bwe.threshold_ms + 15.0 {
+        let thresh_dt_ms: f64 = if delta_t_ms > BWE_MAX_THRESH_DT_MS {
+            BWE_MAX_THRESH_DT_MS
+        } else {
+            delta_t_ms
+        }
+        let next_thresh: f64 = if abs_trend < bwe.threshold_ms {
+            bwe.threshold_ms - BWE_K_DOWN * bwe.threshold_ms * thresh_dt_ms
+        } else {
+            bwe.threshold_ms + BWE_K_UP * (abs_trend - bwe.threshold_ms) * thresh_dt_ms
+        }
+        if next_thresh < BWE_MIN_THRESH_MS {
+            bwe.threshold_ms = BWE_MIN_THRESH_MS
+        } else if next_thresh > BWE_MAX_THRESH_MS {
+            bwe.threshold_ms = BWE_MAX_THRESH_MS
+        } else {
+            bwe.threshold_ms = next_thresh
+        }
+    }
+
+    bwe.prev_modified_trend = modified_trend
+}
+
+pub fn burst_add_packet(mut bwe: Bwe, send_us: i64, recv_us: i64) {
+    if !bwe.cur_burst.valid {
+        bwe.cur_burst = BweBurst {
+            valid: true,
+            first_send_us: send_us,
+            last_send_us: send_us,
+            first_recv_us: recv_us,
+            last_recv_us: recv_us,
+        }
+        return
+    }
+
+    if send_us < bwe.cur_burst.first_send_us {
+        return
+    }
+
+    if (send_us - bwe.cur_burst.first_send_us) <= BWE_BURST_GROUP_US &&
+       (recv_us - bwe.cur_burst.first_recv_us) <= BWE_BURST_MAX_RECV_US {
+        if send_us >= bwe.cur_burst.last_send_us {
+            bwe.cur_burst = BweBurst {
+                valid: true,
+                first_send_us: bwe.cur_burst.first_send_us,
+                last_send_us: send_us,
+                first_recv_us: bwe.cur_burst.first_recv_us,
+                last_recv_us: recv_us,
+            }
+        }
+        return
+    }
+
+    if bwe.prev_burst.valid {
+        let send_delta_ms: f64 = (bwe.cur_burst.last_send_us - bwe.prev_burst.last_send_us).to_f64() / 1000.0
+        let recv_delta_ms: f64 = (bwe.cur_burst.last_recv_us - bwe.prev_burst.last_recv_us).to_f64() / 1000.0
+        if send_delta_ms >= 0.0 && send_delta_ms < 1000.0 &&
+           (send_delta_ms > 0.0 || recv_delta_ms > 5.0) &&
+           recv_delta_ms > -1000.0 && recv_delta_ms < 2000.0 {
+            let delay_delta_ms: f64 = recv_delta_ms - send_delta_ms
+            let recv_time_ms: f64 = bwe.cur_burst.last_recv_us.to_f64() / 1000.0
+            trendline_update(mut bwe, recv_time_ms, delay_delta_ms)
+        }
+    }
+
+    bwe.prev_burst = bwe.cur_burst
+    bwe.cur_burst = BweBurst {
+        valid: true,
+        first_send_us: send_us,
+        last_send_us: send_us,
+        first_recv_us: recv_us,
+        last_recv_us: recv_us,
+    }
+}
+
+// ---- Relative one-way queuing delay tracker (bwe/owd.h) ----
+
+priv fn owd_reset_baseline(mut bwe: Bwe, now_us: i64, owd_us: i64) {
+    bwe.owd_win_cur_us = owd_us
+    bwe.owd_win_prev_us = owd_us
+    bwe.owd_win_start_us = now_us
+    bwe.owd_anchor_us = owd_us
+    bwe.owd_anchor_sent_bps = bwe.sent_bps
+    bwe.owd_anchor_acked_bps = bwe.acked_bps
+    bwe.last_owd_change_us = now_us
+    bwe.owd_floor_cur_us = owd_us
+    bwe.owd_floor_prev_us = owd_us
+    bwe.owd_floor_start_us = now_us
+    bwe.owd_floor_ref_sent_bps = 0.0
+    bwe.owd_step_jump_us = 0
+    bwe.last_fb_min_owd_us = owd_us
+    bwe.owd_floor_flat_epochs = 0
+    bwe.qdelay_high_since_us = 0
+    bwe.qdelay_elev_since_us = 0
+    bwe.rev_shift_since_us = 0
+    bwe.overuse_ep_start_us = 0
+}
+
+pub fn owd_update(
+    mut bwe: Bwe,
+    now_us: i64,
+    fb_min_owd_us: i64,
+    fb_last_owd_us: i64,
+    reset_baseline: bool
+) {
+    bwe.owd_base_dropped = false
+    if !bwe.has_owd || reset_baseline {
+        bwe.has_owd = true
+        bwe.last_owd_us = now_us
+        owd_reset_baseline(mut bwe, now_us, fb_min_owd_us)
+        bwe.last_min_q_ms = 0.0
+        bwe.qdelay_ms = 0.0
+        return
+    }
+
+    let prev_owd_us: i64 = bwe.last_owd_us
+    bwe.last_owd_us = now_us
+
+    let prev_base_us: i64 = i64_min(bwe.owd_win_cur_us, bwe.owd_win_prev_us)
+
+    if now_us - bwe.owd_win_start_us >= 2 * BWE_OWD_WIN_US {
+        bwe.owd_win_prev_us = fb_min_owd_us
+        bwe.owd_win_cur_us = fb_min_owd_us
+        bwe.owd_win_start_us = now_us
+    } else if now_us - bwe.owd_win_start_us >= BWE_OWD_WIN_US {
+        bwe.owd_win_prev_us = bwe.owd_win_cur_us
+        bwe.owd_win_cur_us = fb_min_owd_us
+        bwe.owd_win_start_us = now_us
+    } else if fb_min_owd_us < bwe.owd_win_cur_us {
+        bwe.owd_win_cur_us = fb_min_owd_us
+    }
+
+    let base_us: i64 = i64_min(bwe.owd_win_cur_us, bwe.owd_win_prev_us)
+    if base_us < prev_base_us - 25000 {
+        bwe.owd_base_dropped = true
+        bwe.owd_drop_us = now_us
+        if bwe.last_delay_max_us == 0 || (now_us - bwe.last_delay_max_us) >= 1500000 {
+            trendline_reset_bursts(mut bwe)
+        }
+    }
+
+    let raw_new_q: f64 = (fb_last_owd_us - base_us).to_f64() / 1000.0
+    let new_q_0: f64 = if raw_new_q < 0.0 { 0.0 } else { raw_new_q }
+
+    let win_tot: u64 = bwe.loss_win_recv + bwe.loss_win_lost
+    let cur_win_loss: bool = bwe.loss_win_lost >= 3 && win_tot > 0 && (bwe.loss_win_lost * 25) >= win_tot
+    let congested_delivery: bool =
+        bwe.last_loss_rate >= 0.025 ||
+        cur_win_loss ||
+        (bwe.acked_bps > 0.0 && bwe.sent_bps >= 600000.0 && bwe.sent_bps > 1.25 * bwe.acked_bps)
+
+    let fb_dt_us: i64 = now_us - prev_owd_us
+    if fb_dt_us > 0 && fb_dt_us <= 350000 {
+        let step_us: i64 = fb_min_owd_us - bwe.last_fb_min_owd_us
+        if step_us >= 25000 && (step_us * 4) >= fb_dt_us && bwe.last_loss_rate < 0.025 && !cur_win_loss {
+            bwe.owd_step_jump_us = now_us
+        }
+    }
+    let step_onset: bool = bwe.owd_step_jump_us > 0 && (now_us - bwe.owd_step_jump_us) <= 1500000
+    let step_recent: bool = bwe.owd_step_jump_us > 0 && (now_us - bwe.owd_step_jump_us) <= 3000000
+
+    let anchor_diff: i64 = i64_abs(fb_last_owd_us - bwe.owd_anchor_us)
+    let new_q_1: f64 = if anchor_diff >= 3000 {
+        bwe.owd_anchor_us = fb_last_owd_us
+        bwe.owd_anchor_sent_bps = bwe.sent_bps
+        bwe.owd_anchor_acked_bps = bwe.acked_bps
+        bwe.last_owd_change_us = now_us
+        new_q_0
+    } else {
+        if bwe.owd_anchor_sent_bps <= 0.0 && bwe.sent_bps > 0.0 {
+            bwe.owd_anchor_sent_bps = bwe.sent_bps
+        }
+        if bwe.owd_anchor_acked_bps <= 0.0 && bwe.acked_bps > 0.0 {
+            bwe.owd_anchor_acked_bps = bwe.acked_bps
+        }
+        let rate_invariant_flat: bool =
+            bwe.owd_anchor_sent_bps > 0.0 &&
+            bwe.owd_anchor_acked_bps > 0.0 &&
+            ((bwe.sent_bps > 1.25 * bwe.owd_anchor_sent_bps &&
+              bwe.acked_bps > 1.25 * bwe.owd_anchor_acked_bps) ||
+             bwe.sent_bps < 0.75 * bwe.owd_anchor_sent_bps)
+        if !congested_delivery &&
+           (step_onset || rate_invariant_flat) &&
+           new_q_0 > 30.0 &&
+           (now_us - bwe.last_owd_change_us) >= 600000 {
+            owd_reset_baseline(mut bwe, now_us, fb_min_owd_us)
+            0.0
+        } else {
+            new_q_0
+        }
+    }
+
+    let rev_uncongested: bool =
+        bwe.last_loss_rate < 0.025 &&
+        !cur_win_loss &&
+        (bwe.acked_bps <= 0.0 || bwe.sent_bps < 600000.0 || bwe.sent_bps <= 1.20 * bwe.acked_bps)
+    let rev_owd_drift_us: i64 = if bwe.sent_bps >= 1500000.0 { 24000 } else { 28000 }
+    let rev_rtt_drift_ms: f64 = if bwe.sent_bps >= 1500000.0 { 28.0 } else { 32.0 }
+    let raw_min_q: f64 = (fb_min_owd_us - base_us).to_f64() / 1000.0
+    let min_q_0: f64 = if raw_min_q < 0.0 { 0.0 } else { raw_min_q }
+    let sym_lo: f64 = if bwe.sent_bps >= 1500000.0 { 1.55 } else { 1.40 }
+    let sym_hi: f64 = if bwe.sent_bps >= 1500000.0 { 2.40 } else { 2.55 }
+
+    let rev_res = if bwe.rtt_ms > 0.0 && bwe.min_rtt_ms > 0.0 && rev_uncongested && min_q_0 > 42.0 {
+        let rtt_delta_ms: f64 = bwe.rtt_ms - bwe.min_rtt_ms
+        let rev_delta_ms: f64 = rtt_delta_ms - min_q_0
+        if rtt_delta_ms >= sym_lo * min_q_0 && rtt_delta_ms <= sym_hi * min_q_0 && rev_delta_ms >= 22.0 {
+            if bwe.rev_shift_since_us == 0 {
+                if step_onset {
+                    bwe.rev_shift_since_us = now_us
+                    bwe.rev_shift_owd_us = fb_min_owd_us
+                    bwe.rev_shift_rtt_ms = bwe.rtt_ms
+                }
+                (new_q_1, min_q_0)
+            } else if fb_min_owd_us > bwe.rev_shift_owd_us + rev_owd_drift_us ||
+                      bwe.rtt_ms > bwe.rev_shift_rtt_ms + rev_rtt_drift_ms {
+                bwe.rev_shift_since_us = 0
+                (new_q_1, min_q_0)
+            } else {
+                if fb_min_owd_us < bwe.rev_shift_owd_us {
+                    bwe.rev_shift_owd_us = fb_min_owd_us
+                }
+                if bwe.rtt_ms < bwe.rev_shift_rtt_ms {
+                    bwe.rev_shift_rtt_ms = bwe.rtt_ms
+                }
+                if (now_us - bwe.rev_shift_since_us) >= 350000 {
+                    let new_base: i64 = bwe.rev_shift_owd_us
+                    let new_min_rtt: f64 = bwe.rev_shift_rtt_ms
+                    owd_reset_baseline(mut bwe, now_us, new_base)
+                    trendline_reset_bursts(mut bwe)
+                    bwe.rtt_win_cur_ms = new_min_rtt
+                    bwe.rtt_win_prev_ms = new_min_rtt
+                    bwe.rtt_win_start_us = now_us
+                    bwe.min_rtt_ms = new_min_rtt
+                    bwe.had_overuse = false
+                    bwe.last_delay_max_us = 0
+                    let rnq: f64 = (fb_last_owd_us - new_base).to_f64() / 1000.0
+                    let nq: f64 = if rnq < 0.0 { 0.0 } else { rnq }
+                    let rmq: f64 = (fb_min_owd_us - new_base).to_f64() / 1000.0
+                    let mq: f64 = if rmq < 0.0 { 0.0 } else { rmq }
+                    (nq, mq)
+                } else {
+                    (new_q_1, min_q_0)
+                }
+            }
+        } else {
+            bwe.rev_shift_since_us = 0
+            (new_q_1, min_q_0)
+        }
+    } else {
+        bwe.rev_shift_since_us = 0
+        (new_q_1, min_q_0)
+    }
+
+    let new_q_2: f64 = rev_res.0
+    let min_q: f64 = rev_res.1
+
+    if fb_min_owd_us < bwe.owd_floor_cur_us {
+        bwe.owd_floor_cur_us = fb_min_owd_us
+    }
+    bwe.last_fb_min_owd_us = fb_min_owd_us
+
+    let new_q_3: f64 = if bwe.overuse_ep_start_us > 0 {
+        if fb_min_owd_us < bwe.overuse_ep_min_owd_us {
+            bwe.overuse_ep_min_owd_us = fb_min_owd_us
+        }
+        if fb_last_owd_us > bwe.overuse_ep_max_owd_us {
+            bwe.overuse_ep_max_owd_us = fb_last_owd_us
+        }
+        if !congested_delivery &&
+           bwe.bw_state != BW_UNDERUSE &&
+           (now_us - bwe.overuse_ep_start_us) >= 750000 {
+            let ep_min: i64 = bwe.overuse_ep_min_owd_us
+            let floor_q_ms: f64 = (ep_min - base_us).to_f64() / 1000.0
+            let rate_reduced: bool =
+                (bwe.overuse_ep_sent_bps > 0.0 && bwe.sent_bps < 0.80 * bwe.overuse_ep_sent_bps) ||
+                (bwe.sent_bps > 0.0 && bwe.sent_bps < 400000.0 && bwe.delay_target_bps <= bwe.min_bps * 2)
+            let not_draining: bool =
+                ep_min >= bwe.overuse_ep_owd_us - 20000 &&
+                ep_min <= bwe.overuse_ep_owd_us + 25000 &&
+                fb_last_owd_us >= bwe.overuse_ep_max_owd_us - 30000
+            if step_onset && floor_q_ms > 30.0 && rate_reduced && not_draining {
+                owd_reset_baseline(mut bwe, now_us, ep_min)
+                trendline_reset_bursts(mut bwe)
+                bwe.had_overuse = false
+                bwe.last_delay_max_us = 0
+                let rnq: f64 = (fb_last_owd_us - ep_min).to_f64() / 1000.0
+                if rnq < 0.0 { 0.0 } else { rnq }
+            } else {
+                new_q_2
+            }
+        } else {
+            new_q_2
+        }
+    } else {
+        new_q_2
+    }
+
+    if min_q > 30.0 && bwe.owd_floor_ref_sent_bps <= 0.0 && bwe.sent_bps > 0.0 {
+        let ref_bps: f64 = if bwe.acked_bps > 0.0 && bwe.acked_bps < bwe.sent_bps {
+            bwe.acked_bps
+        } else {
+            bwe.sent_bps
+        }
+        bwe.owd_floor_ref_sent_bps = ref_bps
+        bwe.owd_floor_cur_us = fb_min_owd_us
+        bwe.owd_floor_start_us = now_us
+    }
+    let new_q: f64 = if now_us - bwe.owd_floor_start_us >= BWE_OWD_FLOOR_EPOCH_US {
+        let cur_floor: i64 = bwe.owd_floor_cur_us
+        let prev_floor: i64 = bwe.owd_floor_prev_us
+        let floor_q_ms: f64 = (cur_floor - base_us).to_f64() / 1000.0
+        let floor_flat: bool = cur_floor <= prev_floor + 12000 && cur_floor >= prev_floor - 15000
+        let floor_not_draining: bool = cur_floor <= prev_floor + 25000 && cur_floor >= prev_floor - 15000
+        let low_rate_or_idle: bool = bwe.sent_bps < 3000000.0 || bwe_is_semi_idle_healthy(bwe)
+        let floor_rate_dropped: bool =
+            bwe.owd_floor_ref_sent_bps > 0.0 && bwe.sent_bps < 0.65 * bwe.owd_floor_ref_sent_bps
+        let rate_drop_ok: bool =
+            floor_rate_dropped && (bwe.owd_floor_flat_epochs == 0 || floor_not_draining)
+
+        let q_after_floor: f64 = if !congested_delivery &&
+           ((step_recent && low_rate_or_idle && floor_flat) || rate_drop_ok) &&
+           floor_q_ms > 30.0 {
+            bwe.owd_floor_flat_epochs = bwe.owd_floor_flat_epochs + 1
+            if bwe.owd_floor_flat_epochs >= 2 {
+                let reset_owd: i64 = i64_min(prev_floor, cur_floor)
+                owd_reset_baseline(mut bwe, now_us, reset_owd)
+                trendline_reset_bursts(mut bwe)
+                bwe.had_overuse = false
+                bwe.last_delay_max_us = 0
+                let rnq: f64 = (fb_last_owd_us - reset_owd).to_f64() / 1000.0
+                if rnq < 0.0 { 0.0 } else { rnq }
+            } else {
+                new_q_3
+            }
+        } else {
+            bwe.owd_floor_flat_epochs = 0
+            new_q_3
+        }
+        bwe.owd_floor_prev_us = cur_floor
+        bwe.owd_floor_cur_us = fb_min_owd_us
+        bwe.owd_floor_start_us = now_us
+        q_after_floor
+    } else {
+        new_q_3
+    }
+
+    if new_q <= 25.0 {
+        bwe.overuse_ep_start_us = 0
+        bwe.owd_floor_flat_epochs = 0
+        bwe.owd_floor_ref_sent_bps = 0.0
+    }
+    if new_q > 95.0 {
+        if bwe.qdelay_high_since_us == 0 {
+            bwe.qdelay_high_since_us = now_us
+        }
+    } else if new_q <= 75.0 {
+        bwe.qdelay_high_since_us = 0
+    }
+    if new_q > 125.0 {
+        if bwe.qdelay_elev_since_us == 0 {
+            bwe.qdelay_elev_since_us = now_us
+        }
+    } else if new_q <= 85.0 {
+        bwe.qdelay_elev_since_us = 0
+    }
+    bwe.last_min_q_ms = min_q
+    bwe.qdelay_ms = new_q
+}
+
+// ---- Loss-based controller (bwe/loss.h) ----
+
+priv fn bwe_advance_loss_win(mut bwe: Bwe) {
+    let next_id: u64 = bwe.loss_win_id + 1
+    bwe.loss_win_id = if next_id == 0 { 1 } else { next_id }
+}
+
+pub fn bwe_is_sym_osc_delay(bwe: Bwe) -> bool {
+    if bwe.rtt_ms <= 0.0 || bwe.min_rtt_ms <= 0.0 {
+        return false
+    }
+    let rtt_delta_ms: f64 = bwe.rtt_ms - bwe.min_rtt_ms
+    bwe.last_min_q_ms > 15.0 &&
+    bwe.last_min_q_ms < 48.0 &&
+    rtt_delta_ms >= 1.65 * bwe.last_min_q_ms &&
+    rtt_delta_ms <= 2.35 * bwe.last_min_q_ms &&
+    (rtt_delta_ms - bwe.last_min_q_ms) >= 20.0 &&
+    (bwe.acked_bps <= 0.0 || bwe.acked_bps >= 0.80 * bwe.sent_bps)
+}
+
+pub fn loss_controller_update(mut bwe: Bwe, now_us: i64, recv_cnt: u64, lost_cnt: u64) {
+    if bwe.loss_win_start_us == 0 {
+        bwe.loss_win_start_us = now_us
+    }
+    bwe.loss_win_recv = bwe.loss_win_recv + recv_cnt
+    bwe.loss_win_lost = bwe.loss_win_lost + lost_cnt
+
+    let total: u64 = bwe.loss_win_recv + bwe.loss_win_lost
+    let elapsed_us: i64 = now_us - bwe.loss_win_start_us
+    let ready: bool =
+        total >= 100 ||
+        (total >= 20 && elapsed_us >= 250000) ||
+        (total >= 20 && bwe.loss_win_lost >= 10) ||
+        (bwe.loss_target_bps < bwe.max_bps && total >= 8 && bwe.loss_win_lost == 0 && elapsed_us >= 250000) ||
+        elapsed_us >= 500000
+    if !ready {
+        return
+    }
+
+    if total > 0 {
+        let loss_rate: f64 = bwe.loss_win_lost.to_f64() / total.to_f64()
+        let sparse_sample: bool = total < 15 || bwe.loss_win_lost < 3
+        let is_idle_alr: bool = bwe_is_idle_alr(bwe)
+        if !sparse_sample || loss_rate < bwe.last_loss_rate || loss_rate < 0.02 {
+            bwe.last_loss_rate = loss_rate
+        }
+        let queue_loss: bool =
+            loss_rate > 0.06 &&
+            bwe.qdelay_ms >= 30.0 &&
+            bwe.sent_bps >= 0.55 * bwe.target_bps.to_f64()
+        let empty_queue_sparse: bool =
+            bwe.has_owd &&
+            bwe.qdelay_ms < 10.0 &&
+            bwe.acked_bps >= 0.55 * bwe.sent_bps &&
+            bwe.loss_win_lost < 5 &&
+            total < 25
+        let rtt_drop_reorder: bool =
+            bwe.owd_drop_us > 0 &&
+            (now_us - bwe.owd_drop_us) < 350000 &&
+            bwe.qdelay_ms < 15.0
+
+        if (loss_rate > 0.10 || queue_loss) &&
+           !sparse_sample &&
+           !empty_queue_sparse &&
+           !rtt_drop_reorder &&
+           !is_idle_alr {
+            let since_any_dec: i64 = if bwe.last_decrease_us > 0 {
+                now_us - bwe.last_decrease_us
+            } else {
+                1000000
+            }
+            if (bwe.last_loss_decrease_us == 0 || (now_us - bwe.last_loss_decrease_us) >= 300000) &&
+               since_any_dec >= 200000 {
+                let raw_factor: f64 = 1.0 - 0.5 * loss_rate
+                let f_lo: f64 = if raw_factor < 0.72 { 0.72 } else { raw_factor }
+                let factor: f64 = if f_lo > 0.88 { 0.88 } else { f_lo }
+                let asym_fwd_q: bool =
+                    bwe.qdelay_ms >= 15.0 &&
+                    bwe.rtt_ms > 0.0 &&
+                    bwe.min_rtt_ms > 0.0 &&
+                    (bwe.rtt_ms - bwe.min_rtt_ms) < 1.50 * bwe.qdelay_ms
+                let saturated: bool =
+                    bwe.acked_bps > 0.0 &&
+                    bwe.sent_bps >= 0.55 * bwe.target_bps.to_f64() &&
+                    (bwe.qdelay_ms >= 30.0 ||
+                     (loss_rate >= 0.15 && asym_fwd_q) ||
+                     (loss_rate >= 0.30 && bwe.acked_bps < 0.55 * bwe.sent_bps))
+                let base: f64 = if saturated && bwe.acked_bps < bwe.target_bps.to_f64() {
+                    bwe.acked_bps
+                } else {
+                    bwe.target_bps.to_f64()
+                }
+                bwe.loss_target_bps = clamp_bps(base * factor, bwe.min_bps, bwe.max_bps)
+                if bwe.loss_target_bps < bwe.delay_target_bps {
+                    bwe.delay_target_bps = bwe.loss_target_bps
+                }
+                bwe.had_overuse = true
+                bwe.overuse_ep_start_us = 0
+                bwe.rate_state = RATE_DECREASE
+                bwe.last_decrease_us = now_us
+                bwe.last_loss_decrease_us = now_us
+            }
+        } else if loss_rate < 0.02 {
+            if bwe.qdelay_ms < 30.0 {
+                let was_loss_limited: bool = bwe.loss_target_bps < bwe.max_bps
+                bwe.loss_target_bps = bwe.max_bps
+                if was_loss_limited &&
+                   bwe.qdelay_ms < 25.0 &&
+                   (bwe.last_delay_max_us == 0 || (now_us - bwe.last_delay_max_us) >= 2500000) {
+                    bwe.had_overuse = false
+                    bwe.rate_state = RATE_INCREASE
+                }
+            } else if bwe.loss_target_bps < bwe.max_bps {
+                let recovered: f64 = bwe.loss_target_bps.to_f64() * 1.35 + 500000.0
+                bwe.loss_target_bps = clamp_bps(recovered, bwe.min_bps, bwe.max_bps)
+            }
+        } else if loss_rate <= 0.05 && bwe.loss_target_bps < bwe.max_bps && bwe.qdelay_ms < 25.0 {
+            let recovered: f64 = bwe.loss_target_bps.to_f64() * 1.35 + 500000.0
+            bwe.loss_target_bps = clamp_bps(recovered, bwe.min_bps, bwe.max_bps)
+        }
+    }
+
+    bwe.loss_win_recv = 0
+    bwe.loss_win_lost = 0
+    bwe.loss_win_start_us = now_us
+    bwe_advance_loss_win(mut bwe)
+}

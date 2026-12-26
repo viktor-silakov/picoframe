@@ -1,0 +1,1682 @@
+// Compact Objective-C macOS FFI bridge for TailRemote (displays, permissions,
+// clipboard, CGEvent input injection, power management, virtual displays,
+// ScreenCaptureKit + VideoToolbox + AudioToolbox Opus encoder).
+
+#import <AppKit/AppKit.h>
+#import <ApplicationServices/ApplicationServices.h>
+#import <AudioToolbox/AudioToolbox.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
+#import <Foundation/Foundation.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
+#import <VideoToolbox/VideoToolbox.h>
+#include <dlfcn.h>
+#include <math.h>
+#include <os/lock.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+
+// ── Displays ────────────────────────────────────────────────────────────────
+
+int32_t tr_mac_display_count(void) {
+    uint32_t count = 0;
+    CGError err = CGGetActiveDisplayList(0, NULL, &count);
+    if (err != kCGErrorSuccess) return -1;
+    return (int32_t)count;
+}
+
+int32_t tr_mac_display_info(
+    int32_t index,
+    uint32_t *id_out,
+    uint32_t *w_out,
+    uint32_t *h_out,
+    uint32_t *scale_x100_out,
+    uint32_t *hz_out,
+    uint32_t *primary_out
+) {
+    if (index < 0) return -1;
+    CGDirectDisplayID displays[32];
+    uint32_t count = 0;
+    CGError err = CGGetActiveDisplayList(32, displays, &count);
+    if (err != kCGErrorSuccess || (uint32_t)index >= count) return -1;
+
+    CGDirectDisplayID did = displays[index];
+    CGRect bounds = CGDisplayBounds(did);
+    uint32_t w = bounds.size.width > 0.0 ? (uint32_t)llround(bounds.size.width) : 0;
+    uint32_t h = bounds.size.height > 0.0 ? (uint32_t)llround(bounds.size.height) : 0;
+    uint32_t scale_x100 = 100;
+    uint32_t hz = 60;
+
+    CGDisplayModeRef mode = CGDisplayCopyDisplayMode(did);
+    if (mode != NULL) {
+        size_t pw = CGDisplayModeGetPixelWidth(mode);
+        if (w == 0) w = (uint32_t)CGDisplayModeGetWidth(mode);
+        if (h == 0) h = (uint32_t)CGDisplayModeGetHeight(mode);
+        if (bounds.size.width > 0.0 && pw > 0) {
+            scale_x100 = (uint32_t)llround(((double)pw * 100.0) / bounds.size.width);
+        }
+        double rate = CGDisplayModeGetRefreshRate(mode);
+        if (rate > 0.0) {
+            hz = (uint32_t)llround(rate);
+        }
+        CGDisplayModeRelease(mode);
+    }
+
+    if (id_out) *id_out = (uint32_t)did;
+    if (w_out) *w_out = w;
+    if (h_out) *h_out = h;
+    if (scale_x100_out) *scale_x100_out = scale_x100;
+    if (hz_out) *hz_out = hz;
+    if (primary_out) *primary_out = (did == CGMainDisplayID()) ? 1u : 0u;
+    return 0;
+}
+
+// ── Virtual Displays & Display Modes ────────────────────────────────────────
+
+@interface CGVirtualDisplayDescriptor : NSObject
+@property(nonatomic, copy) NSString *name;
+@property(nonatomic) uint32_t maxPixelsWide, maxPixelsHigh, vendorID, productID, serialNum;
+@property(nonatomic) CGSize sizeInMillimeters;
+- (void)setDispatchQueue:(dispatch_queue_t)queue;
+@end
+
+@interface CGVirtualDisplayMode : NSObject
+- (instancetype)initWithWidth:(NSUInteger)width height:(NSUInteger)height refreshRate:(CGFloat)rate;
+@end
+
+@interface CGVirtualDisplaySettings : NSObject
+@property(nonatomic, strong) NSArray<CGVirtualDisplayMode *> *modes;
+@property(nonatomic) unsigned int hiDPI;
+@end
+
+@interface CGVirtualDisplay : NSObject
+- (instancetype)initWithDescriptor:(CGVirtualDisplayDescriptor *)descriptor;
+- (BOOL)applySettings:(CGVirtualDisplaySettings *)settings;
+@property(nonatomic, readonly) CGDirectDisplayID displayID;
+@end
+
+#define TR_MAX_VDISPLAYS 16
+#define TR_MAX_SAVED_MODES 32
+
+static os_unfair_lock g_vdisp_lock = OS_UNFAIR_LOCK_INIT;
+static struct {
+    uint32_t display_id;
+    __strong id display;
+} g_vdisplays[TR_MAX_VDISPLAYS];
+static uint32_t g_vdisp_serial = 1;
+
+static os_unfair_lock g_mode_lock = OS_UNFAIR_LOCK_INIT;
+static struct {
+    uint32_t display_id;
+    CGDisplayModeRef mode;
+} g_saved_modes[TR_MAX_SAVED_MODES];
+
+uint32_t tr_mac_virtual_display_create(
+    uint32_t width,
+    uint32_t height,
+    uint32_t ppi,
+    uint32_t refresh_hz
+) {
+    if (width == 0 || height == 0) return 0;
+    @autoreleasepool {
+        Class descCls = NSClassFromString(@"CGVirtualDisplayDescriptor");
+        Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+        Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+        Class dispCls = NSClassFromString(@"CGVirtualDisplay");
+        if (!descCls || !modeCls || !settingsCls || !dispCls) return 0;
+
+        CGVirtualDisplayDescriptor *desc = [descCls new];
+        if (!desc) return 0;
+        [desc setDispatchQueue:dispatch_get_main_queue()];
+        desc.name = @"TailRemote Display";
+        desc.vendorID = 0x5456;
+        desc.productID = 1;
+        os_unfair_lock_lock(&g_vdisp_lock);
+        uint32_t serial = g_vdisp_serial++;
+        os_unfair_lock_unlock(&g_vdisp_lock);
+        desc.serialNum = serial;
+        desc.maxPixelsWide = width > 8192 ? width : 8192;
+        desc.maxPixelsHigh = height > 8192 ? height : 8192;
+        double effPpi = ppi > 0 ? (double)ppi : 110.0;
+        double mmW = ((double)width / effPpi) * 25.4;
+        double mmH = ((double)height / effPpi) * 25.4;
+        if (mmW < 10.0) mmW = 10.0;
+        if (mmH < 10.0) mmH = 10.0;
+        desc.sizeInMillimeters = CGSizeMake(mmW, mmH);
+
+        CGVirtualDisplay *disp = [[dispCls alloc] initWithDescriptor:desc];
+        if (!disp) return 0;
+
+        CGFloat rate = refresh_hz > 0 ? (CGFloat)refresh_hz : 60.0;
+        CGVirtualDisplaySettings *settings = [settingsCls new];
+        if (!settings) return 0;
+        settings.hiDPI = (ppi >= 160) ? 1u : 0u;
+        CGVirtualDisplayMode *mode = [[modeCls alloc] initWithWidth:(NSUInteger)width
+                                                             height:(NSUInteger)height
+                                                        refreshRate:rate];
+        if (!mode) return 0;
+        settings.modes = @[mode];
+        if (![disp applySettings:settings]) return 0;
+
+        CGDirectDisplayID did = disp.displayID;
+        if (did == 0 || did == kCGNullDirectDisplay) return 0;
+
+        os_unfair_lock_lock(&g_vdisp_lock);
+        int slot = -1;
+        for (int i = 0; i < TR_MAX_VDISPLAYS; i++) {
+            if (g_vdisplays[i].display_id == 0) {
+                slot = i;
+                break;
+            }
+        }
+        if (slot >= 0) {
+            g_vdisplays[slot].display_id = (uint32_t)did;
+            g_vdisplays[slot].display = disp;
+        }
+        os_unfair_lock_unlock(&g_vdisp_lock);
+
+        if (slot < 0) return 0;
+        return (uint32_t)did;
+    }
+}
+
+int32_t tr_mac_virtual_display_destroy(uint32_t display_id) {
+    if (display_id == 0) return -1;
+    id disp = nil;
+    os_unfair_lock_lock(&g_vdisp_lock);
+    for (int i = 0; i < TR_MAX_VDISPLAYS; i++) {
+        if (g_vdisplays[i].display_id == display_id) {
+            disp = g_vdisplays[i].display;
+            g_vdisplays[i].display_id = 0;
+            g_vdisplays[i].display = nil;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_vdisp_lock);
+    if (!disp) return -1;
+    disp = nil;
+    return 0;
+}
+
+int32_t tr_mac_display_set_mode(
+    uint32_t display_id,
+    uint32_t width,
+    uint32_t height,
+    int32_t hidpi,
+    uint32_t refresh_hz
+) {
+    if (display_id == 0 || width == 0 || height == 0) return -1;
+    CGDirectDisplayID did = (CGDirectDisplayID)display_id;
+    CGDisplayModeRef orig = CGDisplayCopyDisplayMode(did);
+    if (!orig) return -1;
+
+    @autoreleasepool {
+        NSDictionary *opts = @{
+            (__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES,
+        };
+        CFArrayRef modes = CGDisplayCopyAllDisplayModes(did, (__bridge CFDictionaryRef)opts);
+        if (!modes) {
+            CGDisplayModeRelease(orig);
+            return -1;
+        }
+
+        size_t scale = (hidpi != 0) ? 2 : 1;
+        CGRect bounds = CGDisplayBounds(did);
+        size_t origW = CGDisplayModeGetWidth(orig);
+        size_t origH = CGDisplayModeGetHeight(orig);
+        BOOL swap = (origW != origH) &&
+                    ((size_t)llround(bounds.size.width) == origH) &&
+                    ((size_t)llround(bounds.size.height) == origW);
+        size_t targetW = swap ? (size_t)height : (size_t)width;
+        size_t targetH = swap ? (size_t)width : (size_t)height;
+        double origRate = CGDisplayModeGetRefreshRate(orig);
+        double targetRate = refresh_hz > 0 ? (double)refresh_hz : (origRate > 0.0 ? origRate : 60.0);
+
+        CGDisplayModeRef best = NULL;
+        bool bestUsable = false;
+        double bestDiff = 1e9;
+
+        CFIndex count = CFArrayGetCount(modes);
+        for (CFIndex i = 0; i < count; i++) {
+            CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+            if (!m) continue;
+            if (CGDisplayModeGetWidth(m) != targetW || CGDisplayModeGetHeight(m) != targetH) continue;
+            if (CGDisplayModeGetPixelWidth(m) != targetW * scale ||
+                CGDisplayModeGetPixelHeight(m) != targetH * scale) {
+                continue;
+            }
+            bool usable = CGDisplayModeIsUsableForDesktopGUI(m);
+            double rate = CGDisplayModeGetRefreshRate(m);
+            double diff = fabs(rate - targetRate);
+            if (!best || (usable && !bestUsable) || (usable == bestUsable && diff < bestDiff)) {
+                best = m;
+                bestUsable = usable;
+                bestDiff = diff;
+            }
+        }
+
+        if (!best) {
+            CFRelease(modes);
+            CGDisplayModeRelease(orig);
+            return -1;
+        }
+
+        CGDisplayModeRetain(best);
+        CFRelease(modes);
+
+        CGError err = CGDisplaySetDisplayMode(did, best, NULL);
+        CGDisplayModeRelease(best);
+        if (err != kCGErrorSuccess) {
+            CGDisplayModeRelease(orig);
+            return -1;
+        }
+
+        os_unfair_lock_lock(&g_mode_lock);
+        bool alreadySaved = false;
+        int freeSlot = -1;
+        for (int i = 0; i < TR_MAX_SAVED_MODES; i++) {
+            if (g_saved_modes[i].display_id == display_id) {
+                alreadySaved = true;
+                break;
+            }
+            if (freeSlot < 0 && g_saved_modes[i].display_id == 0) {
+                freeSlot = i;
+            }
+        }
+        if (!alreadySaved && freeSlot >= 0) {
+            g_saved_modes[freeSlot].display_id = display_id;
+            g_saved_modes[freeSlot].mode = orig;
+            orig = NULL;
+        }
+        os_unfair_lock_unlock(&g_mode_lock);
+
+        if (orig) CGDisplayModeRelease(orig);
+        return 0;
+    }
+}
+
+int32_t tr_mac_display_restore_mode(uint32_t display_id) {
+    if (display_id == 0) return -1;
+    CGDisplayModeRef orig = NULL;
+    os_unfair_lock_lock(&g_mode_lock);
+    for (int i = 0; i < TR_MAX_SAVED_MODES; i++) {
+        if (g_saved_modes[i].display_id == display_id) {
+            orig = g_saved_modes[i].mode;
+            g_saved_modes[i].display_id = 0;
+            g_saved_modes[i].mode = NULL;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_mode_lock);
+    if (!orig) return -1;
+
+    CGError err = CGDisplaySetDisplayMode((CGDirectDisplayID)display_id, orig, NULL);
+    CGDisplayModeRelease(orig);
+    return (err == kCGErrorSuccess) ? 0 : -1;
+}
+
+// ── Permissions ─────────────────────────────────────────────────────────────
+
+int32_t tr_mac_has_screen_recording(void) {
+    return CGPreflightScreenCaptureAccess() ? 1 : 0;
+}
+
+int32_t tr_mac_has_accessibility(void) {
+    return AXIsProcessTrusted() ? 1 : 0;
+}
+
+// ── Clipboard ───────────────────────────────────────────────────────────────
+
+int32_t tr_mac_clipboard_get(uint8_t *buf, size_t cap) {
+    if (!buf || cap == 0) return -1;
+    @autoreleasepool {
+        NSString *str = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+        if (!str) return -1;
+        NSData *data = [str dataUsingEncoding:NSUTF8StringEncoding];
+        if (!data) return -1;
+        NSUInteger len = data.length;
+        if (len > cap || len > (NSUInteger)INT32_MAX) return -1;
+        if (len > 0) memcpy(buf, data.bytes, len);
+        return (int32_t)len;
+    }
+}
+
+int32_t tr_mac_clipboard_set(const uint8_t *buf, size_t len) {
+    if (!buf && len > 0) return -1;
+    @autoreleasepool {
+        NSString *str = (len == 0)
+            ? @""
+            : [[NSString alloc] initWithBytes:buf length:len encoding:NSUTF8StringEncoding];
+        if (!str) return -1;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        return [pb setString:str forType:NSPasteboardTypeString] ? 0 : -1;
+    }
+}
+
+// ── Input injection ─────────────────────────────────────────────────────────
+
+void tr_mac_mouse_move(double x, double y) {
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft);
+    if (ev) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
+    CGMouseButton btn = kCGMouseButtonLeft;
+    CGEventType type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+    if (button == 1) {
+        btn = kCGMouseButtonRight;
+        type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+    } else if (button != 0) {
+        btn = kCGMouseButtonCenter;
+        type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+    }
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), btn);
+    if (ev) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void tr_mac_mouse_wheel(int32_t dx, int32_t dy) {
+    CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
+    if (ev) {
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void tr_mac_key_event(uint16_t keycode, int32_t down, uint64_t flags) {
+    CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, down != 0);
+    if (ev) {
+        if (flags != 0) CGEventSetFlags(ev, (CGEventFlags)flags);
+        CGEventPost(kCGHIDEventTap, ev);
+        CFRelease(ev);
+    }
+}
+
+void tr_mac_text_input(const uint8_t *utf8, size_t len) {
+    if (!utf8 || len == 0) return;
+    @autoreleasepool {
+        NSString *str = [[NSString alloc] initWithBytes:utf8 length:len encoding:NSUTF8StringEncoding];
+        if (!str || str.length == 0) return;
+
+        NSUInteger total = str.length;
+        NSUInteger offset = 0;
+        while (offset < total) {
+            NSUInteger chunkLen = total - offset;
+            if (chunkLen > 16) {
+                chunkLen = 16;
+                unichar last = [str characterAtIndex:offset + chunkLen - 1];
+                if (CFStringIsSurrogateHighCharacter(last) && offset + chunkLen < total) {
+                    chunkLen--;
+                }
+            }
+            UniChar chars[16];
+            [str getCharacters:chars range:NSMakeRange(offset, chunkLen)];
+            for (int down = 1; down >= 0; down--) {
+                CGEventRef ev = CGEventCreateKeyboardEvent(NULL, 0, down != 0);
+                if (ev) {
+                    CGEventSetFlags(ev, 0);
+                    CGEventKeyboardSetUnicodeString(ev, (UniCharCount)chunkLen, chars);
+                    CGEventPost(kCGHIDEventTap, ev);
+                    CFRelease(ev);
+                }
+            }
+            offset += chunkLen;
+        }
+    }
+}
+
+static void tr_post_magnify_phase(CGPoint pt, int64_t phase, double amount) {
+    CGEventRef ev = CGEventCreate(NULL);
+    if (!ev) return;
+    CGEventSetType(ev, (CGEventType)29);
+    CGEventSetLocation(ev, pt);
+    CGEventSetIntegerValueField(ev, (CGEventField)110, 8);
+    CGEventSetIntegerValueField(ev, (CGEventField)132, phase);
+    CGEventSetDoubleValueField(ev, (CGEventField)113, amount);
+    CGEventPost(kCGHIDEventTap, ev);
+    CFRelease(ev);
+}
+
+void tr_mac_magnify(double x, double y, double delta) {
+    if (!isfinite(delta) || delta == 0.0) return;
+    CGPoint pt = CGPointMake(x, y);
+    CGEventRef probe = CGEventCreate(NULL);
+    if (probe) {
+        CFRelease(probe);
+        tr_post_magnify_phase(pt, 1, 0.0);
+        tr_post_magnify_phase(pt, 2, delta);
+        tr_post_magnify_phase(pt, 4, 0.0);
+        return;
+    }
+    int32_t wheelDelta = (int32_t)llround(delta * 120.0);
+    if (wheelDelta == 0) wheelDelta = (delta > 0.0) ? 1 : -1;
+    CGEventRef scroll = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 1, wheelDelta);
+    if (scroll) {
+        CGEventSetLocation(scroll, pt);
+        CGEventSetFlags(scroll, kCGEventFlagMaskCommand);
+        CGEventPost(kCGHIDEventTap, scroll);
+        CFRelease(scroll);
+    }
+}
+
+// ── Power Management ────────────────────────────────────────────────────────
+
+static os_unfair_lock g_power_lock = OS_UNFAIR_LOCK_INIT;
+static IOPMAssertionID g_sleep_assertion = kIOPMNullAssertionID;
+static IOPMAssertionID g_user_activity_assertion = kIOPMNullAssertionID;
+
+int32_t tr_mac_power_prevent_sleep(int32_t enable) {
+    os_unfair_lock_lock(&g_power_lock);
+    if (enable != 0) {
+        if (g_sleep_assertion != kIOPMNullAssertionID) {
+            os_unfair_lock_unlock(&g_power_lock);
+            return 0;
+        }
+        IOPMAssertionID aid = kIOPMNullAssertionID;
+        IOReturn err = IOPMAssertionCreateWithName(
+            kIOPMAssertionTypePreventUserIdleDisplaySleep,
+            kIOPMAssertionLevelOn,
+            CFSTR("TailRemote remote desktop session"),
+            &aid
+        );
+        if (err != kIOReturnSuccess || aid == kIOPMNullAssertionID) {
+            os_unfair_lock_unlock(&g_power_lock);
+            return -1;
+        }
+        g_sleep_assertion = aid;
+        os_unfair_lock_unlock(&g_power_lock);
+        return 0;
+    }
+
+    IOPMAssertionID sleepAid = g_sleep_assertion;
+    g_sleep_assertion = kIOPMNullAssertionID;
+    IOPMAssertionID actAid = g_user_activity_assertion;
+    g_user_activity_assertion = kIOPMNullAssertionID;
+    os_unfair_lock_unlock(&g_power_lock);
+
+    int32_t rc = 0;
+    if (sleepAid != kIOPMNullAssertionID) {
+        if (IOPMAssertionRelease(sleepAid) != kIOReturnSuccess) rc = -1;
+    }
+    if (actAid != kIOPMNullAssertionID) {
+        IOPMAssertionRelease(actAid);
+    }
+    return rc;
+}
+
+void tr_mac_power_wake_display(void) {
+    os_unfair_lock_lock(&g_power_lock);
+    IOPMAssertionID aid = g_user_activity_assertion;
+    IOReturn err = IOPMAssertionDeclareUserActivity(
+        CFSTR("TailRemote remote desktop session"),
+        kIOPMUserActiveLocal,
+        &aid
+    );
+    if (err == kIOReturnSuccess && aid != kIOPMNullAssertionID) {
+        g_user_activity_assertion = aid;
+    }
+    os_unfair_lock_unlock(&g_power_lock);
+}
+
+// ── ScreenCaptureKit + VideoToolbox + AudioToolbox Opus encoder ─────────────
+
+#define TR_RING_CAP 16
+#define TR_AUDIO_RING_CAP 64
+#define TR_OPUS_FRAME_SAMPLES 960
+#define TR_AUDIO_CHANNELS 2
+#define TR_MAX_SESSIONS 16
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    int64_t pts_us;
+    int32_t keyframe;
+} TrFrameSlot;
+
+typedef struct {
+    uint8_t *data;
+    size_t len;
+    int64_t pts_us;
+} TrAudioSlot;
+
+typedef struct {
+    const int16_t *base;
+    UInt32 totalFrames;
+    UInt32 offset;
+} TrOpusFillCtx;
+
+@interface TrCaptureSession : NSObject <SCStreamOutput, SCStreamDelegate> {
+    @public
+    os_unfair_lock _lock;
+    TrFrameSlot _ring[TR_RING_CAP];
+    size_t _head;
+    size_t _count;
+
+    os_unfair_lock _audio_lock;
+    TrAudioSlot _audio_ring[TR_AUDIO_RING_CAP];
+    size_t _audio_head;
+    size_t _audio_count;
+    BOOL _audio_stopped;
+
+    SCStream *_stream;
+    SCStreamConfiguration *_stream_cfg;
+    dispatch_queue_t _queue;
+    dispatch_queue_t _audio_queue;
+    VTCompressionSessionRef _vt;
+    AudioConverterRef _audio_converter;
+    int16_t _pcm_accum[TR_OPUS_FRAME_SAMPLES * TR_AUDIO_CHANNELS];
+    UInt32 _pcm_accum_frames;
+    int64_t _pcm_pts_us;
+    uint8_t *_opus_out_buf;
+    UInt32 _opus_max_pkt;
+    BOOL _hevc;
+    BOOL _capture_audio;
+    BOOL _forceKeyframe;
+    BOOL _stopped;
+}
+- (instancetype)initWithHevc:(BOOL)hevc captureAudio:(BOOL)captureAudio;
+- (BOOL)setupOpusEncoder;
+- (void)pushAnnexB:(uint8_t *)data len:(size_t)len ptsUs:(int64_t)ptsUs keyframe:(int32_t)kf;
+- (int32_t)peekFrameLen;
+- (int32_t)pollFrame:(uint8_t *)buf cap:(size_t)cap ptsUsOut:(int64_t *)ptsOut kfOut:(int32_t *)kfOut;
+- (void)pushOpusPacket:(uint8_t *)data len:(size_t)len ptsUs:(int64_t)ptsUs;
+- (int32_t)pollAudioPacket:(uint8_t *)buf cap:(size_t)cap ptsUsOut:(int64_t *)ptsOut;
+- (void)requestKeyframe;
+- (void)setBitrateKbps:(uint32_t)kbps;
+- (void)setShowCursor:(BOOL)showCursor;
+- (void)stopSession;
+@end
+
+static size_t tr_read_nal_len(const uint8_t *p, int nalLenSize) {
+    size_t len = 0;
+    for (int i = 0; i < nalLenSize; i++) {
+        len = (len << 8) | p[i];
+    }
+    return len;
+}
+
+static OSStatus tr_opus_fill_cb(
+    AudioConverterRef inAudioConverter,
+    UInt32 *ioNumberDataPackets,
+    AudioBufferList *ioData,
+    AudioStreamPacketDescription **outDataPacketDescription,
+    void *inUserData
+) {
+    (void)inAudioConverter;
+    (void)outDataPacketDescription;
+    TrOpusFillCtx *ctx = (TrOpusFillCtx *)inUserData;
+    UInt32 remaining = ctx->totalFrames - ctx->offset;
+    if (remaining == 0) {
+        *ioNumberDataPackets = 0;
+        return (OSStatus)0x6E6F6D6F; // 'nomo'
+    }
+    UInt32 requested = *ioNumberDataPackets;
+    UInt32 toProvide = requested < remaining ? requested : remaining;
+    if (toProvide == 0) {
+        *ioNumberDataPackets = 0;
+        return (OSStatus)0x6E6F6D6F;
+    }
+    ioData->mNumberBuffers = 1;
+    ioData->mBuffers[0].mNumberChannels = TR_AUDIO_CHANNELS;
+    ioData->mBuffers[0].mDataByteSize = toProvide * TR_AUDIO_CHANNELS * (UInt32)sizeof(int16_t);
+    ioData->mBuffers[0].mData = (void *)(ctx->base + (ctx->offset * TR_AUDIO_CHANNELS));
+    *ioNumberDataPackets = toProvide;
+    ctx->offset += toProvide;
+    return noErr;
+}
+
+static inline int16_t tr_float_to_s16(float v) {
+    float clamped = fmaxf(-1.0f, fminf(1.0f, v));
+    return (int16_t)(clamped * 32767.0f);
+}
+
+static void tr_vt_output_cb(
+    void *outputCallbackRefCon,
+    void *sourceFrameRefCon,
+    OSStatus status,
+    VTEncodeInfoFlags infoFlags,
+    CMSampleBufferRef sampleBuffer
+) {
+    (void)sourceFrameRefCon;
+    if (status != noErr || !sampleBuffer || (infoFlags & kVTEncodeInfo_FrameDropped)) return;
+    TrCaptureSession *sess = (__bridge TrCaptureSession *)outputCallbackRefCon;
+    if (!sess) return;
+
+    CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!block || !fmt) return;
+
+    bool is_kf = true;
+    CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (atts && CFArrayGetCount(atts) > 0) {
+        CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
+        CFBooleanRef notSync = NULL;
+        if (dict && CFDictionaryGetValueIfPresent(dict, kCMSampleAttachmentKey_NotSync, (const void **)&notSync) && notSync) {
+            is_kf = !CFBooleanGetValue(notSync);
+        }
+    }
+
+    int nalLenSize = 4;
+    size_t paramCount = 0;
+    size_t paramBytes = 0;
+    BOOL isHevc = (CMFormatDescriptionGetMediaSubType(fmt) == kCMVideoCodecType_HEVC);
+
+    if (isHevc) {
+        CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, 0, NULL, NULL, &paramCount, &nalLenSize);
+    } else {
+        CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, 0, NULL, NULL, &paramCount, &nalLenSize);
+    }
+    if (nalLenSize <= 0 || nalLenSize > 4) nalLenSize = 4;
+
+    if (is_kf) {
+        for (size_t i = 0; i < paramCount; i++) {
+            const uint8_t *ps = NULL;
+            size_t psLen = 0;
+            OSStatus psErr = isHevc
+                ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps, &psLen, NULL, NULL)
+                : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &psLen, NULL, NULL);
+            if (psErr == noErr && ps && psLen > 0) {
+                paramBytes += 4 + psLen;
+            }
+        }
+    }
+
+    size_t totalLen = CMBlockBufferGetDataLength(block);
+    if (totalLen == 0) return;
+
+    size_t atOff = 0;
+    size_t blkLen = 0;
+    char *rawPtr = NULL;
+    uint8_t *tempBuf = NULL;
+    const uint8_t *avcc = NULL;
+    if (CMBlockBufferGetDataPointer(block, 0, &atOff, &blkLen, &rawPtr) == kCMBlockBufferNoErr &&
+        rawPtr && atOff == totalLen) {
+        avcc = (const uint8_t *)rawPtr;
+    } else {
+        tempBuf = (uint8_t *)malloc(totalLen);
+        if (!tempBuf) return;
+        if (CMBlockBufferCopyDataBytes(block, 0, totalLen, tempBuf) != kCMBlockBufferNoErr) {
+            free(tempBuf);
+            return;
+        }
+        avcc = tempBuf;
+    }
+
+    size_t nalOutBytes = 0;
+    size_t off = 0;
+    while (off + (size_t)nalLenSize <= totalLen) {
+        size_t nlen = tr_read_nal_len(avcc + off, nalLenSize);
+        off += (size_t)nalLenSize;
+        if (nlen == 0 || off + nlen > totalLen) break;
+        nalOutBytes += 4 + nlen;
+        off += nlen;
+    }
+    if (nalOutBytes == 0) {
+        free(tempBuf);
+        return;
+    }
+
+    uint8_t *out = (uint8_t *)malloc(paramBytes + nalOutBytes);
+    if (!out) {
+        free(tempBuf);
+        return;
+    }
+
+    static const uint8_t kStartCode[4] = {0x00, 0x00, 0x00, 0x01};
+    size_t w = 0;
+    if (is_kf) {
+        for (size_t i = 0; i < paramCount; i++) {
+            const uint8_t *ps = NULL;
+            size_t psLen = 0;
+            OSStatus psErr = isHevc
+                ? CMVideoFormatDescriptionGetHEVCParameterSetAtIndex(fmt, i, &ps, &psLen, NULL, NULL)
+                : CMVideoFormatDescriptionGetH264ParameterSetAtIndex(fmt, i, &ps, &psLen, NULL, NULL);
+            if (psErr == noErr && ps && psLen > 0) {
+                memcpy(out + w, kStartCode, 4); w += 4;
+                memcpy(out + w, ps, psLen); w += psLen;
+            }
+        }
+    }
+
+    off = 0;
+    while (off + (size_t)nalLenSize <= totalLen) {
+        size_t nlen = tr_read_nal_len(avcc + off, nalLenSize);
+        off += (size_t)nalLenSize;
+        if (nlen == 0 || off + nlen > totalLen) break;
+        memcpy(out + w, kStartCode, 4); w += 4;
+        memcpy(out + w, avcc + off, nlen); w += nlen;
+        off += nlen;
+    }
+    free(tempBuf);
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    int64_t pts_us = (CMTIME_IS_VALID(pts) && pts.timescale > 0)
+        ? (int64_t)(((__int128)pts.value * 1000000) / pts.timescale)
+        : 0;
+    [sess pushAnnexB:out len:w ptsUs:pts_us keyframe:(is_kf ? 1 : 0)];
+}
+
+@implementation TrCaptureSession
+
+- (instancetype)initWithHevc:(BOOL)hevc captureAudio:(BOOL)captureAudio {
+    self = [super init];
+    if (self) {
+        _lock = OS_UNFAIR_LOCK_INIT;
+        _audio_lock = OS_UNFAIR_LOCK_INIT;
+        _hevc = hevc;
+        _capture_audio = captureAudio;
+        _forceKeyframe = YES;
+        _queue = dispatch_queue_create("tr_macos.capture", DISPATCH_QUEUE_SERIAL);
+        if (captureAudio) {
+            _audio_queue = dispatch_queue_create("tr_macos.audio", DISPATCH_QUEUE_SERIAL);
+        }
+    }
+    return self;
+}
+
+- (void)dealloc {
+    for (size_t i = 0; i < TR_RING_CAP; i++) {
+        free(_ring[i].data);
+        _ring[i].data = NULL;
+    }
+    for (size_t i = 0; i < TR_AUDIO_RING_CAP; i++) {
+        free(_audio_ring[i].data);
+        _audio_ring[i].data = NULL;
+    }
+    if (_audio_converter) {
+        AudioConverterDispose(_audio_converter);
+        _audio_converter = NULL;
+    }
+    free(_opus_out_buf);
+    _opus_out_buf = NULL;
+}
+
+- (BOOL)setupOpusEncoder {
+    AudioStreamBasicDescription inDesc = {0};
+    inDesc.mSampleRate = 48000.0;
+    inDesc.mFormatID = kAudioFormatLinearPCM;
+    inDesc.mFormatFlags = kAudioFormatFlagIsSignedInteger | kAudioFormatFlagIsPacked;
+    inDesc.mBytesPerPacket = TR_AUDIO_CHANNELS * sizeof(int16_t);
+    inDesc.mFramesPerPacket = 1;
+    inDesc.mBytesPerFrame = TR_AUDIO_CHANNELS * sizeof(int16_t);
+    inDesc.mChannelsPerFrame = TR_AUDIO_CHANNELS;
+    inDesc.mBitsPerChannel = 16;
+
+    AudioStreamBasicDescription outDesc = {0};
+    outDesc.mSampleRate = 48000.0;
+    outDesc.mFormatID = kAudioFormatOpus;
+    outDesc.mFramesPerPacket = TR_OPUS_FRAME_SAMPLES;
+    outDesc.mChannelsPerFrame = TR_AUDIO_CHANNELS;
+
+    AudioConverterRef conv = NULL;
+    if (AudioConverterNew(&inDesc, &outDesc, &conv) != noErr || !conv) {
+        return NO;
+    }
+
+    UInt32 packetLimit = 1200u * 8u;
+    UInt32 bitrate = 128000;
+    UInt32 maxPkt = 0;
+    UInt32 propSz = sizeof(UInt32);
+    if (AudioConverterSetProperty(conv, kAudioCodecPropertyPacketSizeLimitForVBR, propSz, &packetLimit) != noErr ||
+        AudioConverterSetProperty(conv, kAudioConverterEncodeBitRate, propSz, &bitrate) != noErr ||
+        AudioConverterGetProperty(conv, kAudioConverterPropertyMaximumOutputPacketSize, &propSz, &maxPkt) != noErr ||
+        maxPkt == 0) {
+        AudioConverterDispose(conv);
+        return NO;
+    }
+
+    uint8_t *outBuf = (uint8_t *)malloc(maxPkt);
+    if (!outBuf) {
+        AudioConverterDispose(conv);
+        return NO;
+    }
+
+    _audio_converter = conv;
+    _opus_out_buf = outBuf;
+    _opus_max_pkt = maxPkt;
+    return YES;
+}
+
+- (void)pushAnnexB:(uint8_t *)data len:(size_t)len ptsUs:(int64_t)ptsUs keyframe:(int32_t)kf {
+    os_unfair_lock_lock(&_lock);
+    if (_stopped) {
+        os_unfair_lock_unlock(&_lock);
+        free(data);
+        return;
+    }
+    if (_count == TR_RING_CAP) {
+        free(_ring[_head].data);
+        _ring[_head].data = NULL;
+        _head = (_head + 1) % TR_RING_CAP;
+        _count--;
+        _forceKeyframe = YES;
+    }
+    size_t idx = (_head + _count) % TR_RING_CAP;
+    _ring[idx] = (TrFrameSlot){ .data = data, .len = len, .pts_us = ptsUs, .keyframe = kf };
+    _count++;
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (int32_t)peekFrameLen {
+    os_unfair_lock_lock(&_lock);
+    if (_stopped) {
+        os_unfair_lock_unlock(&_lock);
+        return -1;
+    }
+    if (_count == 0) {
+        os_unfair_lock_unlock(&_lock);
+        return 0;
+    }
+    size_t len = _ring[_head].len;
+    os_unfair_lock_unlock(&_lock);
+    if (len > (size_t)INT32_MAX) return -1;
+    return (int32_t)len;
+}
+
+- (int32_t)pollFrame:(uint8_t *)buf cap:(size_t)cap ptsUsOut:(int64_t *)ptsOut kfOut:(int32_t *)kfOut {
+    if (!buf || cap == 0) return -1;
+    os_unfair_lock_lock(&_lock);
+    if (_stopped) {
+        os_unfair_lock_unlock(&_lock);
+        return -1;
+    }
+    if (_count == 0) {
+        os_unfair_lock_unlock(&_lock);
+        return 0;
+    }
+    TrFrameSlot slot = _ring[_head];
+    if (slot.len > cap || slot.len > (size_t)INT32_MAX) {
+        os_unfair_lock_unlock(&_lock);
+        return -1;
+    }
+    _ring[_head] = (TrFrameSlot){0};
+    _head = (_head + 1) % TR_RING_CAP;
+    _count--;
+    os_unfair_lock_unlock(&_lock);
+
+    memcpy(buf, slot.data, slot.len);
+    free(slot.data);
+    if (ptsOut) *ptsOut = slot.pts_us;
+    if (kfOut) *kfOut = slot.keyframe;
+    return (int32_t)slot.len;
+}
+
+- (void)pushOpusPacket:(uint8_t *)data len:(size_t)len ptsUs:(int64_t)ptsUs {
+    os_unfair_lock_lock(&_audio_lock);
+    if (_audio_stopped) {
+        os_unfair_lock_unlock(&_audio_lock);
+        free(data);
+        return;
+    }
+    if (_audio_count == TR_AUDIO_RING_CAP) {
+        free(_audio_ring[_audio_head].data);
+        _audio_ring[_audio_head].data = NULL;
+        _audio_head = (_audio_head + 1) % TR_AUDIO_RING_CAP;
+        _audio_count--;
+    }
+    size_t idx = (_audio_head + _audio_count) % TR_AUDIO_RING_CAP;
+    _audio_ring[idx] = (TrAudioSlot){ .data = data, .len = len, .pts_us = ptsUs };
+    _audio_count++;
+    os_unfair_lock_unlock(&_audio_lock);
+}
+
+- (int32_t)pollAudioPacket:(uint8_t *)buf cap:(size_t)cap ptsUsOut:(int64_t *)ptsOut {
+    if (!buf || cap == 0) return -1;
+    os_unfair_lock_lock(&_audio_lock);
+    if (_audio_stopped) {
+        os_unfair_lock_unlock(&_audio_lock);
+        return -1;
+    }
+    if (_audio_count == 0) {
+        os_unfair_lock_unlock(&_audio_lock);
+        return 0;
+    }
+    TrAudioSlot slot = _audio_ring[_audio_head];
+    if (slot.len > cap || slot.len > (size_t)INT32_MAX) {
+        os_unfair_lock_unlock(&_audio_lock);
+        return -1;
+    }
+    _audio_ring[_audio_head] = (TrAudioSlot){0};
+    _audio_head = (_audio_head + 1) % TR_AUDIO_RING_CAP;
+    _audio_count--;
+    os_unfair_lock_unlock(&_audio_lock);
+
+    memcpy(buf, slot.data, slot.len);
+    free(slot.data);
+    if (ptsOut) *ptsOut = slot.pts_us;
+    return (int32_t)slot.len;
+}
+
+- (void)encodeAccumulatedAudio {
+    if (!_audio_converter || !_opus_out_buf || _opus_max_pkt == 0) return;
+
+    UInt32 outPacketCount = 1;
+    AudioStreamPacketDescription outDesc = {0};
+    AudioBufferList outList;
+    outList.mNumberBuffers = 1;
+    outList.mBuffers[0].mNumberChannels = TR_AUDIO_CHANNELS;
+    outList.mBuffers[0].mDataByteSize = _opus_max_pkt;
+    outList.mBuffers[0].mData = _opus_out_buf;
+
+    TrOpusFillCtx ctx = { _pcm_accum, TR_OPUS_FRAME_SAMPLES, 0 };
+    OSStatus st = AudioConverterFillComplexBuffer(
+        _audio_converter,
+        tr_opus_fill_cb,
+        &ctx,
+        &outPacketCount,
+        &outList,
+        &outDesc
+    );
+    if ((st != noErr && st != (OSStatus)0x6E6F6D6F) || outPacketCount == 0) return;
+
+    UInt32 encodedBytes = outDesc.mDataByteSize;
+    if (encodedBytes == 0 || (UInt64)outDesc.mStartOffset + encodedBytes > _opus_max_pkt) return;
+
+    uint8_t *pkt = (uint8_t *)malloc(encodedBytes);
+    if (!pkt) return;
+    memcpy(pkt, _opus_out_buf + outDesc.mStartOffset, encodedBytes);
+    [self pushOpusPacket:pkt len:encodedBytes ptsUs:_pcm_pts_us];
+}
+
+- (void)handleAudioSampleBuffer:(CMSampleBufferRef)sampleBuffer {
+    os_unfair_lock_lock(&_audio_lock);
+    BOOL stopped = _audio_stopped;
+    os_unfair_lock_unlock(&_audio_lock);
+    if (stopped || !_audio_converter) return;
+
+    if (!CMSampleBufferIsValid(sampleBuffer)) return;
+    CMItemCount numSamples = CMSampleBufferGetNumSamples(sampleBuffer);
+    if (numSamples <= 0) return;
+
+    CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
+    if (!fmt) return;
+    const AudioStreamBasicDescription *asbd = CMAudioFormatDescriptionGetStreamBasicDescription(fmt);
+    if (!asbd ||
+        asbd->mFormatID != kAudioFormatLinearPCM ||
+        asbd->mBitsPerChannel != 32 ||
+        (asbd->mFormatFlags & kAudioFormatFlagIsFloat) == 0 ||
+        asbd->mSampleRate != 48000.0 ||
+        (asbd->mChannelsPerFrame != 1 && asbd->mChannelsPerFrame != TR_AUDIO_CHANNELS)) {
+        return;
+    }
+
+    uint8_t ablBuf[offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer)];
+    AudioBufferList *abl = (AudioBufferList *)ablBuf;
+    CMBlockBufferRef blockBuf = NULL;
+    OSStatus err = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
+        sampleBuffer,
+        NULL,
+        abl,
+        sizeof(ablBuf),
+        NULL,
+        NULL,
+        kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment,
+        &blockBuf
+    );
+    if (err != noErr) {
+        if (blockBuf) CFRelease(blockBuf);
+        return;
+    }
+
+    UInt32 ch = asbd->mChannelsPerFrame;
+    BOOL planar = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) != 0;
+    UInt32 totalInFrames = (UInt32)numSamples;
+    const float *lp = NULL;
+    const float *rp = NULL;
+    const float *ip = NULL;
+
+    if (ch == 1) {
+        if (abl->mNumberBuffers < 1 ||
+            !abl->mBuffers[0].mData ||
+            abl->mBuffers[0].mDataByteSize < totalInFrames * sizeof(float)) {
+            if (blockBuf) CFRelease(blockBuf);
+            return;
+        }
+        lp = (const float *)abl->mBuffers[0].mData;
+    } else if (planar) {
+        if (abl->mNumberBuffers < 2 ||
+            !abl->mBuffers[0].mData || !abl->mBuffers[1].mData ||
+            abl->mBuffers[0].mDataByteSize < totalInFrames * sizeof(float) ||
+            abl->mBuffers[1].mDataByteSize < totalInFrames * sizeof(float)) {
+            if (blockBuf) CFRelease(blockBuf);
+            return;
+        }
+        lp = (const float *)abl->mBuffers[0].mData;
+        rp = (const float *)abl->mBuffers[1].mData;
+    } else {
+        if (abl->mNumberBuffers < 1 ||
+            !abl->mBuffers[0].mData ||
+            abl->mBuffers[0].mDataByteSize < totalInFrames * TR_AUDIO_CHANNELS * sizeof(float)) {
+            if (blockBuf) CFRelease(blockBuf);
+            return;
+        }
+        ip = (const float *)abl->mBuffers[0].mData;
+    }
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    int64_t basePtsUs = (CMTIME_IS_VALID(pts) && pts.timescale > 0)
+        ? (int64_t)(((__int128)pts.value * 1000000) / pts.timescale)
+        : 0;
+
+    UInt32 inOffset = 0;
+    while (inOffset < totalInFrames) {
+        if (_pcm_accum_frames == 0) {
+            _pcm_pts_us = basePtsUs + ((int64_t)inOffset * 1000000) / 48000;
+        }
+        UInt32 needed = TR_OPUS_FRAME_SAMPLES - _pcm_accum_frames;
+        UInt32 avail = totalInFrames - inOffset;
+        UInt32 copyFrames = avail < needed ? avail : needed;
+
+        int16_t *dst = _pcm_accum + (_pcm_accum_frames * TR_AUDIO_CHANNELS);
+        if (ch == 1) {
+            for (UInt32 i = 0; i < copyFrames; i++) {
+                int16_t s = tr_float_to_s16(lp[inOffset + i]);
+                dst[i * 2] = s;
+                dst[i * 2 + 1] = s;
+            }
+        } else if (planar) {
+            for (UInt32 i = 0; i < copyFrames; i++) {
+                dst[i * 2] = tr_float_to_s16(lp[inOffset + i]);
+                dst[i * 2 + 1] = tr_float_to_s16(rp[inOffset + i]);
+            }
+        } else {
+            const float *src = ip + (inOffset * TR_AUDIO_CHANNELS);
+            for (UInt32 i = 0; i < copyFrames * TR_AUDIO_CHANNELS; i++) {
+                dst[i] = tr_float_to_s16(src[i]);
+            }
+        }
+
+        _pcm_accum_frames += copyFrames;
+        inOffset += copyFrames;
+
+        if (_pcm_accum_frames == TR_OPUS_FRAME_SAMPLES) {
+            [self encodeAccumulatedAudio];
+            _pcm_accum_frames = 0;
+        }
+    }
+
+    if (blockBuf) CFRelease(blockBuf);
+}
+
+- (void)requestKeyframe {
+    os_unfair_lock_lock(&_lock);
+    _forceKeyframe = YES;
+    os_unfair_lock_unlock(&_lock);
+}
+
+- (void)setBitrateKbps:(uint32_t)kbps {
+    if (kbps == 0) return;
+    os_unfair_lock_lock(&_lock);
+    VTCompressionSessionRef vt = _vt;
+    if (vt && !_stopped) CFRetain(vt); else vt = NULL;
+    os_unfair_lock_unlock(&_lock);
+    if (vt) {
+        uint32_t clampedKbps = kbps > 500000 ? 500000u : kbps;
+        int32_t bps = (int32_t)(clampedKbps * 1000u);
+        CFNumberRef num = CFNumberCreate(NULL, kCFNumberSInt32Type, &bps);
+        if (num) {
+            VTSessionSetProperty(vt, kVTCompressionPropertyKey_AverageBitRate, num);
+            CFRelease(num);
+        }
+        NSArray *dataRateLimits = @[@(((double)clampedKbps * 1000.0 / 8.0) * 1.5), @(1.0)];
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
+        CFRelease(vt);
+    }
+}
+
+- (void)setShowCursor:(BOOL)showCursor {
+    os_unfair_lock_lock(&_lock);
+    if (_stopped || !_stream || !_stream_cfg) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    SCStream *stream = _stream;
+    SCStreamConfiguration *cfg = _stream_cfg;
+    cfg.showsCursor = showCursor;
+    os_unfair_lock_unlock(&_lock);
+    [stream updateConfiguration:cfg completionHandler:^(NSError *e) { (void)e; }];
+}
+
+- (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
+    (void)stream;
+    if (@available(macOS 13.0, *)) {
+        if (type == SCStreamOutputTypeAudio) {
+            [self handleAudioSampleBuffer:sampleBuffer];
+            return;
+        }
+    }
+    if (type != SCStreamOutputTypeScreen) return;
+
+    CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
+    if (!atts || CFArrayGetCount(atts) == 0) return;
+    CFDictionaryRef dict = (CFDictionaryRef)CFArrayGetValueAtIndex(atts, 0);
+    NSNumber *statusNum = ((__bridge NSDictionary *)dict)[SCStreamFrameInfoStatus];
+    if (!statusNum || statusNum.integerValue != SCFrameStatusComplete) return;
+
+    CVImageBufferRef pixelBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
+    if (!pixelBuf) return;
+
+    os_unfair_lock_lock(&_lock);
+    if (_stopped || !_vt) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    VTCompressionSessionRef vt = (VTCompressionSessionRef)CFRetain(_vt);
+    BOOL forceKF = _forceKeyframe;
+    _forceKeyframe = NO;
+    os_unfair_lock_unlock(&_lock);
+
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+    CFDictionaryRef props = NULL;
+    if (forceKF) {
+        const void *keys[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+        const void *vals[1] = { kCFBooleanTrue };
+        props = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    OSStatus enc = VTCompressionSessionEncodeFrame(vt, pixelBuf, pts, kCMTimeInvalid, props, NULL, NULL);
+    if (props) CFRelease(props);
+    if (enc != noErr && forceKF) {
+        [self requestKeyframe];
+    }
+    CFRelease(vt);
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)stream; (void)error;
+}
+
+- (void)stopSession {
+    os_unfair_lock_lock(&_lock);
+    _stopped = YES;
+    SCStream *stream = _stream;
+    _stream = nil;
+    _stream_cfg = nil;
+    VTCompressionSessionRef vt = _vt;
+    _vt = NULL;
+    os_unfair_lock_unlock(&_lock);
+
+    os_unfair_lock_lock(&_audio_lock);
+    _audio_stopped = YES;
+    os_unfair_lock_unlock(&_audio_lock);
+
+    if (stream) {
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [stream stopCaptureWithCompletionHandler:^(NSError *err) {
+            (void)err;
+            dispatch_semaphore_signal(sem);
+        }];
+        dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
+    }
+    if (vt) {
+        VTCompressionSessionCompleteFrames(vt, kCMTimeInvalid);
+        VTCompressionSessionInvalidate(vt);
+        CFRelease(vt);
+    }
+    if (_audio_queue) {
+        dispatch_sync(_audio_queue, ^{
+            if (self->_audio_converter) {
+                AudioConverterDispose(self->_audio_converter);
+                self->_audio_converter = NULL;
+            }
+            free(self->_opus_out_buf);
+            self->_opus_out_buf = NULL;
+        });
+    }
+
+    os_unfair_lock_lock(&_lock);
+    for (size_t i = 0; i < TR_RING_CAP; i++) {
+        free(_ring[i].data);
+        _ring[i].data = NULL;
+    }
+    _head = 0;
+    _count = 0;
+    os_unfair_lock_unlock(&_lock);
+
+    os_unfair_lock_lock(&_audio_lock);
+    for (size_t i = 0; i < TR_AUDIO_RING_CAP; i++) {
+        free(_audio_ring[i].data);
+        _audio_ring[i].data = NULL;
+    }
+    _audio_head = 0;
+    _audio_count = 0;
+    os_unfair_lock_unlock(&_audio_lock);
+}
+
+@end
+
+static os_unfair_lock g_reg_lock = OS_UNFAIR_LOCK_INIT;
+static struct {
+    int64_t handle;
+    __strong TrCaptureSession *session;
+} g_sessions[TR_MAX_SESSIONS];
+static int64_t g_next_handle = 1;
+
+static TrCaptureSession *tr_lookup_session(int64_t handle) {
+    if (handle <= 0) return nil;
+    os_unfair_lock_lock(&g_reg_lock);
+    TrCaptureSession *found = nil;
+    for (int i = 0; i < TR_MAX_SESSIONS; i++) {
+        if (g_sessions[i].handle == handle) {
+            found = g_sessions[i].session;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_reg_lock);
+    return found;
+}
+
+int64_t tr_mac_capture_start_ex(
+    uint32_t display_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    uint32_t bitrate_kbps,
+    int32_t hevc,
+    int32_t capture_audio,
+    int32_t show_cursor
+) {
+    @autoreleasepool {
+        __block SCShareableContent *content = nil;
+        __block NSError *scErr = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                  onScreenWindowsOnly:YES
+                                                    completionHandler:^(SCShareableContent *c, NSError *e) {
+            content = c;
+            scErr = e;
+            dispatch_semaphore_signal(sem);
+        }];
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0 ||
+            scErr != nil || content.displays.count == 0) {
+            return 0;
+        }
+
+        CGDirectDisplayID targetId = display_id != 0 ? (CGDirectDisplayID)display_id : CGMainDisplayID();
+        SCDisplay *target = nil;
+        for (SCDisplay *d in content.displays) {
+            if (d.displayID == targetId) { target = d; break; }
+        }
+        if (!target && display_id == 0) target = content.displays.firstObject;
+        if (!target) return 0;
+
+        uint32_t w = width > 0 ? width : (uint32_t)target.width;
+        uint32_t h = height > 0 ? height : (uint32_t)target.height;
+        w = (w / 2) * 2; if (w < 2) w = 2;
+        h = (h / 2) * 2; if (h < 2) h = 2;
+        uint32_t targetFps = fps > 0 ? fps : 30;
+        uint32_t kbps = bitrate_kbps > 0 ? bitrate_kbps : 4000;
+
+        BOOL wantAudio = (capture_audio != 0);
+        TrCaptureSession *sess = [[TrCaptureSession alloc] initWithHevc:(hevc != 0) captureAudio:wantAudio];
+        if (wantAudio && ![sess setupOpusEncoder]) {
+            [sess stopSession];
+            return 0;
+        }
+
+        NSDictionary *encSpec = @{
+            (__bridge NSString *)kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: @YES,
+        };
+        VTCompressionSessionRef vt = NULL;
+        OSStatus vtErr = VTCompressionSessionCreate(
+            NULL,
+            (int32_t)w,
+            (int32_t)h,
+            hevc ? kCMVideoCodecType_HEVC : kCMVideoCodecType_H264,
+            (__bridge CFDictionaryRef)encSpec,
+            NULL,
+            NULL,
+            tr_vt_output_cb,
+            (__bridge void *)sess,
+            &vt
+        );
+        if (vtErr != noErr || !vt) {
+            [sess stopSession];
+            return 0;
+        }
+
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef)@(1));
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(targetFps));
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(kbps * 1000u));
+        NSArray *dataRateLimits = @[@(((double)kbps * 1000.0 / 8.0) * 1.5), @(1.0)];
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(targetFps * 2));
+        VTSessionSetProperty(
+            vt,
+            kVTCompressionPropertyKey_ProfileLevel,
+            hevc ? kVTProfileLevel_HEVC_Main_AutoLevel : kVTProfileLevel_H264_High_AutoLevel
+        );
+        VTCompressionSessionPrepareToEncodeFrames(vt);
+        sess->_vt = vt;
+
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+        SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+        cfg.width = w;
+        cfg.height = h;
+        cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
+        cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)targetFps);
+        cfg.queueDepth = 3;
+        cfg.showsCursor = (show_cursor != 0);
+        if (wantAudio) {
+            if (@available(macOS 13.0, *)) {
+                cfg.capturesAudio = YES;
+                cfg.excludesCurrentProcessAudio = YES;
+                cfg.sampleRate = 48000;
+                cfg.channelCount = TR_AUDIO_CHANNELS;
+            }
+        }
+
+        SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:sess];
+        NSError *addErr = nil;
+        if (![stream addStreamOutput:sess type:SCStreamOutputTypeScreen sampleHandlerQueue:sess->_queue error:&addErr] || addErr) {
+            [sess stopSession];
+            return 0;
+        }
+        if (wantAudio) {
+            if (@available(macOS 13.0, *)) {
+                NSError *addAudioErr = nil;
+                if (![stream addStreamOutput:sess
+                                        type:SCStreamOutputTypeAudio
+                          sampleHandlerQueue:sess->_audio_queue
+                                       error:&addAudioErr] || addAudioErr) {
+                    [sess stopSession];
+                    return 0;
+                }
+            }
+        }
+
+        __block NSError *startErr = nil;
+        dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
+        [stream startCaptureWithCompletionHandler:^(NSError *e) {
+            startErr = e;
+            dispatch_semaphore_signal(startSem);
+        }];
+        if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0 || startErr) {
+            [sess stopSession];
+            return 0;
+        }
+        sess->_stream = stream;
+        sess->_stream_cfg = cfg;
+
+        os_unfair_lock_lock(&g_reg_lock);
+        int64_t handle = 0;
+        for (int i = 0; i < TR_MAX_SESSIONS; i++) {
+            if (g_sessions[i].handle == 0) {
+                handle = g_next_handle++;
+                g_sessions[i].handle = handle;
+                g_sessions[i].session = sess;
+                break;
+            }
+        }
+        os_unfair_lock_unlock(&g_reg_lock);
+
+        if (handle == 0) {
+            [sess stopSession];
+            return 0;
+        }
+        return handle;
+    }
+}
+
+int64_t tr_mac_capture_start(
+    uint32_t display_id,
+    uint32_t width,
+    uint32_t height,
+    uint32_t fps,
+    uint32_t bitrate_kbps,
+    int32_t hevc
+) {
+    return tr_mac_capture_start_ex(display_id, width, height, fps, bitrate_kbps, hevc, 0, 0);
+}
+
+int32_t tr_mac_capture_peek_len(int64_t handle) {
+    TrCaptureSession *sess = tr_lookup_session(handle);
+    if (!sess) return -1;
+    return [sess peekFrameLen];
+}
+
+int32_t tr_mac_capture_poll_frame(
+    int64_t handle,
+    uint8_t *buf,
+    size_t cap,
+    int64_t *pts_us_out,
+    int32_t *keyframe_out
+) {
+    TrCaptureSession *sess = tr_lookup_session(handle);
+    if (!sess) return -1;
+    return [sess pollFrame:buf cap:cap ptsUsOut:pts_us_out kfOut:keyframe_out];
+}
+
+int32_t tr_mac_audio_poll_packet(
+    int64_t handle,
+    uint8_t *buf,
+    size_t cap,
+    int64_t *pts_us_out
+) {
+    TrCaptureSession *sess = tr_lookup_session(handle);
+    if (!sess) return -1;
+    return [sess pollAudioPacket:buf cap:cap ptsUsOut:pts_us_out];
+}
+
+void tr_mac_capture_request_keyframe(int64_t handle) {
+    TrCaptureSession *sess = tr_lookup_session(handle);
+    if (sess) [sess requestKeyframe];
+}
+
+void tr_mac_capture_set_bitrate(int64_t handle, uint32_t bitrate_kbps) {
+    TrCaptureSession *sess = tr_lookup_session(handle);
+    if (sess) [sess setBitrateKbps:bitrate_kbps];
+}
+
+void tr_mac_capture_set_show_cursor(int64_t handle, int32_t show_cursor) {
+    TrCaptureSession *sess = tr_lookup_session(handle);
+    if (sess) [sess setShowCursor:(show_cursor != 0)];
+}
+
+void tr_mac_capture_stop(int64_t handle) {
+    if (handle <= 0) return;
+    os_unfair_lock_lock(&g_reg_lock);
+    TrCaptureSession *sess = nil;
+    for (int i = 0; i < TR_MAX_SESSIONS; i++) {
+        if (g_sessions[i].handle == handle) {
+            sess = g_sessions[i].session;
+            g_sessions[i].handle = 0;
+            g_sessions[i].session = nil;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_reg_lock);
+    if (sess) [sess stopSession];
+}
+
+int32_t tr_mac_test_opus_encode_sine(uint8_t *out_buf, size_t out_cap) {
+    if (!out_buf || out_cap == 0) return -1;
+    @autoreleasepool {
+        TrCaptureSession *sess = [[TrCaptureSession alloc] initWithHevc:NO captureAudio:YES];
+        if (!sess || ![sess setupOpusEncoder]) {
+            if (sess) [sess stopSession];
+            return -1;
+        }
+        const double twoPi = 2.0 * M_PI;
+        for (UInt32 i = 0; i < TR_OPUS_FRAME_SAMPLES; i++) {
+            double s = sin(twoPi * 440.0 * (double)i / 48000.0) * 0.5;
+            int16_t sample = (int16_t)(s * 32767.0);
+            sess->_pcm_accum[i * TR_AUDIO_CHANNELS] = sample;
+            sess->_pcm_accum[i * TR_AUDIO_CHANNELS + 1] = sample;
+        }
+        sess->_pcm_accum_frames = TR_OPUS_FRAME_SAMPLES;
+        sess->_pcm_pts_us = 0;
+        [sess encodeAccumulatedAudio];
+        int64_t ptsUs = 0;
+        int32_t len = [sess pollAudioPacket:out_buf cap:out_cap ptsUsOut:&ptsUs];
+        [sess stopSession];
+        return len > 0 ? len : -1;
+    }
+}
+
+// ── Cursor Shape Detection ──────────────────────────────────────────────────
+
+typedef struct {
+    uint64_t hash;
+    const char *shape;
+} TrCursorShapeEntry;
+
+#define TR_CURSOR_TABLE_CAP 16
+
+typedef int32_t (*TrCursorSeedFn)(void);
+
+static inline uint64_t tr_fnv1a_mix_u64(uint64_t h, uint64_t v) {
+    const uint64_t prime = 0x100000001b3ULL;
+    for (int i = 0; i < 8; i++) {
+        h ^= (v & 0xffu);
+        h *= prime;
+        v >>= 8;
+    }
+    return h;
+}
+
+static inline uint64_t tr_fnv1a_mix_f64(uint64_t h, double d) {
+    double normalized = d + 0.0;
+    uint64_t bits = 0;
+    memcpy(&bits, &normalized, sizeof(bits));
+    return tr_fnv1a_mix_u64(h, bits);
+}
+
+static BOOL tr_cursor_fingerprint(NSCursor *cursor, uint64_t *outHash) {
+    if (!cursor || !outHash) return NO;
+    NSImage *image = cursor.image;
+    if (!image) return NO;
+    NSData *tiff = [image TIFFRepresentation];
+    if (!tiff) return NO;
+
+    uint64_t h = 0xcbf29ce484222325ULL;
+    const uint64_t prime = 0x100000001b3ULL;
+
+    NSPoint hot = cursor.hotSpot;
+    NSSize sz = image.size;
+    h = tr_fnv1a_mix_f64(h, (double)hot.x);
+    h = tr_fnv1a_mix_f64(h, (double)hot.y);
+    h = tr_fnv1a_mix_f64(h, (double)sz.width);
+    h = tr_fnv1a_mix_f64(h, (double)sz.height);
+
+    const uint8_t *bytes = (const uint8_t *)tiff.bytes;
+    NSUInteger len = tiff.length;
+    for (NSUInteger i = 0; i < len; i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= prime;
+    }
+
+    *outHash = h;
+    return YES;
+}
+
+static int32_t tr_copy_cursor_shape(const char *shape, uint8_t *buf, size_t cap) {
+    size_t len = strlen(shape);
+    size_t n = len < cap ? len : cap;
+    if (n > (size_t)INT32_MAX) return -1;
+    if (n > 0) memcpy(buf, shape, n);
+    return (int32_t)n;
+}
+
+int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
+    if (!buf || cap == 0) return -1;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+    if (!CGCursorIsVisible()) {
+        return tr_copy_cursor_shape("none", buf, cap);
+    }
+#pragma clang diagnostic pop
+
+    static TrCursorSeedFn s_seed_fn = NULL;
+    static TrCursorShapeEntry s_table[TR_CURSOR_TABLE_CAP];
+    static size_t s_table_count = 0;
+    static dispatch_once_t s_once;
+
+    dispatch_once(&s_once, ^{
+        NSApplicationLoad();
+        void *sym = dlsym(RTLD_DEFAULT, "CGSCurrentCursorSeed");
+        if (!sym) sym = dlsym(RTLD_DEFAULT, "SLSCurrentCursorSeed");
+        if (sym) memcpy(&s_seed_fn, &sym, sizeof(s_seed_fn));
+
+        @autoreleasepool {
+            struct {
+                NSCursor *cursor;
+                const char *shape;
+            } defs[] = {
+                { [NSCursor arrowCursor], "default" },
+                { [NSCursor IBeamCursor], "text" },
+                { [NSCursor IBeamCursorForVerticalLayout], "text" },
+                { [NSCursor pointingHandCursor], "pointer" },
+                { [NSCursor openHandCursor], "grab" },
+                { [NSCursor closedHandCursor], "grabbing" },
+                { [NSCursor resizeLeftRightCursor], "ew-resize" },
+                { [NSCursor resizeLeftCursor], "ew-resize" },
+                { [NSCursor resizeRightCursor], "ew-resize" },
+                { [NSCursor resizeUpDownCursor], "ns-resize" },
+                { [NSCursor resizeUpCursor], "ns-resize" },
+                { [NSCursor resizeDownCursor], "ns-resize" },
+                { [NSCursor crosshairCursor], "crosshair" },
+                { [NSCursor operationNotAllowedCursor], "not-allowed" },
+            };
+            size_t defCount = sizeof(defs) / sizeof(defs[0]);
+            for (size_t i = 0; i < defCount && s_table_count < TR_CURSOR_TABLE_CAP; i++) {
+                uint64_t fp = 0;
+                if (!tr_cursor_fingerprint(defs[i].cursor, &fp)) continue;
+                BOOL dup = NO;
+                for (size_t j = 0; j < s_table_count; j++) {
+                    if (s_table[j].hash == fp) { dup = YES; break; }
+                }
+                if (!dup) {
+                    s_table[s_table_count++] = (TrCursorShapeEntry){ fp, defs[i].shape };
+                }
+            }
+        }
+    });
+
+    static os_unfair_lock s_cache_lock = OS_UNFAIR_LOCK_INIT;
+    static int32_t s_cached_seed = 0;
+    static const char *s_cached_shape = "default";
+
+    int32_t seed = s_seed_fn ? s_seed_fn() : 0;
+    if (seed != 0) {
+        os_unfair_lock_lock(&s_cache_lock);
+        if (s_cached_seed == seed) {
+            const char *cached = s_cached_shape;
+            os_unfair_lock_unlock(&s_cache_lock);
+            return tr_copy_cursor_shape(cached, buf, cap);
+        }
+        os_unfair_lock_unlock(&s_cache_lock);
+    }
+
+    @autoreleasepool {
+        NSCursor *current = [NSCursor currentSystemCursor];
+        const char *shape = "default";
+        uint64_t fp = 0;
+        if (current && tr_cursor_fingerprint(current, &fp)) {
+            for (size_t i = 0; i < s_table_count; i++) {
+                if (s_table[i].hash == fp) {
+                    shape = s_table[i].shape;
+                    break;
+                }
+            }
+        }
+        if (seed != 0 && current) {
+            os_unfair_lock_lock(&s_cache_lock);
+            s_cached_seed = seed;
+            s_cached_shape = shape;
+            os_unfair_lock_unlock(&s_cache_lock);
+        }
+        return tr_copy_cursor_shape(shape, buf, cap);
+    }
+}

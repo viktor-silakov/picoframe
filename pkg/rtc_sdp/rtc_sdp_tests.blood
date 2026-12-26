@@ -1,0 +1,514 @@
+// Unit tests for rtc_sdp (ported from tailrtc/tests/test_sdp.c).
+
+fn sample_offer() -> str {
+    let s = ""
+    s.push("v=0\r\n")
+    s.push("o=- 123456789 2 IN IP4 127.0.0.1\r\n")
+    s.push("s=-\r\n")
+    s.push("t=0 0\r\n")
+    s.push("a=group:BUNDLE 0 1\r\n")
+    s.push("m=video 9 UDP/TLS/RTP/SAVPF 96 102 104\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=rtcp:9 IN IP4 0.0.0.0\r\n")
+    s.push("a=candidate:1 1 udp 2122260223 127.0.0.1 54321 typ host generation 0\r\n")
+    s.push("a=candidate:2 1 tcp 1518280447 127.0.0.1 9 typ host tcptype active\r\n")
+    s.push("a=ice-ufrag:remufrag\r\n")
+    s.push("a=ice-pwd:remotepassword1234567890\r\n")
+    s.push("a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n")
+    s.push("a=setup:actpass\r\n")
+    s.push("a=mid:0\r\n")
+    s.push("a=recvonly\r\n")
+    s.push("a=rtcp-mux\r\n")
+    s.push("a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+    s.push("a=rtpmap:96 VP8/90000\r\n")
+    s.push("a=rtpmap:102 H264/90000\r\n")
+    s.push("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n")
+    s.push("a=rtpmap:104 H264/90000\r\n")
+    s.push("a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n")
+    s.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=mid:1\r\n")
+    s.push("a=sctp-port:5000\r\n")
+    s
+}
+
+fn default_params(move offer: SdpOffer) -> SdpAnswerParams {
+    let ips: Vec<str> = Vec.new()
+    ips.push("127.0.0.1")
+    SdpAnswerParams {
+        offer: offer,
+        local_ufrag: "locufrag",
+        local_pwd: "localpassword123456789012",
+        local_fingerprint: "AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99",
+        local_is_dtls_server: true,
+        video_ssrc: 0x12345678,
+        rtx_ssrc: 0,
+        audio_ssrc: 0,
+        accept_audio: false,
+        accept_application: false,
+        sdp_version: 2,
+        local_port: 40123,
+        host_ips: ips,
+    }
+}
+
+fn repeat_char(ch: str, count: u64) -> str {
+    let s = ""
+    let i: u64 = 0
+    while i < count {
+        s.push(ch)
+        i = i + 1
+    }
+    s
+}
+
+fn expect_offer(sdp: str) -> SdpOffer {
+    try { parse_offer(sdp)? } catch {
+        _ => {
+            assert false
+            new_empty_offer()
+        }
+    }
+}
+
+fn expect_offer_ex(sdp: str, preferred_codec: str) -> SdpOffer {
+    try { parse_offer_ex(sdp, preferred_codec)? } catch {
+        _ => {
+            assert false
+            new_empty_offer()
+        }
+    }
+}
+
+fn expect_answer(params: SdpAnswerParams) -> str {
+    try { generate_answer(params)? } catch {
+        _ => {
+            assert false
+            ""
+        }
+    }
+}
+
+test "parse sample h264 offer and generate answer" {
+    let offer = expect_offer(sample_offer())
+    assert offer.has_video
+    assert offer.remote_ufrag == "remufrag"
+    assert offer.remote_pwd == "remotepassword1234567890"
+    assert offer.video_mid == "0"
+    assert offer.rtcp_mux
+    assert offer.playout_delay_ext_id == 5
+    // Prefer H.264 High 640032 (PT 104) over Constrained Baseline 42e01f (PT 102)
+    assert offer.h264_pt == 104
+    assert offer.video_pt == 104
+    assert offer.h264_profile_level_id == "640032"
+    assert offer.h264_packetization_mode == 1
+    assert offer.msections.len() == 2
+    assert offer.candidates.len() == 1
+    assert offer.candidates[0].ip == "127.0.0.1"
+    assert offer.candidates[0].port == 54321
+
+    let answer = expect_answer(default_params(move offer))
+    assert answer.contains("a=group:BUNDLE 0\r\n")
+    assert answer.contains("m=video 40123 UDP/TLS/RTP/SAVPF 104\r\n")
+    assert answer.contains("a=setup:passive\r\n")
+    assert answer.contains("a=sendonly\r\n")
+    assert answer.contains("a=rtcp-mux\r\n")
+    assert answer.contains("a=rtpmap:104 H264/90000\r\n")
+    assert answer.contains("a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+    assert answer.contains("a=candidate:1 1 udp ")
+    assert answer.contains(" 127.0.0.1 40123 typ host")
+    assert answer.contains("m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+}
+
+test "reject empty and missing required fields" {
+    match (try parse_offer("")) {
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
+    let no_video = "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\n"
+    match (try parse_offer(no_video)) {
+        .Err(.MissingVideo) => assert true,
+        _ => assert false,
+    }
+    let no_ufrag = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\n"
+    match (try parse_offer(no_ufrag)) {
+        .Err(.MissingCredentials) => assert true,
+        _ => assert false,
+    }
+    let no_pwd = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-ufrag:u\r\na=fingerprint:sha-256 AA\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\n"
+    match (try parse_offer(no_pwd)) {
+        .Err(.MissingCredentials) => assert true,
+        _ => assert false,
+    }
+    let no_fp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 96\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=rtpmap:96 H264/90000\r\na=fmtp:96 packetization-mode=1\r\n"
+    match (try parse_offer(no_fp)) {
+        .Err(.MissingFingerprint) => assert true,
+        _ => assert false,
+    }
+}
+
+test "reject pt over 127 and non-exact clock rate" {
+    let sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 128\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:128 H264/90000\r\na=fmtp:128 packetization-mode=1\r\na=rtpmap:102 H264/900000\r\na=fmtp:102 packetization-mode=1\r\n"
+    match (try parse_offer(sdp)) {
+        .Err(.NoSupportedCodec) => assert true,
+        _ => assert false,
+    }
+}
+
+test "malformed m-line and out-of-range extmap ignored" {
+    let sdp = ""
+    sdp.push("v=0\r\n")
+    sdp.push("m=broken\r\n")
+    sdp.push("m=video 9 UDP/TLS/RTP/SAVPF 102\r\n")
+    sdp.push("a=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\n")
+    sdp.push("a=extmap:0 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+    sdp.push("a=extmap:15 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+    sdp.push("a=rtpmap:102 H264/90000\r\n")
+    sdp.push("a=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n")
+
+    let offer = expect_offer(sdp)
+    assert offer.msections.len() == 1
+    assert offer.playout_delay_ext_id == 0
+}
+
+test "direction-qualified extmap and order-independent fmtp" {
+    let sdp = ""
+    sdp.push("v=0\r\n")
+    sdp.push("m=video 9 UDP/TLS/RTP/SAVPF 104 102\r\n")
+    sdp.push("a=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 aa:bb\r\n")
+    sdp.push("a=extmap:7/sendonly http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+    sdp.push("a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n")
+    sdp.push("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=0;profile-level-id=640034\r\n")
+    sdp.push("a=rtpmap:104 H264/90000\r\n")
+    sdp.push("a=rtpmap:102 H264/90000\r\n")
+
+    let offer = expect_offer(sdp)
+    assert offer.playout_delay_ext_id == 7
+    assert offer.remote_fingerprint == "AA:BB"
+    assert offer.h264_pt == 104
+    assert offer.h264_packetization_mode == 1
+    assert offer.h264_profile_level_id == "640032"
+}
+
+test "reject mode-0-only and missing packetization-mode h264" {
+    let mode0 = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=0;profile-level-id=42e01f\r\n"
+    match (try parse_offer(mode0)) {
+        .Err(.NoSupportedCodec) => assert true,
+        _ => assert false,
+    }
+    let missing_pm = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\n"
+    match (try parse_offer(missing_pm)) {
+        .Err(.NoSupportedCodec) => assert true,
+        _ => assert false,
+    }
+}
+
+test "ice credential length bounds 256 allowed 257 rejected" {
+    let u256 = repeat_char("u", 256)
+    let p256 = repeat_char("p", 256)
+    let u257 = repeat_char("U", 257)
+    let p257 = repeat_char("P", 257)
+
+    let ok_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:$u256\r\na=ice-pwd:$p256\r\na=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1;profile-level-id=42e01f\r\n"
+    let offer = expect_offer(ok_sdp)
+    assert offer.remote_ufrag.len() == 256
+    assert offer.remote_pwd.len() == 256
+
+    let bad_u = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:$u257\r\na=ice-pwd:$p256\r\na=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1\r\n"
+    match (try parse_offer(bad_u)) {
+        .Err(.InvalidCredentials) => assert true,
+        _ => assert false,
+    }
+
+    let bad_p = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:$u256\r\na=ice-pwd:$p257\r\na=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1\r\n"
+    match (try parse_offer(bad_p)) {
+        .Err(.InvalidCredentials) => assert true,
+        _ => assert false,
+    }
+}
+
+test "hevc rtx twcc rtcp-fb and rtx-only nack gating" {
+    let hevc_offer = ""
+    hevc_offer.push("v=0\r\no=- 999 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n")
+    hevc_offer.push("m=video 9 UDP/TLS/RTP/SAVPF 102 103 108 109\r\nc=IN IP4 0.0.0.0\r\n")
+    hevc_offer.push("a=ice-ufrag:hevcuf\r\na=ice-pwd:hevcpassword123456789012\r\n")
+    hevc_offer.push("a=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n")
+    hevc_offer.push("a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n")
+    hevc_offer.push("a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+    hevc_offer.push("a=rtpmap:102 H264/90000\r\na=rtcp-fb:102 nack\r\na=rtcp-fb:102 nack pli\r\na=rtcp-fb:102 transport-cc\r\n")
+    hevc_offer.push("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n")
+    hevc_offer.push("a=rtpmap:103 rtx/90000\r\na=fmtp:103 apt=102\r\n")
+    hevc_offer.push("a=rtpmap:108 H265/90000\r\na=rtcp-fb:108 nack\r\na=rtcp-fb:108 nack pli\r\na=rtcp-fb:108 transport-cc\r\n")
+    hevc_offer.push("a=fmtp:108 level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST\r\n")
+    hevc_offer.push("a=rtpmap:109 rtx/90000\r\na=fmtp:109 apt=108\r\n")
+
+    let offer = expect_offer_ex(hevc_offer, "H265")
+    assert match offer.video_codec { VideoCodec.H265 => true, _ => false }
+    assert offer.video_pt == 108
+    assert offer.rtx_pt == 109
+    assert offer.twcc_ext_id == 3
+    assert offer.playout_delay_ext_id == 5
+    assert offer.fb_nack && offer.fb_nack_pli && offer.fb_transport_cc
+
+    let params = default_params(move offer)
+    params.video_ssrc = 0x11112222
+    params.rtx_ssrc = 0x33334444
+    let answer = expect_answer(params)
+    assert answer.contains("m=video 40123 UDP/TLS/RTP/SAVPF 108 109\r\n")
+    assert answer.contains("a=rtpmap:108 H265/90000\r\n")
+    assert answer.contains("a=rtpmap:109 rtx/90000\r\n")
+    assert answer.contains("a=fmtp:109 apt=108\r\n")
+    assert answer.contains("a=rtcp-fb:108 nack\r\n")
+    assert answer.contains("a=rtcp-fb:108 transport-cc\r\n")
+    assert answer.contains("a=ssrc-group:FID 286335522 858997828\r\n")
+    assert answer.contains("a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n")
+
+    // When rtx_ssrc == 0, nack must not be advertised
+    let offer2 = expect_offer_ex(hevc_offer, "H265")
+    let params2 = default_params(move offer2)
+    params2.video_ssrc = 0x11112222
+    params2.rtx_ssrc = 0
+    let answer2 = expect_answer(params2)
+    assert !answer2.contains("a=rtcp-fb:108 nack\r\n")
+    assert answer2.contains("a=rtcp-fb:108 nack pli\r\n")
+
+    // Fallback: requesting H265 against an H264-only offer selects H264
+    let fallback = expect_offer_ex(sample_offer(), "H265")
+    assert match fallback.video_codec { VideoCodec.H264 => true, _ => false }
+    assert fallback.video_pt == 104
+}
+
+test "multiple hevc payload types prefer highest valid level" {
+    let sdp = ""
+    sdp.push("v=0\r\no=- 4 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n")
+    sdp.push("m=video 9 UDP/TLS/RTP/SAVPF 108 110 111 112\r\nc=IN IP4 0.0.0.0\r\na=mid:0\r\n")
+    sdp.push("a=ice-ufrag:hevcuf2\r\na=ice-pwd:hevcpassword123456789012\r\n")
+    sdp.push("a=fingerprint:sha-256 01:23:45:67:89:AB:CD:EF\r\na=setup:actpass\r\na=recvonly\r\na=rtcp-mux\r\n")
+    sdp.push("a=rtpmap:108 H265/90000\r\na=fmtp:108 level-id=93;profile-id=1;tier-flag=0;tx-mode=SRST\r\n")
+    sdp.push("a=rtpmap:110 H265/90000\r\na=fmtp:110 level-id=153;profile-id=1;tier-flag=0;tx-mode=SRST\r\n")
+    sdp.push("a=rtpmap:111 H265/90000\r\na=fmtp:111 level-id=99999999999999999999;max-recv-level-id=186abc;profile-id=1;tier-flag=0;tx-mode=SRST\r\n")
+    sdp.push("a=rtpmap:112 H265/90000\r\na=fmtp:112 level-id=180;profile-id=2;tier-flag=0;tx-mode=SRST\r\n")
+
+    let offer = expect_offer_ex(sdp, "H265")
+    assert match offer.video_codec { VideoCodec.H265 => true, _ => false }
+    assert offer.video_pt == 110
+}
+
+test "wildcard rtcp-fb and sprop-max-don-diff sanitization" {
+    let sdp = ""
+    sdp.push("v=0\r\no=- 888 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n")
+    sdp.push("m=video 9 UDP/TLS/RTP/SAVPF 108 109\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=ice-ufrag:wild\r\na=ice-pwd:wildpassword123456789012\r\n")
+    sdp.push("a=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n")
+    sdp.push("a=rtcp-fb:* nack\r\na=rtcp-fb:* nack pli\r\na=rtcp-fb:* transport-cc\r\n")
+    sdp.push("a=rtpmap:108 H265/90000\r\n")
+    sdp.push("a=fmtp:108 level-id=153;profile-id=1;sprop-max-don-diff=32767;tx-mode=SRST\r\n")
+    sdp.push("a=rtpmap:109 rtx/90000\r\na=fmtp:109 apt=108\r\n")
+
+    let offer = expect_offer_ex(sdp, "H265")
+    assert offer.fb_nack && offer.fb_nack_pli && offer.fb_transport_cc
+
+    let params = default_params(move offer)
+    params.video_ssrc = 0x11112222
+    params.rtx_ssrc = 0x33334444
+    let answer = expect_answer(params)
+    assert answer.contains("a=rtcp-fb:108 nack\r\n")
+    assert answer.contains("a=rtcp-fb:108 nack pli\r\n")
+    assert answer.contains("a=rtcp-fb:108 transport-cc\r\n")
+    assert !answer.contains("sprop-max-don-diff=32767")
+    assert answer.contains("a=fmtp:108 level-id=153;profile-id=1;sprop-max-don-diff=0;tx-mode=SRST\r\n")
+}
+
+test "multi-msection bundle video application audio" {
+    let sdp = ""
+    sdp.push("v=0\r\no=- 777 3 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1 2\r\n")
+    sdp.push("m=video 9 UDP/TLS/RTP/SAVPF 104\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=ice-ufrag:m3uf\r\na=ice-pwd:m3password12345678901234\r\n")
+    sdp.push("a=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n")
+    sdp.push("a=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n")
+    sdp.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=mid:1\r\na=sctp-port:5000\r\na=max-message-size:262144\r\n")
+    sdp.push("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=mid:2\r\na=recvonly\r\na=rtcp-mux\r\n")
+    sdp.push("a=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1;stereo=1\r\n")
+
+    let offer = expect_offer(sdp)
+    assert offer.has_video && offer.video_mid == "0"
+    assert offer.has_application && offer.app_mid == "1" && offer.sctp_port == 5000
+    assert offer.has_audio && offer.audio_mid == "2" && offer.audio_pt == 111 && offer.audio_stereo
+
+    let params = default_params(move offer)
+    params.video_ssrc = 0x11112222
+    params.audio_ssrc = 0x55556666
+    params.accept_application = true
+    params.accept_audio = true
+    params.sdp_version = 3
+    let answer = expect_answer(params)
+    assert answer.contains("o=- 4219847261 3 IN IP4 127.0.0.1\r\n")
+    assert answer.contains("a=group:BUNDLE 0 1 2\r\n")
+    assert answer.contains("a=msid-semantic: WMS desktop-video\r\n")
+    assert answer.contains("a=msid:desktop-video screen\r\n")
+    assert answer.contains("a=msid:desktop-video system-audio\r\n")
+    assert answer.contains("m=application 40123 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    assert answer.contains("a=sctp-port:5000\r\n")
+    assert answer.contains("a=max-message-size:262144\r\n")
+    assert answer.contains("m=audio 40123 UDP/TLS/RTP/SAVPF 111\r\n")
+    assert answer.contains("a=rtpmap:111 opus/48000/2\r\n")
+    assert answer.contains("a=fmtp:111 minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1\r\n")
+    assert answer.contains("a=ssrc:1431660134 cname:tailrtc\r\n")
+}
+
+test "bundle-only port 0 and default max-message-size" {
+    let sdp = ""
+    sdp.push("v=0\r\no=- 779 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1 2\r\n")
+    sdp.push("m=video 9 UDP/TLS/RTP/SAVPF 104\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=ice-ufrag:bofuf\r\na=ice-pwd:bofpassword1234567890123\r\n")
+    sdp.push("a=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n")
+    sdp.push("a=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n")
+    sdp.push("m=audio 0 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=mid:1\r\na=bundle-only\r\na=recvonly\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\n")
+    sdp.push("m=application 0 UDP/DTLS/SCTP webrtc-datachannel\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=mid:2\r\na=bundle-only\r\na=sctp-port:5000\r\n")
+
+    let offer = expect_offer(sdp)
+    assert offer.has_audio && offer.audio_mline_idx == 1 && offer.audio_pt == 111
+    assert offer.has_application && offer.app_mline_idx == 2 && offer.sctp_port == 5000
+    assert offer.max_message_size == 65536
+
+    let params = default_params(move offer)
+    params.audio_ssrc = 0x55556666
+    params.accept_audio = true
+    params.accept_application = true
+    params.local_port = 9
+    let answer = expect_answer(params)
+    assert answer.contains("a=group:BUNDLE 0 1 2\r\n")
+    assert answer.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")
+    assert answer.contains("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    assert !answer.contains("a=bundle-only")
+}
+
+test "inactive audio offer answered as inactive with non-zero port" {
+    let sdp = ""
+    sdp.push("v=0\r\no=- 778 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0 1\r\n")
+    sdp.push("m=video 9 UDP/TLS/RTP/SAVPF 104\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=ice-ufrag:inactuf\r\na=ice-pwd:inactpassword123456789012\r\n")
+    sdp.push("a=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n")
+    sdp.push("a=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n")
+    sdp.push("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=mid:1\r\na=inactive\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\n")
+
+    let offer = expect_offer(sdp)
+    assert !offer.has_audio
+    assert offer.audio_mline_idx == 1
+    assert !audio_send_enabled(offer)
+
+    let params = default_params(move offer)
+    params.local_port = 9
+    let answer = expect_answer(params)
+    assert answer.contains("a=group:BUNDLE 0 1\r\n")
+    assert answer.contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")
+    assert answer.contains("a=inactive\r\n")
+}
+
+test "bundle order preserved when bundle-only audio precedes video" {
+    let sdp = ""
+    sdp.push("v=0\r\no=- 783 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE v a\r\n")
+    sdp.push("m=audio 0 UDP/TLS/RTP/SAVPF 111\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=mid:a\r\na=bundle-only\r\na=recvonly\r\na=rtcp-mux\r\na=rtpmap:111 opus/48000/2\r\n")
+    sdp.push("m=video 9 UDP/TLS/RTP/SAVPF 104\r\nc=IN IP4 0.0.0.0\r\n")
+    sdp.push("a=ice-ufrag:orduf\r\na=ice-pwd:ordpassword1234567890123\r\n")
+    sdp.push("a=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:v\r\na=recvonly\r\na=rtcp-mux\r\n")
+    sdp.push("a=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n")
+
+    let offer = expect_offer(sdp)
+    assert offer.has_video && offer.video_mid == "v" && offer.video_mline_idx == 1
+    assert offer.has_audio && offer.audio_mid == "a" && offer.audio_mline_idx == 0
+
+    let params = default_params(move offer)
+    params.audio_ssrc = 0x55556666
+    params.accept_audio = true
+    let answer = expect_answer(params)
+    assert answer.contains("a=group:BUNDLE v a\r\n")
+    assert answer.contains("m=audio 40123 UDP/TLS/RTP/SAVPF 111\r\n")
+    assert answer.contains("m=video 40123 UDP/TLS/RTP/SAVPF 104\r\n")
+}
+
+test "max-message-size explicit and zero clamping" {
+    let small = ""
+    small.push("v=0\r\na=group:BUNDLE 0 1\r\n")
+    small.push("m=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\n")
+    small.push("a=mid:0\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n")
+    small.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:4096\r\n")
+
+    let offer1 = expect_offer(small)
+    assert offer1.has_application && offer1.max_message_size == 4096
+
+    let zero = ""
+    zero.push("v=0\r\na=group:BUNDLE 0 1\r\n")
+    zero.push("m=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\n")
+    zero.push("a=mid:0\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n")
+    zero.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\na=mid:1\r\na=sctp-port:5000\r\na=max-message-size:0\r\n")
+
+    let offer2 = expect_offer(zero)
+    assert offer2.has_application && offer2.max_message_size == SCTP_MAX_MSG_SIZE
+}
+
+test "hevc main10 preference and sdr fallback" {
+    let dual = ""
+    dual.push("v=0\r\no=- 786 2 IN IP4 127.0.0.1\r\ns=-\r\nt=0 0\r\na=group:BUNDLE 0\r\n")
+    dual.push("m=video 9 UDP/TLS/RTP/SAVPF 114 115 116 117 104\r\nc=IN IP4 0.0.0.0\r\n")
+    dual.push("a=ice-ufrag:hdru\r\na=ice-pwd:hdrpassword1234567890123\r\n")
+    dual.push("a=fingerprint:sha-256 AA:BB:CC\r\na=setup:actpass\r\na=mid:0\r\na=recvonly\r\na=rtcp-mux\r\n")
+    dual.push("a=rtpmap:114 H265/90000\r\na=fmtp:114 level-id=120;profile-id=1;tier-flag=0;tx-mode=SRST\r\n")
+    dual.push("a=rtpmap:115 rtx/90000\r\na=fmtp:115 apt=114\r\n")
+    dual.push("a=rtpmap:116 H265/90000\r\na=fmtp:116 level-id=120;profile-id=2;tier-flag=0;tx-mode=SRST\r\n")
+    dual.push("a=rtpmap:117 rtx/90000\r\na=fmtp:117 apt=116\r\n")
+    dual.push("a=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1;profile-level-id=640032\r\n")
+
+    let sdr = expect_offer_ex(dual, "H265")
+    assert sdr.video_pt == 114 && sdr.rtx_pt == 115 && sdr.h265_profile_id == 1
+
+    let m10 = expect_offer_ex(dual, "H265-MAIN10")
+    assert m10.video_pt == 116 && m10.rtx_pt == 117 && m10.h265_profile_id == 2
+}
+
+test "format_opus_fmtp and sanitize_h265_fmtp" {
+    assert format_opus_fmtp("") == "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1"
+    assert format_opus_fmtp("minptime=10;useinbandfec=1") == "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1"
+    assert format_opus_fmtp(" minptime=10 ; stereo=0 ; sprop-stereo=0 ; useinbandfec=1 ; ") == "minptime=10;stereo=0;sprop-stereo=1;useinbandfec=1"
+    assert sanitize_h265_fmtp("level-id=153; sprop-max-don-diff=32767 ; tx-mode=SRST") == "level-id=153;sprop-max-don-diff=0;tx-mode=SRST"
+}
+
+test "reject control characters and bare cr" {
+    let bare_cr = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=mid:0\ra=ice-ufrag:evil\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1\r\n"
+    match (try parse_offer(bare_cr)) {
+        .Err(.ControlChar) => assert true,
+        _ => assert false,
+    }
+
+    let ctrl_one = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 102\r\na=ice-ufrag:u\x01x\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:102 H264/90000\r\na=fmtp:102 packetization-mode=1\r\n"
+    match (try parse_offer(ctrl_one)) {
+        .Err(.ControlChar) => assert true,
+        _ => assert false,
+    }
+}
+
+test "generate_answer rejects empty host ips and supports ipv6" {
+    let offer = expect_offer(sample_offer())
+    let empty_ips: Vec<str> = Vec.new()
+    let bad_params = default_params(move offer)
+    bad_params.host_ips = empty_ips
+    match (try generate_answer(bad_params)) {
+        .Err(.NoHostIp) => assert true,
+        _ => assert false,
+    }
+
+    let offer2 = expect_offer(sample_offer())
+    let v6_ips: Vec<str> = Vec.new()
+    v6_ips.push("fd7a:115c:a1e0::1")
+    let v6_params = default_params(move offer2)
+    v6_params.host_ips = v6_ips
+    let answer = expect_answer(v6_params)
+    assert answer.contains("c=IN IP6 fd7a:115c:a1e0::1\r\n")
+    assert answer.contains("a=rtcp:40123 IN IP6 fd7a:115c:a1e0::1\r\n")
+}

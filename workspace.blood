@@ -1,0 +1,26 @@
+Workspace {
+    members: [
+        "pkg/shared_clock",
+        "pkg/shared_pacer",
+        "pkg/shared_qr",
+        "pkg/rtc_types",
+        "pkg/rtc_bwe",
+        "pkg/rtc_ice",
+        "pkg/rtc_rtp",
+        "pkg/rtc_sdp",
+        "pkg/rtc_sctp",
+        "pkg/rtc_srtp",
+        "pkg/rtc_dtls",
+        "pkg/rtc_engine",
+        "pkg/tr_json",
+        "pkg/tr_wol",
+        "pkg/tr_mdns",
+        "pkg/tr_tailhttp",
+        "pkg/tr_settings",
+        "pkg/tr_transfer",
+        "pkg/tr_http_server",
+        "pkg/tr_macos",
+        "pkg/tr_tailscale",
+        "pkg/picoframe_host",
+    ]
+}

@@ -1,0 +1,587 @@
+// RFC 3711 SRTP / SRTCP (AES_CM_128_HMAC_SHA1_80) and CommonCrypto / Security helpers.
+// Ported from tailrtc/src/srtp_wrap.c to Blood v0.0.23.
+
+pub const SRTP_MASTER_KEY_LEN: u64 = 16
+pub const SRTP_MASTER_SALT_LEN: u64 = 14
+pub const SRTP_SESSION_KEY_LEN: u64 = 16
+pub const SRTP_AUTH_KEY_LEN: u64 = 20
+pub const SRTP_SALT_LEN: u64 = 14
+pub const SRTP_AUTH_TAG_LEN: u64 = 10
+pub const SRTCP_INDEX_LEN: u64 = 4
+pub const SRTCP_TRAILER_LEN: u64 = 14
+pub const SRTP_REPLAY_WINDOW: u64 = 64
+
+pub const SHA256_LEN: u64 = 32
+
+const SRTP_LABEL_RTP_ENC: u8 = 0x00
+const SRTP_LABEL_RTP_AUTH: u8 = 0x01
+const SRTP_LABEL_RTP_SALT: u8 = 0x02
+const SRTP_LABEL_RTCP_ENC: u8 = 0x03
+const SRTP_LABEL_RTCP_AUTH: u8 = 0x04
+const SRTP_LABEL_RTCP_SALT: u8 = 0x05
+
+priv const CC_ENCRYPT: u32 = 0
+priv const CC_ALG_AES: u32 = 0
+priv const CC_OPT_ECB: u32 = 2
+priv const CC_HMAC_SHA1: u32 = 0
+priv const CC_SUCCESS: i32 = 0
+
+pub extern service CryptoSys {
+    fn cccrypt(
+        op: u32,
+        alg: u32,
+        options: u32,
+        @ptr key: [u8],
+        key_len: std.ffi.CSize,
+        @ptr iv: Option<[u8]>,
+        @ptr data_in: [u8],
+        data_in_len: std.ffi.CSize,
+        @ptr mut data_out: [u8],
+        data_out_avail: std.ffi.CSize,
+        @ptr mut data_out_moved: [u64],
+    ) -> i32 = "CCCrypt";
+
+    fn cc_hmac(
+        alg: u32,
+        @ptr key: [u8],
+        key_len: std.ffi.CSize,
+        @ptr data: [u8],
+        data_len: std.ffi.CSize,
+        @ptr mut mac_out: [u8],
+    ) = "CCHmac";
+
+    fn cc_sha256(
+        @ptr data: [u8],
+        len: u32,
+        @ptr mut md: [u8],
+    ) -> std.ffi.Ptr<u8> = "CC_SHA256";
+
+    fn sec_random_copy_bytes(
+        @ptr rnd: Option<[u8]>,
+        count: std.ffi.CSize,
+        @ptr mut out: [u8],
+    ) -> i32 = "SecRandomCopyBytes";
+}
+
+@derive(Copy, std.Eq, std.Show)
+pub enum SrtpError {
+    InvalidKeyLength,
+    InvalidSaltLength,
+    InvalidPacket,
+    Replay,
+    AuthFailed,
+    IndexOverflow,
+    CryptoFailed,
+}
+
+pub struct SrtpContext {
+    pub master_key: [u8; 16],
+    pub master_salt: [u8; 14],
+    pub rtp_enc_key: [u8; 16],
+    pub rtp_salt: [u8; 14],
+    pub rtp_auth_key: [u8; 20],
+    pub rtcp_enc_key: [u8; 16],
+    pub rtcp_salt: [u8; 14],
+    pub rtcp_auth_key: [u8; 20],
+    pub roc: u32,
+    pub s_l: u16,
+    pub rtp_initialized: bool,
+    pub replay_mask: u64,
+    pub srtcp_index: u32,
+    pub rtcp_max_index: u32,
+    pub rtcp_initialized: bool,
+    pub rtcp_replay_mask: u64,
+}
+
+priv fn rd_be16(buf: [u8], off: u64) -> u16 {
+    (buf[off].to_u16() << 8) | buf[off + 1].to_u16()
+}
+
+priv fn rd_be32(buf: [u8], off: u64) -> u32 {
+    (buf[off].to_u32() << 24)
+        | (buf[off + 1].to_u32() << 16)
+        | (buf[off + 2].to_u32() << 8)
+        | buf[off + 3].to_u32()
+}
+
+priv fn ct_eq(a: [u8], b: [u8], n: u64) -> bool {
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < n {
+        diff = diff | (a[i] ^ b[i])
+        i = i + 1
+    }
+    diff == 0
+}
+
+fn zeroize(mut buf: [u8]) {
+    let i: u64 = 0
+    while i < buf.len() {
+        buf[i] = 0
+        i = i + 1
+    }
+}
+
+fn aes_ecb_encrypt_block(key: [u8], block_in: [u8], mut block_out: [u8]) needs { CryptoSys } fails { SrtpError } {
+    let moved: [u64; 1] = [0]
+    let rc: i32 = CryptoSys.cccrypt(
+        CC_ENCRYPT,
+        CC_ALG_AES,
+        CC_OPT_ECB,
+        key,
+        std.ffi.CSize.from_u64(SRTP_MASTER_KEY_LEN),
+        .None,
+        block_in,
+        std.ffi.CSize.from_u64(16),
+        mut block_out,
+        std.ffi.CSize.from_u64(16),
+        mut moved,
+    )
+    if rc != CC_SUCCESS || moved[0] != 16 {
+        fail SrtpError.CryptoFailed
+    }
+}
+
+// RFC 3711 §4.3.1 & §4.3.3 PRF_n(k_master, x) with key_derivation_rate = 0 (r = 0).
+fn srtp_kdf(master_key: [u8], master_salt: [u8], label: u8, mut out: [u8]) needs { CryptoSys } fails { SrtpError } {
+    let iv: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < SRTP_MASTER_SALT_LEN {
+        iv[i] = master_salt[i]
+        i = i + 1
+    }
+    iv[7] = iv[7] ^ label
+
+    let block: [u8; 16] = [0; 16]
+    let out_len: u64 = out.len()
+    let off: u64 = 0
+    let ctr: u16 = 0
+    while off < out_len {
+        iv[14] = ((ctr >> 8) & 0xFF).to_u8()
+        iv[15] = (ctr & 0xFF).to_u8()
+        aes_ecb_encrypt_block(master_key, iv, mut block)?
+        let rem: u64 = out_len - off
+        let chunk: u64 = if rem < 16 { rem } else { 16 }
+        let j: u64 = 0
+        while j < chunk {
+            out[off + j] = block[j]
+            j = j + 1
+        }
+        off = off + chunk
+        ctr = ctr + 1
+    }
+    zeroize(mut iv)
+    zeroize(mut block)
+}
+
+// Build RFC 3711 §4.1.1 16-byte AES-CM IV:
+// IV = (k_s << 16) XOR (ssrc << 64) XOR (index << 16)
+fn build_aes_cm_iv(salt: [u8], ssrc: u32, index: u64, mut iv: [u8]) {
+    let i: u64 = 0
+    while i < SRTP_SALT_LEN {
+        iv[i] = salt[i]
+        i = i + 1
+    }
+    iv[14] = 0
+    iv[15] = 0
+
+    iv[4] = iv[4] ^ ((ssrc >> 24) & 0xFF).to_u8()
+    iv[5] = iv[5] ^ ((ssrc >> 16) & 0xFF).to_u8()
+    iv[6] = iv[6] ^ ((ssrc >> 8) & 0xFF).to_u8()
+    iv[7] = iv[7] ^ (ssrc & 0xFF).to_u8()
+
+    iv[8] = iv[8] ^ ((index >> 40) & 0xFF).to_u8()
+    iv[9] = iv[9] ^ ((index >> 32) & 0xFF).to_u8()
+    iv[10] = iv[10] ^ ((index >> 24) & 0xFF).to_u8()
+    iv[11] = iv[11] ^ ((index >> 16) & 0xFF).to_u8()
+    iv[12] = iv[12] ^ ((index >> 8) & 0xFF).to_u8()
+    iv[13] = iv[13] ^ (index & 0xFF).to_u8()
+}
+
+fn aes_cm_crypt_bytes(
+    enc_key: [u8],
+    salt: [u8],
+    ssrc: u32,
+    index: u64,
+    mut pkt: std.bytes.Bytes,
+    start: u64,
+    end: u64,
+) needs { CryptoSys } fails { SrtpError } {
+    if start >= end {
+        return ()
+    }
+    let iv: [u8; 16] = [0; 16]
+    build_aes_cm_iv(salt, ssrc, index, mut iv)
+    let ks: [u8; 16] = [0; 16]
+    let pos: u64 = start
+    let blk: u16 = 0
+    while pos < end {
+        iv[14] = ((blk >> 8) & 0xFF).to_u8()
+        iv[15] = (blk & 0xFF).to_u8()
+        aes_ecb_encrypt_block(enc_key, iv, mut ks)?
+        let rem: u64 = end - pos
+        let chunk: u64 = if rem < 16 { rem } else { 16 }
+        let j: u64 = 0
+        while j < chunk {
+            let b: u8 = pkt.byte(pos + j) ^ ks[j]
+            pkt.set(pos + j, b)
+            j = j + 1
+        }
+        pos = pos + chunk
+        blk = blk + 1
+    }
+    zeroize(mut iv)
+    zeroize(mut ks)
+}
+
+fn hmac_sha1(auth_key: [u8], data: [u8], mut mac_out: [u8]) needs { CryptoSys } {
+    if data.len() == 0 {
+        let empty: [u8; 1] = [0]
+        CryptoSys.cc_hmac(
+            CC_HMAC_SHA1,
+            auth_key,
+            std.ffi.CSize.from_u64(SRTP_AUTH_KEY_LEN),
+            empty,
+            std.ffi.CSize.from_u64(0),
+            mut mac_out,
+        )
+    } else {
+        CryptoSys.cc_hmac(
+            CC_HMAC_SHA1,
+            auth_key,
+            std.ffi.CSize.from_u64(SRTP_AUTH_KEY_LEN),
+            data,
+            std.ffi.CSize.from_u64(data.len()),
+            mut mac_out,
+        )
+    }
+}
+
+@derive(Copy)
+struct RtpHeaderMeta {
+    hdr_len: u64,
+    seq: u16,
+    ssrc: u32,
+}
+
+priv fn parse_rtp_header(buf: [u8], limit: u64) -> RtpHeaderMeta fails { SrtpError } {
+    if limit < 12 || (buf[0] >> 6) != 2 {
+        fail SrtpError.InvalidPacket
+    }
+    let cc: u64 = (buf[0] & 0x0F).to_u64()
+    let has_ext: bool = (buf[0] & 0x10) != 0
+    let hdr_len: u64 = 12 + cc * 4
+    if hdr_len > limit {
+        fail SrtpError.InvalidPacket
+    }
+    if has_ext {
+        if hdr_len + 4 > limit {
+            fail SrtpError.InvalidPacket
+        }
+        let ext_words: u64 = rd_be16(buf, hdr_len + 2).to_u64()
+        let ext_bytes: u64 = ext_words * 4
+        if ext_bytes > limit - (hdr_len + 4) {
+            fail SrtpError.InvalidPacket
+        }
+        hdr_len = hdr_len + 4 + ext_bytes
+    }
+    RtpHeaderMeta {
+        hdr_len: hdr_len,
+        seq: rd_be16(buf, 2),
+        ssrc: rd_be32(buf, 8),
+    }
+}
+
+// RFC 3711 Appendix A ROC estimation.
+fn estimate_roc(roc: u32, s_l: u16, seq: u16) -> u32 fails { SrtpError } {
+    let s_l_i: i32 = s_l.to_i32()
+    let seq_i: i32 = seq.to_i32()
+    if s_l < 32768 {
+        if seq_i - s_l_i > 32768 {
+            if roc == 0 {
+                fail SrtpError.Replay
+            }
+            roc - 1
+        } else {
+            roc
+        }
+    } else {
+        if s_l_i - 32768 > seq_i {
+            if roc == 0xFFFF_FFFF {
+                fail SrtpError.IndexOverflow
+            }
+            roc + 1
+        } else {
+            roc
+        }
+    }
+}
+
+fn check_replay_window(initialized: bool, top_idx: u64, pkt_idx: u64, mask: u64) -> i64 fails { SrtpError } {
+    if !initialized {
+        return 0
+    }
+    let delta: i64 = pkt_idx.to_i64() - top_idx.to_i64()
+    if delta <= -(SRTP_REPLAY_WINDOW.to_i64()) {
+        fail SrtpError.Replay
+    }
+    if delta <= 0 {
+        let shift: u64 = (-delta).to_u64()
+        if ((mask >> shift) & 1) != 0 {
+            fail SrtpError.Replay
+        }
+    }
+    delta
+}
+
+fn update_replay_mask(mask: u64, delta: i64) -> u64 {
+    if delta > 0 {
+        let shift: u64 = delta.to_u64()
+        if shift >= SRTP_REPLAY_WINDOW {
+            1
+        } else {
+            (mask << shift) | 1
+        }
+    } else {
+        let shift: u64 = (-delta).to_u64()
+        mask | (1 << shift)
+    }
+}
+
+@derive(Copy)
+struct RtpIndexCheck {
+    v: u32,
+    pkt_idx: u64,
+    delta: i64,
+}
+
+fn prepare_rtp_replay(ctx: SrtpContext, seq: u16) -> RtpIndexCheck fails { SrtpError } {
+    let v: u32 = if ctx.rtp_initialized {
+        estimate_roc(ctx.roc, ctx.s_l, seq)?
+    } else {
+        0
+    }
+    let pkt_idx: u64 = (v.to_u64() << 16) | seq.to_u64()
+    let top_idx: u64 = (ctx.roc.to_u64() << 16) | ctx.s_l.to_u64()
+    let delta: i64 = check_replay_window(ctx.rtp_initialized, top_idx, pkt_idx, ctx.replay_mask)?
+    RtpIndexCheck { v: v, pkt_idx: pkt_idx, delta: delta }
+}
+
+fn commit_rtp_replay(mut ctx: SrtpContext, v: u32, seq: u16, delta: i64) {
+    if !ctx.rtp_initialized {
+        ctx.rtp_initialized = true
+        ctx.roc = v
+        ctx.s_l = seq
+        ctx.replay_mask = 1
+    } else {
+        if delta > 0 {
+            ctx.roc = v
+            ctx.s_l = seq
+        }
+        ctx.replay_mask = update_replay_mask(ctx.replay_mask, delta)
+    }
+}
+
+pub fn SrtpContext.new(master_key: [u8], master_salt: [u8]) -> SrtpContext needs { CryptoSys } fails { SrtpError } {
+    if master_key.len() != SRTP_MASTER_KEY_LEN {
+        fail SrtpError.InvalidKeyLength
+    }
+    if master_salt.len() != SRTP_MASTER_SALT_LEN {
+        fail SrtpError.InvalidSaltLength
+    }
+
+    let mk: [u8; 16] = [0; 16]
+    let ms: [u8; 14] = [0; 14]
+    let i: u64 = 0
+    while i < SRTP_MASTER_KEY_LEN {
+        mk[i] = master_key[i]
+        i = i + 1
+    }
+    i = 0
+    while i < SRTP_MASTER_SALT_LEN {
+        ms[i] = master_salt[i]
+        i = i + 1
+    }
+
+    let rtp_enc: [u8; 16] = [0; 16]
+    let rtp_salt: [u8; 14] = [0; 14]
+    let rtp_auth: [u8; 20] = [0; 20]
+    let rtcp_enc: [u8; 16] = [0; 16]
+    let rtcp_salt: [u8; 14] = [0; 14]
+    let rtcp_auth: [u8; 20] = [0; 20]
+
+    srtp_kdf(mk, ms, SRTP_LABEL_RTP_ENC, mut rtp_enc)?
+    srtp_kdf(mk, ms, SRTP_LABEL_RTP_AUTH, mut rtp_auth)?
+    srtp_kdf(mk, ms, SRTP_LABEL_RTP_SALT, mut rtp_salt)?
+    srtp_kdf(mk, ms, SRTP_LABEL_RTCP_ENC, mut rtcp_enc)?
+    srtp_kdf(mk, ms, SRTP_LABEL_RTCP_AUTH, mut rtcp_auth)?
+    srtp_kdf(mk, ms, SRTP_LABEL_RTCP_SALT, mut rtcp_salt)?
+
+    SrtpContext {
+        master_key: mk,
+        master_salt: ms,
+        rtp_enc_key: rtp_enc,
+        rtp_salt: rtp_salt,
+        rtp_auth_key: rtp_auth,
+        rtcp_enc_key: rtcp_enc,
+        rtcp_salt: rtcp_salt,
+        rtcp_auth_key: rtcp_auth,
+        roc: 0,
+        s_l: 0,
+        rtp_initialized: false,
+        replay_mask: 0,
+        srtcp_index: 0,
+        rtcp_max_index: 0,
+        rtcp_initialized: false,
+        rtcp_replay_mask: 0,
+    }
+}
+
+pub fn protect_rtp(mut ctx: SrtpContext, mut pkt: std.bytes.Bytes) needs { CryptoSys } fails { SrtpError } {
+    let pkt_len: u64 = pkt.len()
+    let meta: RtpHeaderMeta = parse_rtp_header(pkt.view_of(), pkt_len)?
+    let idx: RtpIndexCheck = prepare_rtp_replay(ctx, meta.seq)?
+
+    aes_cm_crypt_bytes(ctx.rtp_enc_key, ctx.rtp_salt, meta.ssrc, idx.pkt_idx, mut pkt, meta.hdr_len, pkt_len)?
+
+    // Temporarily append 4-byte ROC to compute HMAC-SHA1(pkt || ROC) in one pass, then replace with 10-byte tag.
+    pkt.push_u32_be(idx.v)
+    let digest: [u8; 20] = [0; 20]
+    hmac_sha1(ctx.rtp_auth_key, pkt.view_of(), mut digest)
+
+    pkt.resize(pkt_len + SRTP_AUTH_TAG_LEN, 0)
+    pkt.copy_from_slice(pkt_len, digest, 0, SRTP_AUTH_TAG_LEN)
+    zeroize(mut digest)
+
+    commit_rtp_replay(mut ctx, idx.v, meta.seq, idx.delta)
+}
+
+pub fn unprotect_rtp(mut ctx: SrtpContext, mut pkt: std.bytes.Bytes) needs { CryptoSys } fails { SrtpError } {
+    let total_len: u64 = pkt.len()
+    if total_len < 12 + SRTP_AUTH_TAG_LEN {
+        fail SrtpError.InvalidPacket
+    }
+    let auth_len: u64 = total_len - SRTP_AUTH_TAG_LEN
+    let meta: RtpHeaderMeta = parse_rtp_header(pkt.view_of(), auth_len)?
+    let idx: RtpIndexCheck = prepare_rtp_replay(ctx, meta.seq)?
+
+    // Save received 10-byte tag, overwrite first 4 tag bytes with BE32(v) to compute HMAC in-place.
+    let recv_tag: [u8; 10] = [0; 10]
+    let i: u64 = 0
+    while i < SRTP_AUTH_TAG_LEN {
+        recv_tag[i] = pkt.byte(auth_len + i)
+        i = i + 1
+    }
+    pkt.put_u32_be(auth_len, idx.v)
+
+    let expected_digest: [u8; 20] = [0; 20]
+    hmac_sha1(ctx.rtp_auth_key, pkt.view_range(0, auth_len + 4), mut expected_digest)
+
+    // Restore original bytes in pkt before checking auth result.
+    pkt.copy_from_slice(auth_len, recv_tag, 0, 4)
+
+    let tag_ok: bool = ct_eq(expected_digest, recv_tag, SRTP_AUTH_TAG_LEN)
+    zeroize(mut expected_digest)
+    zeroize(mut recv_tag)
+    if !tag_ok {
+        fail SrtpError.AuthFailed
+    }
+
+    aes_cm_crypt_bytes(ctx.rtp_enc_key, ctx.rtp_salt, meta.ssrc, idx.pkt_idx, mut pkt, meta.hdr_len, auth_len)?
+    commit_rtp_replay(mut ctx, idx.v, meta.seq, idx.delta)
+    pkt.truncate(auth_len)
+}
+
+pub fn protect_rtcp(mut ctx: SrtpContext, mut pkt: std.bytes.Bytes) needs { CryptoSys } fails { SrtpError } {
+    let rtcp_len: u64 = pkt.len()
+    if rtcp_len < 8 || (pkt.byte(0) >> 6) != 2 {
+        fail SrtpError.InvalidPacket
+    }
+    if ctx.srtcp_index >= 0x8000_0000 {
+        fail SrtpError.IndexOverflow
+    }
+    let ssrc: u32 = rd_be32(pkt.view_of(), 4)
+    let idx: u32 = ctx.srtcp_index
+
+    aes_cm_crypt_bytes(ctx.rtcp_enc_key, ctx.rtcp_salt, ssrc, idx.to_u64(), mut pkt, 8, rtcp_len)?
+
+    pkt.push_u32_be(0x8000_0000 | idx)
+    let digest: [u8; 20] = [0; 20]
+    hmac_sha1(ctx.rtcp_auth_key, pkt.view_of(), mut digest)
+
+    pkt.resize(rtcp_len + SRTCP_TRAILER_LEN, 0)
+    pkt.copy_from_slice(rtcp_len + SRTCP_INDEX_LEN, digest, 0, SRTP_AUTH_TAG_LEN)
+    zeroize(mut digest)
+
+    ctx.srtcp_index = idx + 1
+}
+
+pub fn unprotect_rtcp(mut ctx: SrtpContext, mut pkt: std.bytes.Bytes) needs { CryptoSys } fails { SrtpError } {
+    let total_len: u64 = pkt.len()
+    if total_len < 8 + SRTCP_TRAILER_LEN || (pkt.byte(0) >> 6) != 2 {
+        fail SrtpError.InvalidPacket
+    }
+    let auth_len: u64 = total_len - SRTP_AUTH_TAG_LEN
+    let rtcp_len: u64 = auth_len - SRTCP_INDEX_LEN
+    let ssrc: u32 = rd_be32(pkt.view_of(), 4)
+    let e_and_idx: u32 = rd_be32(pkt.view_of(), rtcp_len)
+    if (e_and_idx & 0x8000_0000) == 0 {
+        fail SrtpError.InvalidPacket
+    }
+    let idx: u32 = e_and_idx & 0x7FFF_FFFF
+
+    let delta: i64 = check_replay_window(
+        ctx.rtcp_initialized,
+        ctx.rtcp_max_index.to_u64(),
+        idx.to_u64(),
+        ctx.rtcp_replay_mask,
+    )?
+
+    let expected_digest: [u8; 20] = [0; 20]
+    hmac_sha1(ctx.rtcp_auth_key, pkt.view_range(0, auth_len), mut expected_digest)
+    let tag_ok: bool = ct_eq(expected_digest, pkt.view_range(auth_len, total_len), SRTP_AUTH_TAG_LEN)
+    zeroize(mut expected_digest)
+    if !tag_ok {
+        fail SrtpError.AuthFailed
+    }
+
+    if rtcp_len > 8 {
+        aes_cm_crypt_bytes(ctx.rtcp_enc_key, ctx.rtcp_salt, ssrc, idx.to_u64(), mut pkt, 8, rtcp_len)?
+    }
+
+    if !ctx.rtcp_initialized {
+        ctx.rtcp_initialized = true
+        ctx.rtcp_max_index = idx
+        ctx.rtcp_replay_mask = 1
+    } else {
+        if delta > 0 {
+            ctx.rtcp_max_index = idx
+        }
+        ctx.rtcp_replay_mask = update_replay_mask(ctx.rtcp_replay_mask, delta)
+    }
+
+    pkt.truncate(rtcp_len)
+}
+
+pub fn sha256(data: [u8]) -> Vec<u8> needs { CryptoSys } {
+    let out: Vec<u8> = Vec.filled(SHA256_LEN, 0u8)
+    let out_slice: [u8] = out.items.slice_mut(0, SHA256_LEN)
+    if data.len() == 0 {
+        let empty: [u8; 1] = [0]
+        let _p: std.ffi.Ptr<u8> = CryptoSys.cc_sha256(empty, 0, mut out_slice)
+    } else {
+        let _p: std.ffi.Ptr<u8> = CryptoSys.cc_sha256(data, data.len().to_u32(), mut out_slice)
+    }
+    out
+}
+
+pub fn random_bytes(n: u64) -> Vec<u8> needs { CryptoSys } {
+    if n == 0 {
+        return Vec.new()
+    }
+    let out: Vec<u8> = Vec.filled(n, 0u8)
+    let out_slice: [u8] = out.items.slice_mut(0, n)
+    let rc: i32 = CryptoSys.sec_random_copy_bytes(.None, std.ffi.CSize.from_u64(n), mut out_slice)
+    assert rc == 0
+    out
+}

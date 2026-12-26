@@ -1,0 +1,8 @@
+Package {
+    name: "rtc_srtp"
+    caps: []
+    ffi: Ffi {
+        symbols: ["CCCrypt", "CCHmac", "CC_SHA256", "SecRandomCopyBytes"]
+        macos: Link { frameworks: ["Security"] }
+    }
+}

@@ -1,0 +1,766 @@
+namespace tr_json
+
+// Zero-dependency JSON builder, inline-<script> escaper, and DOM parser.
+// Ported from linux/src/tr_json.h and linux/src/tr_json.c.
+
+const MAX_BUILDER_DEPTH: u8 = 32
+const MAX_PARSER_DEPTH: u64 = 64
+const MAX_NUMBER_LEN: u64 = 128
+
+pub struct JsonError {
+    pub message: str,
+    pub offset: u64 = 0,
+}
+
+// ============================================================================
+// Escaping helpers
+// ============================================================================
+
+priv fn push_unicode_escape(mut out: std.bytes.Bytes, cp: u64) {
+    out.push_byte('\\')
+    out.push_byte('u')
+    out.push_hex(cp, 4, std.enc.Case.Lower)
+}
+
+pub fn write_escaped_bytes(mut out: std.bytes.Bytes, bs: [u8]) {
+    out.push_byte('"')
+    let n = bs.len()
+    for i in 0..n {
+        let c = bs[i]
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32 {
+            push_unicode_escape(mut out, c.to_u64())
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn write_escaped_str(mut out: std.bytes.Bytes, s: str) {
+    out.push_byte('"')
+    let n = s.len()
+    for i in 0..n {
+        let c = s.byte(i)
+        if c == '"' {
+            out.push_str("\\\"")
+        } else if c == '\\' {
+            out.push_str("\\\\")
+        } else if c == 8 {
+            out.push_str("\\b")
+        } else if c == 12 {
+            out.push_str("\\f")
+        } else if c == '\n' {
+            out.push_str("\\n")
+        } else if c == '\r' {
+            out.push_str("\\r")
+        } else if c == '\t' {
+            out.push_str("\\t")
+        } else if c < 32 {
+            push_unicode_escape(mut out, c.to_u64())
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.push_byte('"')
+}
+
+/// Escape JSON text safely for inline <script> embedding (<, >, &, U+2028, U+2029).
+pub fn escape_inline_script(json: str) -> str {
+    let n = json.len()
+    let out = std.bytes.Bytes.with_capacity(n + 32)
+    loop (i: u64 = 0) {
+        if i >= n { break }
+        let c = json.byte(i)
+        if c == '<' {
+            out.push_str("\\u003c")
+            continue(i + 1)
+        } else if c == '>' {
+            out.push_str("\\u003e")
+            continue(i + 1)
+        } else if c == '&' {
+            out.push_str("\\u0026")
+            continue(i + 1)
+        } else if c == 226 && i + 2 < n && json.byte(i + 1) == 128 && (json.byte(i + 2) == 168 || json.byte(i + 2) == 169) {
+            if json.byte(i + 2) == 168 {
+                out.push_str("\\u2028")
+            } else {
+                out.push_str("\\u2029")
+            }
+            continue(i + 3)
+        } else {
+            out.push_byte(c)
+            continue(i + 1)
+        }
+    }
+    out.into_str_lossy()
+}
+
+// ============================================================================
+// JSON Builder
+// ============================================================================
+
+pub struct JsonBuilder {
+    pub buf: std.bytes.Bytes,
+    pub error: bool = false,
+    pub depth: u8 = 0,
+    pub has_item_mask: u32 = 0,
+}
+
+pub fn JsonBuilder.new() -> JsonBuilder {
+    JsonBuilder { buf: std.bytes.Bytes.with_capacity(256) }
+}
+
+pub fn JsonBuilder.with_capacity(cap: u64) -> JsonBuilder {
+    let initial: u64 = if cap == 0 { 256 } else { cap }
+    JsonBuilder { buf: std.bytes.Bytes.with_capacity(initial) }
+}
+
+pub fn JsonBuilder.take(move jb: JsonBuilder) -> str fails { JsonError } {
+    if jb.error {
+        fail JsonError { message: "json builder error" }
+    }
+    try { jb.buf.into_str()? } catch {
+        std.Malformed {} => fail JsonError { message: "invalid utf-8 in json builder output" }
+    }
+}
+
+priv fn jb_comma_if_needed(mut jb: JsonBuilder) {
+    if jb.depth == 0 { return }
+    let shift: u32 = (jb.depth - 1).to_u32()
+    let bit: u32 = 1 << shift
+    if (jb.has_item_mask & bit) != 0 {
+        jb.buf.push_byte(',')
+    } else {
+        jb.has_item_mask |= bit
+    }
+}
+
+priv fn jb_clear_item_bit(mut jb: JsonBuilder) {
+    if jb.depth == 0 { return }
+    let shift: u32 = (jb.depth - 1).to_u32()
+    let bit: u32 = 1 << shift
+    jb.has_item_mask &= ~bit
+}
+
+pub fn JsonBuilder.obj_begin(mut jb: JsonBuilder) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    jb.buf.push_byte('{')
+    if jb.depth < MAX_BUILDER_DEPTH {
+        jb.depth += 1
+        jb_clear_item_bit(mut jb)
+    } else {
+        jb.error = true
+    }
+}
+
+pub fn JsonBuilder.obj_end(mut jb: JsonBuilder) {
+    if jb.error { return }
+    if jb.depth > 0 { jb.depth -= 1 }
+    jb.buf.push_byte('}')
+}
+
+pub fn JsonBuilder.arr_begin(mut jb: JsonBuilder) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    jb.buf.push_byte('[')
+    if jb.depth < MAX_BUILDER_DEPTH {
+        jb.depth += 1
+        jb_clear_item_bit(mut jb)
+    } else {
+        jb.error = true
+    }
+}
+
+pub fn JsonBuilder.arr_end(mut jb: JsonBuilder) {
+    if jb.error { return }
+    if jb.depth > 0 { jb.depth -= 1 }
+    jb.buf.push_byte(']')
+}
+
+pub fn JsonBuilder.key(mut jb: JsonBuilder, k: str) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    write_escaped_str(mut jb.buf, k)
+    jb.buf.push_byte(':')
+    jb_clear_item_bit(mut jb)
+}
+
+pub fn JsonBuilder.put_str(mut jb: JsonBuilder, val: str) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    write_escaped_str(mut jb.buf, val)
+}
+
+pub fn JsonBuilder.put_str_bytes(mut jb: JsonBuilder, val: [u8]) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    write_escaped_bytes(mut jb.buf, val)
+}
+
+pub fn JsonBuilder.put_int(mut jb: JsonBuilder, val: i64) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    jb.buf.push_i64(val)
+}
+
+pub fn JsonBuilder.put_uint(mut jb: JsonBuilder, val: u64) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    jb.buf.push_u64(val)
+}
+
+pub fn JsonBuilder.put_double(mut jb: JsonBuilder, val: f64) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    if !std.f64.is_finite(val) {
+        jb.buf.push_str("null")
+        return
+    }
+    let s: str = ""
+    s.push_f64_trimmed(val, 6)
+    jb.buf.push_str(s)
+}
+
+pub fn JsonBuilder.put_bool(mut jb: JsonBuilder, val: bool) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    if val {
+        jb.buf.push_str("true")
+    } else {
+        jb.buf.push_str("false")
+    }
+}
+
+pub fn JsonBuilder.put_null(mut jb: JsonBuilder) {
+    if jb.error { return }
+    jb_comma_if_needed(mut jb)
+    jb.buf.push_str("null")
+}
+
+pub fn JsonBuilder.kv_str(mut jb: JsonBuilder, k: str, val: str) {
+    jb.key(k)
+    jb.put_str(val)
+}
+
+pub fn JsonBuilder.kv_int(mut jb: JsonBuilder, k: str, val: i64) {
+    jb.key(k)
+    jb.put_int(val)
+}
+
+pub fn JsonBuilder.kv_uint(mut jb: JsonBuilder, k: str, val: u64) {
+    jb.key(k)
+    jb.put_uint(val)
+}
+
+pub fn JsonBuilder.kv_double(mut jb: JsonBuilder, k: str, val: f64) {
+    jb.key(k)
+    jb.put_double(val)
+}
+
+pub fn JsonBuilder.kv_bool(mut jb: JsonBuilder, k: str, val: bool) {
+    jb.key(k)
+    jb.put_bool(val)
+}
+
+pub fn JsonBuilder.kv_null(mut jb: JsonBuilder, k: str) {
+    jb.key(k)
+    jb.put_null()
+}
+
+pub fn JsonBuilder.kv_obj_begin(mut jb: JsonBuilder, k: str) {
+    jb.key(k)
+    jb.obj_begin()
+}
+
+pub fn JsonBuilder.kv_arr_begin(mut jb: JsonBuilder, k: str) {
+    jb.key(k)
+    jb.arr_begin()
+}
+
+// ============================================================================
+// JSON DOM Parser
+// ============================================================================
+
+@derive(Copy)
+pub struct JsonNumber {
+    pub d: f64,
+    pub i: i64,
+    pub is_int: bool,
+}
+
+pub struct JsonPair {
+    pub key: str,
+    pub val: JsonValue,
+}
+
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Number(JsonNumber),
+    Str(str),
+    Array(Vec<JsonValue>),
+    Object(Vec<JsonPair>),
+}
+
+priv struct Parser {
+    text: str,
+    len: u64,
+    pos: u64,
+    depth: u64,
+}
+
+priv fn skip_ws(mut p: Parser) {
+    loop {
+        if p.pos >= p.len { break }
+        let c = p.text.byte(p.pos)
+        if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+            p.pos += 1
+        } else {
+            break
+        }
+    }
+}
+
+priv fn is_digit(c: u8) -> bool {
+    c >= '0' && c <= '9'
+}
+
+priv fn hex_val(c: u8) -> Option<u32> {
+    if c >= '0' && c <= '9' {
+        .Some((c - '0').to_u32())
+    } else if c >= 'a' && c <= 'f' {
+        .Some((c - 'a').to_u32() + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some((c - 'A').to_u32() + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn parse_hex4(mut p: Parser) -> u32 fails { JsonError } {
+    if p.len - p.pos < 4 {
+        fail JsonError { message: "truncated \\u escape", offset: p.pos }
+    }
+    let val: u32 = 0
+    for i in 0..4 {
+        let c = p.text.byte(p.pos + i)
+        let .Some(h) = hex_val(c) else {
+            fail JsonError { message: "invalid hex digit in \\u escape", offset: p.pos + i }
+        }
+        val = (val << 4) | h
+    }
+    p.pos += 4
+    val
+}
+
+priv fn parse_raw_string(mut p: Parser) -> str fails { JsonError } {
+    if p.pos >= p.len || p.text.byte(p.pos) != '"' {
+        fail JsonError { message: "expected '\"'", offset: p.pos }
+    }
+    p.pos += 1
+    let out = std.bytes.Bytes.with_capacity(64)
+    loop {
+        if p.pos >= p.len {
+            fail JsonError { message: "unterminated string", offset: p.pos }
+        }
+        let c = p.text.byte(p.pos)
+        p.pos += 1
+        if c == '"' {
+            break
+        }
+        if c < 32 {
+            fail JsonError { message: "unescaped control character in string", offset: p.pos - 1 }
+        }
+        if c == '\\' {
+            if p.pos >= p.len {
+                fail JsonError { message: "unterminated escape sequence", offset: p.pos }
+            }
+            let esc = p.text.byte(p.pos)
+            p.pos += 1
+            if esc == '"' {
+                out.push_byte('"')
+            } else if esc == '\\' {
+                out.push_byte('\\')
+            } else if esc == '/' {
+                out.push_byte('/')
+            } else if esc == 'b' {
+                out.push_byte(8)
+            } else if esc == 'f' {
+                out.push_byte(12)
+            } else if esc == 'n' {
+                out.push_byte('\n')
+            } else if esc == 'r' {
+                out.push_byte('\r')
+            } else if esc == 't' {
+                out.push_byte('\t')
+            } else if esc == 'u' {
+                let hi = parse_hex4(mut p)?
+                if hi >= 55296 && hi <= 56319 {
+                    if p.len - p.pos >= 6 && p.text.byte(p.pos) == '\\' && p.text.byte(p.pos + 1) == 'u' {
+                        p.pos += 2
+                        let lo = parse_hex4(mut p)?
+                        if lo < 56320 || lo > 57343 {
+                            fail JsonError { message: "invalid low surrogate", offset: p.pos }
+                        }
+                        let cp: u32 = 65536 + (((hi - 55296) << 10) | (lo - 56320))
+                        let _ = out.push_scalar(cp)
+                    } else {
+                        let _ = out.push_scalar(65533)
+                    }
+                } else {
+                    let _ = out.push_scalar(hi)
+                }
+            } else {
+                fail JsonError { message: "invalid escape sequence", offset: p.pos - 1 }
+            }
+        } else {
+            out.push_byte(c)
+        }
+    }
+    try { out.into_str()? } catch {
+        std.Malformed {} => fail JsonError { message: "invalid utf-8 string", offset: p.pos }
+    }
+}
+
+priv fn pow10(exp: i64) -> f64 {
+    if exp == 0 { return 1.0 }
+    let neg = exp < 0
+    let rem: i64 = if neg { -exp } else { exp }
+    let base: f64 = 10.0
+    let acc: f64 = 1.0
+    loop (e: i64 = rem, b: f64 = base, a: f64 = acc) {
+        if e <= 0 {
+            break if neg { 1.0 / a } else { a }
+        }
+        let next_a = if (e & 1) != 0 { a * b } else { a }
+        continue(e >> 1, b * b, next_a)
+    }
+}
+
+priv fn parse_number(mut p: Parser) -> JsonValue fails { JsonError } {
+    let start = p.pos
+    let is_neg = false
+    let is_float = false
+
+    if p.pos < p.len && p.text.byte(p.pos) == '-' {
+        is_neg = true
+        p.pos += 1
+    }
+    if p.pos >= p.len || !is_digit(p.text.byte(p.pos)) {
+        fail JsonError { message: "invalid number", offset: p.pos }
+    }
+
+    let int_part_start = p.pos
+    if p.text.byte(p.pos) == '0' {
+        p.pos += 1
+    } else {
+        loop {
+            if p.pos < p.len && is_digit(p.text.byte(p.pos)) {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+    let int_part_end = p.pos
+
+    let frac_start: u64 = p.pos
+    let frac_end: u64 = p.pos
+    if p.pos < p.len && p.text.byte(p.pos) == '.' {
+        is_float = true
+        p.pos += 1
+        frac_start = p.pos
+        if p.pos >= p.len || !is_digit(p.text.byte(p.pos)) {
+            fail JsonError { message: "invalid fractional number", offset: p.pos }
+        }
+        loop {
+            if p.pos < p.len && is_digit(p.text.byte(p.pos)) {
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+        frac_end = p.pos
+    }
+
+    let exp_neg = false
+    let exp_val: i64 = 0
+    if p.pos < p.len && (p.text.byte(p.pos) == 'e' || p.text.byte(p.pos) == 'E') {
+        is_float = true
+        p.pos += 1
+        if p.pos < p.len && (p.text.byte(p.pos) == '+' || p.text.byte(p.pos) == '-') {
+            exp_neg = p.text.byte(p.pos) == '-'
+            p.pos += 1
+        }
+        if p.pos >= p.len || !is_digit(p.text.byte(p.pos)) {
+            fail JsonError { message: "invalid exponent", offset: p.pos }
+        }
+        loop {
+            if p.pos < p.len && is_digit(p.text.byte(p.pos)) {
+                if exp_val < 10000 {
+                    exp_val = exp_val * 10 + (p.text.byte(p.pos) - '0').to_i64()
+                }
+                p.pos += 1
+            } else {
+                break
+            }
+        }
+    }
+
+    let nlen = p.pos - start
+    if nlen == 0 || nlen >= MAX_NUMBER_LEN {
+        fail JsonError { message: "number out of bounds", offset: start }
+    }
+
+    // Parse mantissa as f64
+    let mag: f64 = 0.0
+    for i in int_part_start..int_part_end {
+        mag = mag * 10.0 + (p.text.byte(i) - '0').to_f64()
+    }
+    let frac_digits: i64 = 0
+    for i in frac_start..frac_end {
+        mag = mag * 10.0 + (p.text.byte(i) - '0').to_f64()
+        frac_digits += 1
+    }
+    let signed_exp: i64 = if exp_neg { -exp_val } else { exp_val }
+    let total_exp: i64 = signed_exp - frac_digits
+    if total_exp != 0 {
+        mag = mag * pow10(total_exp)
+    }
+    let d: f64 = if is_neg { -mag } else { mag }
+    if !std.f64.is_finite(d) {
+        fail JsonError { message: "non-finite number", offset: start }
+    }
+
+    if !is_float {
+        let uacc: u64 = 0
+        let overflow = false
+        let limit: u64 = if is_neg { 9223372036854775808 } else { 9223372036854775807 }
+        for i in int_part_start..int_part_end {
+            let dig: u64 = (p.text.byte(i) - '0').to_u64()
+            if uacc > (limit - dig) / 10 {
+                overflow = true
+                break
+            }
+            uacc = uacc * 10 + dig
+        }
+        if !overflow {
+            let iv: i64 = if is_neg {
+                if uacc == 9223372036854775808 { -9223372036854775807 - 1 } else { -(uacc.to_i64()) }
+            } else {
+                uacc.to_i64()
+            }
+            return .Number(JsonNumber { d, i: iv, is_int: true })
+        }
+    }
+
+    .Number(JsonNumber { d, i: 0, is_int: false })
+}
+
+priv fn match_literal(mut p: Parser, lit: str) -> bool {
+    let n = lit.len()
+    if p.len - p.pos < n { return false }
+    for i in 0..n {
+        if p.text.byte(p.pos + i) != lit.byte(i) {
+            return false
+        }
+    }
+    p.pos += n
+    true
+}
+
+priv fn parse_array(mut p: Parser) -> JsonValue fails { JsonError } {
+    p.pos += 1
+    let items: Vec<JsonValue> = []
+    skip_ws(mut p)
+    if p.pos < p.len && p.text.byte(p.pos) == ']' {
+        p.pos += 1
+        return .Array(items)
+    }
+    loop {
+        let item = parse_value(mut p)?
+        items.push(item)
+        skip_ws(mut p)
+        if p.pos < p.len && p.text.byte(p.pos) == ',' {
+            p.pos += 1
+            continue
+        }
+        if p.pos < p.len && p.text.byte(p.pos) == ']' {
+            p.pos += 1
+            return .Array(items)
+        }
+        fail JsonError { message: "expected ',' or ']'", offset: p.pos }
+    }
+}
+
+priv fn parse_object(mut p: Parser) -> JsonValue fails { JsonError } {
+    p.pos += 1
+    let pairs: Vec<JsonPair> = []
+    skip_ws(mut p)
+    if p.pos < p.len && p.text.byte(p.pos) == '}' {
+        p.pos += 1
+        return .Object(pairs)
+    }
+    loop {
+        skip_ws(mut p)
+        let key = parse_raw_string(mut p)?
+        skip_ws(mut p)
+        if p.pos >= p.len || p.text.byte(p.pos) != ':' {
+            fail JsonError { message: "expected ':'", offset: p.pos }
+        }
+        p.pos += 1
+        let val = parse_value(mut p)?
+        pairs.push(JsonPair { key, val })
+        skip_ws(mut p)
+        if p.pos < p.len && p.text.byte(p.pos) == ',' {
+            p.pos += 1
+            continue
+        }
+        if p.pos < p.len && p.text.byte(p.pos) == '}' {
+            p.pos += 1
+            return .Object(pairs)
+        }
+        fail JsonError { message: "expected ',' or '}'", offset: p.pos }
+    }
+}
+
+priv fn parse_value(mut p: Parser) -> JsonValue fails { JsonError } {
+    if p.depth > MAX_PARSER_DEPTH {
+        fail JsonError { message: "json nesting too deep", offset: p.pos }
+    }
+    skip_ws(mut p)
+    if p.pos >= p.len {
+        fail JsonError { message: "unexpected end of json", offset: p.pos }
+    }
+    let c = p.text.byte(p.pos)
+    if c == '{' {
+        p.depth += 1
+        let v = parse_object(mut p)?
+        p.depth -= 1
+        return v
+    }
+    if c == '[' {
+        p.depth += 1
+        let v = parse_array(mut p)?
+        p.depth -= 1
+        return v
+    }
+    if c == '"' {
+        let s = parse_raw_string(mut p)?
+        return .Str(s)
+    }
+    if c == 't' && match_literal(mut p, "true") {
+        return .Bool(true)
+    }
+    if c == 'f' && match_literal(mut p, "false") {
+        return .Bool(false)
+    }
+    if c == 'n' && match_literal(mut p, "null") {
+        return .Null
+    }
+    if c == '-' || is_digit(c) {
+        return parse_number(mut p)?
+    }
+    fail JsonError { message: "unexpected character", offset: p.pos }
+}
+
+/// Parse UTF-8 JSON text into a DOM value.
+pub fn parse(text: str) -> JsonValue fails { JsonError } {
+    let p = Parser { text: text.clone(), len: text.len(), pos: 0, depth: 0 }
+    let root = parse_value(mut p)?
+    skip_ws(mut p)
+    if p.pos != p.len {
+        fail JsonError { message: "trailing data after json value", offset: p.pos }
+    }
+    root
+}
+
+// ============================================================================
+// Safe DOM accessors
+// ============================================================================
+
+pub fn JsonValue.get_view(v: JsonValue, key: str) -> Option<view JsonValue> from { v } {
+    match v {
+        .Object(pairs) => {
+            for p in pairs {
+                if p.key == key {
+                    return .Some(p.val)
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.at_view(v: JsonValue, index: u64) -> Option<view JsonValue> from { v } {
+    match v {
+        .Array(items) => items.get_view(index),
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.len(v: JsonValue) -> u64 {
+    match v {
+        .Array(items) => items.len(),
+        .Object(pairs) => pairs.len(),
+        .Str(s) => s.len(),
+        _ => 0,
+    }
+}
+
+pub fn JsonValue.as_str(v: JsonValue, fallback: str) -> str {
+    match v {
+        .Str(s) => s.clone(),
+        _ => fallback.clone(),
+    }
+}
+
+pub fn JsonValue.as_bool(v: JsonValue, fallback: bool) -> bool {
+    match v {
+        .Bool(b) => b,
+        _ => fallback,
+    }
+}
+
+pub fn JsonValue.as_i64(v: JsonValue, fallback: i64) -> i64 {
+    match v {
+        .Number(num) => if num.is_int { num.i } else { num.d.to_i64() },
+        _ => fallback,
+    }
+}
+
+pub fn JsonValue.as_num(v: JsonValue, fallback: f64) -> f64 {
+    match v {
+        .Number(num) => num.d,
+        _ => fallback,
+    }
+}
+
+pub fn JsonValue.is_obj(v: JsonValue) -> bool { v is .Object(_) }
+pub fn JsonValue.is_arr(v: JsonValue) -> bool { v is .Array(_) }
+pub fn JsonValue.is_str(v: JsonValue) -> bool { v is .Str(_) }
+pub fn JsonValue.is_num(v: JsonValue) -> bool { v is .Number(_) }
+pub fn JsonValue.is_int(v: JsonValue) -> bool {
+    match v {
+        .Number(num) => num.is_int,
+        _ => false,
+    }
+}
+pub fn JsonValue.is_bool(v: JsonValue) -> bool { v is .Bool(_) }
+pub fn JsonValue.is_null(v: JsonValue) -> bool { v is .Null }

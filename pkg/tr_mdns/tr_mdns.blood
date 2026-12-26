@@ -1,0 +1,738 @@
+// Pure mDNS DNS wire-format encoder/decoder and service record helpers.
+// Ported from linux/src/mdns/tr_mdns.h and linux/src/mdns/tr_mdns.c.
+namespace tr_mdns
+
+pub const TR_MDNS_ADDR: str = "224.0.0.251"
+pub const TR_MDNS_PORT: u16 = 5353
+pub const TR_MDNS_TTL: u32 = 120
+pub const TR_MDNS_LEGACY_TTL: u32 = 10
+pub const TR_MDNS_SVC_TYPE: str = "_tailremote._tcp.local"
+pub const TR_MDNS_META_TYPE: str = "_services._dns-sd._udp.local"
+
+pub const DNS_TYPE_A: u16 = 1
+pub const DNS_TYPE_PTR: u16 = 12
+pub const DNS_TYPE_TXT: u16 = 16
+pub const DNS_TYPE_SRV: u16 = 33
+pub const DNS_TYPE_ANY: u16 = 255
+pub const DNS_CLASS_IN: u16 = 0x0001
+pub const DNS_CLASS_FLUSH: u16 = 0x8001
+pub const DNS_FLAG_RESPONSE: u16 = 0x8000
+pub const DNS_FLAG_AUTH_RESPONSE: u16 = 0x8400
+pub const DNS_FLAG_OPCODE_MASK: u16 = 0x7800
+pub const DNS_QU_BIT: u16 = 0x8000
+
+const MAX_LABEL_LEN: u64 = 63
+const MAX_TXT_ENTRY_LEN: u64 = 255
+const MAX_URL_LEN: u64 = 255
+const MAX_NAME_JUMPS: u64 = 16
+const MAX_DNS_NAME_LEN: u64 = 255
+
+@derive(Copy, Eq)
+pub enum DnsError {
+    EmptyLabel
+    LabelTooLong
+    NameTooLong
+    Truncated
+    InvalidPointer
+    CompressionLoop
+}
+
+@derive(Copy, Eq)
+pub struct Ipv4Addr {
+    pub a: u8
+    pub b: u8
+    pub c: u8
+    pub d: u8
+}
+
+@derive(Copy, Eq)
+pub struct DnsHeader {
+    pub id: u16
+    pub flags: u16
+    pub qdcount: u16
+    pub ancount: u16
+    pub nscount: u16
+    pub arcount: u16
+}
+
+pub struct MdnsConfig {
+    pub display_name: str
+    pub host_ip: str
+    pub port: u16
+    pub scheme: str
+    pub url: str
+}
+
+pub struct MdnsNames {
+    pub display_name: str
+    pub instance_fqdn: str
+    pub host_fqdn: str
+    pub host_ip: str
+    pub scheme: str
+    pub url: str
+    pub port: u16
+    pub ipv4: Ipv4Addr
+    pub has_ipv4: bool
+}
+
+pub struct QueryReply {
+    pub packet: std.bytes.Bytes
+    pub unicast: bool
+}
+
+priv fn is_ws(c: u8) -> bool {
+    c == 32u8 || c == 9u8 || c == 13u8 || c == 10u8
+}
+
+priv fn is_ascii_digit(c: u8) -> bool {
+    c >= 48u8 && c <= 57u8
+}
+
+priv fn is_ascii_upper(c: u8) -> bool {
+    c >= 65u8 && c <= 90u8
+}
+
+priv fn is_ascii_lower(c: u8) -> bool {
+    c >= 97u8 && c <= 122u8
+}
+
+priv fn is_ascii_alnum(c: u8) -> bool {
+    is_ascii_digit(c) || is_ascii_upper(c) || is_ascii_lower(c)
+}
+
+priv fn to_ascii_lower(c: u8) -> u8 {
+    if is_ascii_upper(c) {
+        c + 32u8
+    } else {
+        c
+    }
+}
+
+pub fn ascii_ieq(a: str, b: str) -> bool {
+    let alen = a.len()
+    let blen = b.len()
+    if alen != blen {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i >= alen {
+                break true
+            } else if to_ascii_lower(a.byte(i)) != to_ascii_lower(b.byte(i)) {
+                break false
+            } else {
+                continue(i + 1)
+            }
+        }
+    }
+}
+
+pub fn config_matches(a: MdnsConfig, b: MdnsConfig) -> bool {
+    a.port == b.port &&
+    a.display_name == b.display_name &&
+    a.host_ip == b.host_ip &&
+    a.scheme == b.scheme &&
+    a.url == b.url
+}
+
+pub fn parse_ipv4(s: str) -> Option<Ipv4Addr> {
+    let n = s.len()
+    if n < 7u64 || n > 15u64 {
+        return .None
+    }
+    let octets: Vec<u8> = Vec.with_capacity(4)
+    let ok = loop (i: u64 = 0, part_start: u64 = 0, acc: u64 = 0, digits: u64 = 0) {
+        if i >= n {
+            if digits == 0u64 || acc > 255u64 || octets.len() != 3u64 {
+                break false
+            }
+            octets.push(acc.to_u8())
+            break true
+        }
+        let c = s.byte(i)
+        if c == 46u8 {
+            if digits == 0u64 || acc > 255u64 || octets.len() >= 3u64 {
+                break false
+            }
+            octets.push(acc.to_u8())
+            continue(i + 1, i + 1, 0u64, 0u64)
+        } else if is_ascii_digit(c) {
+            if digits == 1u64 && acc == 0u64 {
+                break false
+            }
+            if digits >= 3u64 {
+                break false
+            }
+            let next_acc = acc * 10u64 + (c - 48u8).to_u64()
+            if next_acc > 255u64 {
+                break false
+            }
+            continue(i + 1, part_start, next_acc, digits + 1)
+        } else {
+            break false
+        }
+    }
+    if ok && octets.len() == 4u64 {
+        .Some(Ipv4Addr {
+            a: octets[0],
+            b: octets[1],
+            c: octets[2],
+            d: octets[3],
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn trim_ascii(src: str) -> str {
+    let n = src.len()
+    let start = loop (i: u64 = 0) {
+        if i >= n || !is_ws(src.byte(i)) {
+            break i
+        } else {
+            continue(i + 1)
+        }
+    }
+    let end = loop (j: u64 = n) {
+        if j <= start || !is_ws(src.byte(j - 1)) {
+            break j
+        } else {
+            continue(j - 1)
+        }
+    }
+    let raw_len = end - start
+    let take_len = if raw_len > MAX_URL_LEN { MAX_URL_LEN } else { raw_len }
+    let out = std.bytes.Bytes.with_capacity(take_len)
+    loop (k: u64 = 0) {
+        if k >= take_len {
+            break
+        } else {
+            out.push_byte(src.byte(start + k))
+            continue(k + 1)
+        }
+    }
+    out.into_str_lossy()
+}
+
+pub fn sanitize_instance_label(raw: str) -> str {
+    let n = raw.len()
+    let start = loop (i: u64 = 0) {
+        if i >= n || !is_ws(raw.byte(i)) {
+            break i
+        } else {
+            continue(i + 1)
+        }
+    }
+    let buf = std.bytes.Bytes.with_capacity(MAX_LABEL_LEN)
+    loop (i: u64 = start) {
+        if i >= n || buf.len() >= MAX_LABEL_LEN {
+            break
+        }
+        let c = raw.byte(i)
+        if c < 32u8 || c == 127u8 {
+            continue(i + 1)
+        }
+        if c == 46u8 {
+            buf.push_byte(45u8)
+        } else {
+            buf.push_byte(c)
+        }
+        continue(i + 1)
+    }
+    let trimmed_len = loop (len: u64 = buf.len()) {
+        if len == 0u64 {
+            break 0u64
+        }
+        let last = buf.byte(len - 1)
+        if last == 32u8 || last == 9u8 {
+            continue(len - 1)
+        } else {
+            break len
+        }
+    }
+    if trimmed_len == 0u64 {
+        "Linux"
+    } else {
+        buf.truncate(trimmed_len)
+        buf.into_str_lossy()
+    }
+}
+
+pub fn sanitize_host_label(raw: str) -> str {
+    let n = raw.len()
+    let buf = std.bytes.Bytes.with_capacity(MAX_LABEL_LEN)
+    loop (i: u64 = 0, prev_dash: bool = true) {
+        if i >= n || buf.len() >= MAX_LABEL_LEN {
+            break
+        }
+        let c = raw.byte(i)
+        if is_ascii_alnum(c) {
+            buf.push_byte(to_ascii_lower(c))
+            continue(i + 1, false)
+        } else if !prev_dash && (c == 45u8 || c == 95u8 || c == 32u8 || c == 46u8) {
+            buf.push_byte(45u8)
+            continue(i + 1, true)
+        } else {
+            continue(i + 1, prev_dash)
+        }
+    }
+    let trimmed_len = loop (len: u64 = buf.len()) {
+        if len == 0u64 {
+            break 0u64
+        }
+        if buf.byte(len - 1) == 45u8 {
+            continue(len - 1)
+        } else {
+            break len
+        }
+    }
+    if trimmed_len == 0u64 {
+        "linux-host"
+    } else {
+        buf.truncate(trimmed_len)
+        buf.into_str_lossy()
+    }
+}
+
+priv fn join_str2(a: str, sep: str, b: str) -> str {
+    let buf = std.bytes.Bytes.with_capacity(a.len() + sep.len() + b.len())
+    buf.push_str(a)
+    buf.push_str(sep)
+    buf.push_str(b)
+    buf.into_str_lossy()
+}
+
+pub fn prepare_names(config: MdnsConfig) -> MdnsNames {
+    let inst_label = sanitize_instance_label(config.display_name)
+    let host_label = sanitize_host_label(config.display_name)
+    let disp = if config.display_name.len() > 0u64 { config.display_name.clone() } else { "Linux" }
+    let inst_fqdn = join_str2(inst_label, ".", TR_MDNS_SVC_TYPE)
+    let host_fqdn = join_str2(host_label, ".", "local")
+    let scheme = if config.scheme.len() > 0u64 { config.scheme.clone() } else { "http" }
+    let url = trim_ascii(config.url)
+    match parse_ipv4(config.host_ip) {
+        .Some(addr) => MdnsNames {
+            display_name: disp,
+            instance_fqdn: inst_fqdn,
+            host_fqdn: host_fqdn,
+            host_ip: config.host_ip.clone(),
+            scheme: scheme,
+            url: url,
+            port: config.port,
+            ipv4: addr,
+            has_ipv4: true,
+        },
+        .None => MdnsNames {
+            display_name: disp,
+            instance_fqdn: inst_fqdn,
+            host_fqdn: host_fqdn,
+            host_ip: "",
+            scheme: scheme,
+            url: url,
+            port: config.port,
+            ipv4: Ipv4Addr { a: 0u8, b: 0u8, c: 0u8, d: 0u8 },
+            has_ipv4: false,
+        },
+    }
+}
+
+pub fn read_u16_be(pkt: [u8], off: u64) -> u16 fails { DnsError } {
+    if off + 2u64 > pkt.len() {
+        fail DnsError.Truncated
+    }
+    let hi = pkt[off].to_u16() << 8u16
+    let lo = pkt[off + 1u64].to_u16()
+    hi | lo
+}
+
+pub fn read_u32_be(pkt: [u8], off: u64) -> u32 fails { DnsError } {
+    if off + 4u64 > pkt.len() {
+        fail DnsError.Truncated
+    }
+    let b0 = pkt[off].to_u32() << 24u32
+    let b1 = pkt[off + 1u64].to_u32() << 16u32
+    let b2 = pkt[off + 2u64].to_u32() << 8u32
+    let b3 = pkt[off + 3u64].to_u32()
+    b0 | b1 | b2 | b3
+}
+
+pub fn read_header(pkt: [u8]) -> DnsHeader fails { DnsError } {
+    if pkt.len() < 12u64 {
+        fail DnsError.Truncated
+    }
+    DnsHeader {
+        id: read_u16_be(pkt, 0u64)?,
+        flags: read_u16_be(pkt, 2u64)?,
+        qdcount: read_u16_be(pkt, 4u64)?,
+        ancount: read_u16_be(pkt, 6u64)?,
+        nscount: read_u16_be(pkt, 8u64)?,
+        arcount: read_u16_be(pkt, 10u64)?,
+    }
+}
+
+pub fn write_header(mut out: std.bytes.Bytes, hdr: DnsHeader) {
+    out.push_u16_be(hdr.id)
+    out.push_u16_be(hdr.flags)
+    out.push_u16_be(hdr.qdcount)
+    out.push_u16_be(hdr.ancount)
+    out.push_u16_be(hdr.nscount)
+    out.push_u16_be(hdr.arcount)
+}
+
+pub fn write_name(mut out: std.bytes.Bytes, dotted: str) fails { DnsError } {
+    let n = dotted.len()
+    loop (p: u64 = 0) {
+        if p >= n {
+            break
+        }
+        let dot = loop (i: u64 = p) {
+            if i >= n || dotted.byte(i) == 46u8 {
+                break i
+            } else {
+                continue(i + 1)
+            }
+        }
+        let len = dot - p
+        if len == 0u64 {
+            fail DnsError.EmptyLabel
+        }
+        if len > MAX_LABEL_LEN {
+            fail DnsError.LabelTooLong
+        }
+        out.push_byte(len.to_u8())
+        loop (k: u64 = 0) {
+            if k >= len {
+                break
+            } else {
+                out.push_byte(dotted.byte(p + k))
+                continue(k + 1)
+            }
+        }
+        if dot >= n {
+            break
+        }
+        continue(dot + 1)
+    }
+    out.push_byte(0u8)
+}
+
+pub fn read_name(pkt: [u8], start_off: u64) -> (str, u64) fails { DnsError } {
+    let pkt_len = pkt.len()
+    let out = std.bytes.Bytes.with_capacity(64)
+    let next_off = loop (pos: u64 = start_off, next_after: u64 = 0, jumped: bool = false, jumps: u64 = 0) {
+        if pos >= pkt_len {
+            fail DnsError.Truncated
+        }
+        let len = pkt[pos]
+        if len == 0u8 {
+            if jumped {
+                break next_after
+            } else {
+                break pos + 1u64
+            }
+        }
+        let tag = len & 0xC0u8
+        if tag == 0xC0u8 {
+            if pos + 1u64 >= pkt_len {
+                fail DnsError.Truncated
+            }
+            if jumps >= MAX_NAME_JUMPS {
+                fail DnsError.CompressionLoop
+            }
+            let hi = (len & 0x3Fu8).to_u64() << 8u64
+            let lo = pkt[pos + 1u64].to_u64()
+            let ptr = hi | lo
+            if ptr >= pkt_len {
+                fail DnsError.InvalidPointer
+            }
+            let saved = if jumped { next_after } else { pos + 2u64 }
+            continue(ptr, saved, true, jumps + 1u64)
+        }
+        if tag != 0u8 {
+            fail DnsError.InvalidPointer
+        }
+        let label_len = len.to_u64()
+        if pos + 1u64 + label_len > pkt_len {
+            fail DnsError.Truncated
+        }
+        if out.len() > 0u64 {
+            if out.len() + 1u64 > MAX_DNS_NAME_LEN {
+                fail DnsError.NameTooLong
+            }
+            out.push_byte(46u8)
+        }
+        if out.len() + label_len > MAX_DNS_NAME_LEN {
+            fail DnsError.NameTooLong
+        }
+        loop (i: u64 = 0) {
+            if i >= label_len {
+                break
+            } else {
+                out.push_byte(to_ascii_lower(pkt[pos + 1u64 + i]))
+                continue(i + 1)
+            }
+        }
+        continue(pos + 1u64 + label_len, next_after, jumped, jumps)
+    }
+    (out.into_str_lossy(), next_off)
+}
+
+pub fn write_rr_ptr(mut out: std.bytes.Bytes, owner: str, target: str, ttl: u32) fails { DnsError } {
+    write_name(mut out, owner)?
+    out.push_u16_be(DNS_TYPE_PTR)
+    out.push_u16_be(DNS_CLASS_IN)
+    out.push_u32_be(ttl)
+    let rdlen_pos = out.len()
+    out.push_u16_be(0u16)
+    let rdata_start = out.len()
+    write_name(mut out, target)?
+    let rdlen = out.len() - rdata_start
+    out.put_u16_be(rdlen_pos, rdlen.to_u16())
+}
+
+pub fn write_rr_srv(mut out: std.bytes.Bytes, n: MdnsNames, ttl: u32) fails { DnsError } {
+    write_name(mut out, n.instance_fqdn)?
+    out.push_u16_be(DNS_TYPE_SRV)
+    out.push_u16_be(DNS_CLASS_FLUSH)
+    out.push_u32_be(ttl)
+    let rdlen_pos = out.len()
+    out.push_u16_be(0u16)
+    let rdata_start = out.len()
+    out.push_u16_be(0u16)
+    out.push_u16_be(0u16)
+    out.push_u16_be(n.port)
+    write_name(mut out, n.host_fqdn)?
+    let rdlen = out.len() - rdata_start
+    out.put_u16_be(rdlen_pos, rdlen.to_u16())
+}
+
+pub fn write_txt_kv(mut out: std.bytes.Bytes, k: str, v: str) {
+    let entry = std.bytes.Bytes.with_capacity(k.len() + 1u64 + v.len())
+    entry.push_str(k)
+    entry.push_byte(61u8)
+    entry.push_str(v)
+    let raw_len = entry.len()
+    if raw_len == 0u64 {
+        return
+    }
+    let len = if raw_len > MAX_TXT_ENTRY_LEN { MAX_TXT_ENTRY_LEN } else { raw_len }
+    out.push_byte(len.to_u8())
+    out.push_bytes(entry.view_of()[0..len])
+}
+
+pub fn write_rr_txt(mut out: std.bytes.Bytes, n: MdnsNames, ttl: u32) fails { DnsError } {
+    let port_buf = std.bytes.Bytes.with_capacity(8)
+    port_buf.push_u64(n.port.to_u64())
+    let port_str = port_buf.into_str_lossy()
+
+    write_name(mut out, n.instance_fqdn)?
+    out.push_u16_be(DNS_TYPE_TXT)
+    out.push_u16_be(DNS_CLASS_FLUSH)
+    out.push_u32_be(ttl)
+    let rdlen_pos = out.len()
+    out.push_u16_be(0u16)
+    let rdata_start = out.len()
+
+    write_txt_kv(mut out, "name", n.display_name)
+    write_txt_kv(mut out, "os", "Linux")
+    if n.url.len() > 0u64 {
+        write_txt_kv(mut out, "url", n.url)
+    } else {
+        if n.has_ipv4 {
+            write_txt_kv(mut out, "host", n.host_ip)
+        }
+        write_txt_kv(mut out, "port", port_str)
+        write_txt_kv(mut out, "scheme", n.scheme)
+    }
+
+    let rdlen = out.len() - rdata_start
+    out.put_u16_be(rdlen_pos, rdlen.to_u16())
+}
+
+pub fn write_rr_a(mut out: std.bytes.Bytes, n: MdnsNames, ttl: u32) fails { DnsError } {
+    if !n.has_ipv4 {
+        return
+    }
+    write_name(mut out, n.host_fqdn)?
+    out.push_u16_be(DNS_TYPE_A)
+    out.push_u16_be(DNS_CLASS_FLUSH)
+    out.push_u32_be(ttl)
+    out.push_u16_be(4u16)
+    out.push_byte(n.ipv4.a)
+    out.push_byte(n.ipv4.b)
+    out.push_byte(n.ipv4.c)
+    out.push_byte(n.ipv4.d)
+}
+
+pub fn build_query(qid: u16, qname: str, qtype: u16, qclass: u16) -> std.bytes.Bytes fails { DnsError } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    write_header(mut out, DnsHeader {
+        id: qid,
+        flags: 0u16,
+        qdcount: 1u16,
+        ancount: 0u16,
+        nscount: 0u16,
+        arcount: 0u16,
+    })
+    write_name(mut out, qname)?
+    out.push_u16_be(qtype)
+    out.push_u16_be(qclass)
+    out
+}
+
+pub fn build_announce(config: MdnsConfig, ttl: u32) -> Option<std.bytes.Bytes> {
+    if config.port == 0u16 {
+        return .None
+    }
+    let n = prepare_names(config)
+    let ancount: u16 = if n.has_ipv4 { 4u16 } else { 3u16 }
+    let out = std.bytes.Bytes.with_capacity(256)
+    write_header(mut out, DnsHeader {
+        id: 0u16,
+        flags: DNS_FLAG_AUTH_RESPONSE,
+        qdcount: 0u16,
+        ancount: ancount,
+        nscount: 0u16,
+        arcount: 0u16,
+    })
+    match (try {
+        write_rr_ptr(mut out, TR_MDNS_SVC_TYPE, n.instance_fqdn, ttl)?
+        write_rr_srv(mut out, n, ttl)?
+        write_rr_txt(mut out, n, ttl)?
+        if n.has_ipv4 {
+            write_rr_a(mut out, n, ttl)?
+        }
+    }) {
+        .Ok(_) => .Some(out),
+        .Err(_) => .None,
+    }
+}
+
+pub fn handle_query(config: MdnsConfig, query: [u8], src_port: u16) -> Option<QueryReply> {
+    if config.port == 0u16 || query.len() < 12u64 {
+        return .None
+    }
+    let hdr = match (try { read_header(query)? }) {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    if (hdr.flags & DNS_FLAG_RESPONSE) != 0u16 ||
+       (hdr.flags & DNS_FLAG_OPCODE_MASK) != 0u16 ||
+       hdr.qdcount == 0u16 {
+        return .None
+    }
+
+    let n = prepare_names(config)
+    let flags = loop (
+        i: u16 = 0,
+        off: u64 = 12,
+        ans_meta: bool = false,
+        ans_ptr: bool = false,
+        ans_srv: bool = false,
+        ans_txt: bool = false,
+        ans_a: bool = false,
+        qu_req: bool = false
+    ) {
+        if i >= hdr.qdcount {
+            break (ans_meta, ans_ptr, ans_srv, ans_txt, ans_a, qu_req, true)
+        }
+        let parsed = match (try { read_name(query, off)? }) {
+            .Ok(pair) => pair,
+            .Err(_) => break (false, false, false, false, false, false, false),
+        }
+        let qname = parsed.0
+        let after_name = parsed.1
+        if after_name + 4u64 > query.len() {
+            break (false, false, false, false, false, false, false)
+        }
+        let qtype = match (try { read_u16_be(query, after_name)? }) {
+            .Ok(v) => v,
+            .Err(_) => break (false, false, false, false, false, false, false),
+        }
+        let qclass_raw = match (try { read_u16_be(query, after_name + 2u64)? }) {
+            .Ok(v) => v,
+            .Err(_) => break (false, false, false, false, false, false, false),
+        }
+        let next_off = after_name + 4u64
+        let qclass = qclass_raw & 0x7FFFu16
+        if qclass != DNS_CLASS_IN && qclass != DNS_TYPE_ANY {
+            continue(i + 1u16, next_off, ans_meta, ans_ptr, ans_srv, ans_txt, ans_a, qu_req)
+        }
+
+        let m_meta = ascii_ieq(qname, TR_MDNS_META_TYPE) && (qtype == DNS_TYPE_PTR || qtype == DNS_TYPE_ANY)
+        let m_ptr = ascii_ieq(qname, TR_MDNS_SVC_TYPE) && (qtype == DNS_TYPE_PTR || qtype == DNS_TYPE_ANY)
+        let m_inst = ascii_ieq(qname, n.instance_fqdn)
+        let m_srv = m_inst && (qtype == DNS_TYPE_SRV || qtype == DNS_TYPE_ANY)
+        let m_txt = m_inst && (qtype == DNS_TYPE_TXT || qtype == DNS_TYPE_ANY)
+        let m_a = n.has_ipv4 && ascii_ieq(qname, n.host_fqdn) && (qtype == DNS_TYPE_A || qtype == DNS_TYPE_ANY)
+        let matched = m_meta || m_ptr || m_srv || m_txt || m_a
+        let next_qu = qu_req || (matched && (qclass_raw & DNS_QU_BIT) != 0u16)
+
+        continue(
+            i + 1u16,
+            next_off,
+            ans_meta || m_meta,
+            ans_ptr || m_ptr,
+            ans_srv || m_srv,
+            ans_txt || m_txt,
+            ans_a || m_a,
+            next_qu
+        )
+    }
+
+    if !flags.6 {
+        return .None
+    }
+    let ans_meta = flags.0
+    let ans_ptr = flags.1
+    let ans_srv = flags.2
+    let ans_txt = flags.3
+    let ans_a = flags.4
+    let qu_requested = flags.5
+
+    if !ans_meta && !ans_ptr && !ans_srv && !ans_txt && !ans_a {
+        return .None
+    }
+
+    let legacy_unicast = src_port != 0u16 && src_port != TR_MDNS_PORT
+    let unicast = legacy_unicast || qu_requested
+    let ttl = if legacy_unicast { TR_MDNS_LEGACY_TTL } else { TR_MDNS_TTL }
+    let add_srv = (ans_ptr || ans_txt) && !ans_srv
+    let add_txt = (ans_ptr || ans_srv) && !ans_txt
+    let add_a = n.has_ipv4 && (ans_ptr || ans_srv || ans_txt) && !ans_a
+
+    let ancount: u16 =
+        (if ans_meta { 1u16 } else { 0u16 }) +
+        (if ans_ptr { 1u16 } else { 0u16 }) +
+        (if ans_srv { 1u16 } else { 0u16 }) +
+        (if ans_txt { 1u16 } else { 0u16 }) +
+        (if ans_a { 1u16 } else { 0u16 })
+    let arcount: u16 =
+        (if add_srv { 1u16 } else { 0u16 }) +
+        (if add_txt { 1u16 } else { 0u16 }) +
+        (if add_a { 1u16 } else { 0u16 })
+
+    let resp = std.bytes.Bytes.with_capacity(256)
+    write_header(mut resp, DnsHeader {
+        id: if legacy_unicast { hdr.id } else { 0u16 },
+        flags: DNS_FLAG_AUTH_RESPONSE,
+        qdcount: 0u16,
+        ancount: ancount,
+        nscount: 0u16,
+        arcount: arcount,
+    })
+
+    match (try {
+        if ans_meta { write_rr_ptr(mut resp, TR_MDNS_META_TYPE, TR_MDNS_SVC_TYPE, ttl)? }
+        if ans_ptr { write_rr_ptr(mut resp, TR_MDNS_SVC_TYPE, n.instance_fqdn, ttl)? }
+        if ans_srv { write_rr_srv(mut resp, n, ttl)? }
+        if ans_txt { write_rr_txt(mut resp, n, ttl)? }
+        if ans_a { write_rr_a(mut resp, n, ttl)? }
+
+        if add_srv { write_rr_srv(mut resp, n, ttl)? }
+        if add_txt { write_rr_txt(mut resp, n, ttl)? }
+        if add_a { write_rr_a(mut resp, n, ttl)? }
+    }) {
+        .Ok(_) => .Some(QueryReply { packet: resp, unicast: unicast }),
+        .Err(_) => .None,
+    }
+}

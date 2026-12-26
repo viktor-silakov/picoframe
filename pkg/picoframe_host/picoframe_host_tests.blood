@@ -1,0 +1,737 @@
+// Unit and integration tests for picoframe_host.
+namespace picoframe_host
+
+priv fn t_make_req_with_headers(method: str, path: str, query: str, extra_hdrs: str) -> Request {
+    let raw: str = if query.len() > 0u64 { "$path?$query" } else { path.clone() }
+    let raw_req: str = "$method $raw HTTP/1.1\r\nHost: localhost\r\n$extra_hdrs\r\n"
+    match parse_request_head(raw_req, "127.0.0.1", 12345u16) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            Request {
+                method: method,
+                raw_target: "/",
+                path: "/",
+                query: "",
+                version: "HTTP/1.1",
+                peer_ip: "127.0.0.1",
+                peer_port: 12345u16,
+                headers: Vec.new<Header>(),
+                content_length: -1,
+                chunked: false,
+                keep_alive: true,
+                is_head: false,
+            }
+        }
+    }
+}
+
+priv fn t_make_req(method: str, path: str, query: str, cookie_hdr: str) -> Request {
+    if cookie_hdr.len() > 0u64 {
+        t_make_req_with_headers(method, path, query, "Cookie: $cookie_hdr\r\n")
+    } else {
+        t_make_req_with_headers(method, path, query, "")
+    }
+}
+
+priv fn t_sample_displays() -> Vec<tr_macos.MacDisplay> {
+    let v: Vec<tr_macos.MacDisplay> = Vec.new()
+    v.push(tr_macos.MacDisplay {
+        id: 1u32,
+        width: 2560u32,
+        height: 1440u32,
+        scale_x100: 200u32,
+        hz: 60u32,
+        is_primary: true,
+    })
+    v
+}
+
+priv fn t_sample_offer_sdp() -> str {
+    let s = ""
+    s.push("v=0\r\n")
+    s.push("o=- 7711223344 2 IN IP4 127.0.0.1\r\n")
+    s.push("s=-\r\n")
+    s.push("t=0 0\r\n")
+    s.push("a=group:BUNDLE 0 1\r\n")
+    s.push("m=video 9 UDP/TLS/RTP/SAVPF 96 102\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=rtcp:9 IN IP4 0.0.0.0\r\n")
+    s.push("a=ice-ufrag:testufrag\r\n")
+    s.push("a=ice-pwd:testpassword1234567890ab\r\n")
+    s.push("a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n")
+    s.push("a=setup:actpass\r\n")
+    s.push("a=mid:0\r\n")
+    s.push("a=recvonly\r\n")
+    s.push("a=rtcp-mux\r\n")
+    s.push("a=rtpmap:102 H264/90000\r\n")
+    s.push("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n")
+    s.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=mid:1\r\n")
+    s.push("a=sctp-port:5000\r\n")
+    s.push("a=max-message-size:262144\r\n")
+    s
+}
+
+test "parse_cli_args handles version, displays, qr, wake, and start flags" {
+    let v_args: Vec<str> = Vec.new()
+    v_args.push("--version")
+    assert parse_cli_args(v_args).cmd == "version"
+
+    let v_short: Vec<str> = Vec.new()
+    v_short.push("-v")
+    assert parse_cli_args(v_short).cmd == "version"
+
+    let d_args: Vec<str> = Vec.new()
+    d_args.push("displays")
+    assert parse_cli_args(d_args).cmd == "displays"
+
+    let q_args: Vec<str> = Vec.new()
+    q_args.push("qr")
+    q_args.push("https://example.ts.net/T/abc")
+    let q_parsed = parse_cli_args(q_args)
+    assert q_parsed.cmd == "qr"
+    assert q_parsed.qr_text == "https://example.ts.net/T/abc"
+
+    let w_args: Vec<str> = Vec.new()
+    w_args.push("wake")
+    w_args.push("AA:BB:CC:DD:EE:FF")
+    w_args.push("192.168.1.255")
+    let w_parsed = parse_cli_args(w_args)
+    assert w_parsed.cmd == "wake"
+    assert w_parsed.mac_addr == "AA:BB:CC:DD:EE:FF"
+    assert w_parsed.broadcast_ip == "192.168.1.255"
+
+    let s_args: Vec<str> = Vec.new()
+    s_args.push("start")
+    s_args.push("--bind")
+    s_args.push("127.0.0.1")
+    s_args.push("--port")
+    s_args.push("8443")
+    s_args.push("--web-dir")
+    s_args.push("/tmp/web")
+    s_args.push("--token")
+    s_args.push("tok123")
+    s_args.push("--max-requests")
+    s_args.push("5")
+    let s_parsed = parse_cli_args(s_args)
+    assert s_parsed.cmd == "start"
+    assert s_parsed.bind_ip == "127.0.0.1"
+    assert s_parsed.port == 8443u16
+    assert s_parsed.web_dir == "/tmp/web"
+    assert s_parsed.token == "tok123"
+    assert s_parsed.max_requests == 5u64
+}
+
+priv fn t_field_str(obj: tr_json.JsonValue, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(""),
+        .None => {
+            assert false
+            ""
+        }
+    }
+}
+
+priv fn t_field_bool(obj: tr_json.JsonValue, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool(false),
+        .None => {
+            assert false
+            false
+        }
+    }
+}
+
+priv fn t_field_i64(obj: tr_json.JsonValue, key: str) -> i64 {
+    match obj.get_view(key) {
+        .Some(v) => v.as_i64(-1i64),
+        .None => {
+            assert false
+            -1i64
+        }
+    }
+}
+
+test "build_status_json and build_device_json produce valid JSON with display metadata" {
+    let displays: Vec<tr_macos.MacDisplay> = t_sample_displays()
+    let status_str: str = build_status_json(displays.view_of(), true, false, 2u64)
+    let status_val: tr_json.JsonValue = tr_json.parse(status_str)?
+    assert t_field_str(status_val, "name") == "PicoFrame Mac"
+    assert t_field_str(status_val, "platform") == "macos"
+    assert t_field_bool(status_val, "screenRecording")
+    assert !t_field_bool(status_val, "accessibility")
+    assert t_field_i64(status_val, "connections") == 2i64
+    match status_val.get_view("displays") {
+        .Some(disp_arr) => {
+            assert disp_arr.len() == 1u64
+            match disp_arr.at_view(0u64) {
+                .Some(d0) => {
+                    assert t_field_i64(d0, "width") == 2560i64
+                    assert t_field_i64(d0, "height") == 1440i64
+                    assert t_field_i64(d0, "pixelWidth") == 5120i64
+                    assert t_field_bool(d0, "primary")
+                }
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+
+    let dev_str: str = build_device_json(displays.view_of())
+    let dev_val: tr_json.JsonValue = tr_json.parse(dev_str)?
+    assert t_field_str(dev_val, "name") == "PicoFrame Mac"
+    assert t_field_str(dev_val, "service") == "tailremote"
+    assert t_field_str(dev_val, "platform") == "macos"
+    match dev_val.get_view("displays") {
+        .Some(d_arr) => assert d_arr.len() == 1u64,
+        .None => assert false,
+    }
+}
+
+test "dispatch_binary_input rejects malformed and unsupported frames safely" {
+    provide { tr_macos.MacSys } {
+        let empty: [u8; 0] = []
+        assert !dispatch_binary_input(empty, 1920.0, 1080.0)
+
+        let short_move: [u8; 9] = [0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !dispatch_binary_input(short_move, 1920.0, 1080.0)
+
+        let zero_disp: [u8; 10] = [0x01u8, 0u8, 0u8, 0x80u8, 0u8, 0x80u8, 1u8, 0u8, 0u8, 0u8]
+        assert !dispatch_binary_input(zero_disp, 0.0, 1080.0)
+
+        let unknown_tag: [u8; 4] = [0x09u8, 0u8, 0u8, 0u8]
+        assert !dispatch_binary_input(unknown_tag, 1920.0, 1080.0)
+
+        // NaN wheel delta (0x7FC00000)
+        let nan_wheel: [u8; 15] = [
+            0x04u8, 0u8, 0x01u8, 0u8, 0u8, 0u8, 0u8,
+            0x00u8, 0x00u8, 0xC0u8, 0x7Fu8,
+            0x00u8, 0x00u8, 0x00u8, 0x00u8,
+        ]
+        assert !dispatch_binary_input(nan_wheel, 1920.0, 1080.0)
+
+        // Unknown keycode string
+        let bad_key: [u8; 7] = [0x05u8, 0u8, 0u8, 3u8, 'F', 'o', 'o']
+        assert !dispatch_binary_input(bad_key, 1920.0, 1080.0)
+    }
+}
+
+test "handle_http_request serves status, device, auth, offer SDP answer, and static HTML" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_web")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let index_path: str = dir.join("index.html")?
+        std.sys.write_text(index_path, "<html><head><title>TR</title></head><body>hi</body></html>")?
+
+        let web_dir: str = dir.path()
+        let empty_body: [u8; 0] = []
+
+        // GET /api/status
+        let st_resp = handle_http_request(t_make_req("GET", "/api/status", "", ""), empty_body, web_dir, "", "127.0.0.1")
+        assert st_resp.status == 200i64
+        let st_txt: str = std.text.from_utf8_slice(st_resp.body.view_of())?
+        let st_json: tr_json.JsonValue = tr_json.parse(st_txt)?
+        assert t_field_str(st_json, "platform") == "macos"
+
+        // GET /api/device
+        let dv_resp = handle_http_request(t_make_req("GET", "/api/device", "", ""), empty_body, web_dir, "", "127.0.0.1")
+        assert dv_resp.status == 200i64
+        let dv_txt: str = std.text.from_utf8_slice(dv_resp.body.view_of())?
+        let dv_json: tr_json.JsonValue = tr_json.parse(dv_txt)?
+        assert t_field_str(dv_json, "service") == "tailremote"
+
+        // GET / static HTML with __trInitialStatus
+        let html_resp = handle_http_request(t_make_req("GET", "/", "", ""), empty_body, web_dir, "", "127.0.0.1")
+        assert html_resp.status == 200i64
+        let html_txt: str = std.text.from_utf8_slice(html_resp.body.view_of())?
+        assert html_txt.contains("window.__trInitialStatus=")
+        assert html_txt.contains("\"platform\":\"macos\"")
+
+        // Auth gate + POST /api/auth
+        let unauth_resp = handle_http_request(t_make_req("GET", "/api/status", "", ""), empty_body, web_dir, "secret42", "127.0.0.1")
+        assert unauth_resp.status == 401i64
+
+        let auth_body: Vec<u8> = std.bytes.of_str("{\"token\":\"secret42\"}")
+        let auth_resp = handle_http_request(t_make_req("POST", "/api/auth", "", ""), auth_body.view_of(), web_dir, "secret42", "127.0.0.1")
+        assert auth_resp.status == 200i64
+        assert auth_resp.extra_headers.contains("Set-Cookie: tr_direct=secret42")
+
+        // POST /api/offer -> real SDP answer with DTLS fingerprint & ICE credentials
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.obj_end()
+        let offer_json: str = offer_jb.take() ?? "{}"
+        let offer_bytes: Vec<u8> = std.bytes.of_str(offer_json)
+        let offer_resp = handle_http_request(
+            t_make_req("POST", "/api/offer", "", "tr_direct=secret42"),
+            offer_bytes.view_of(),
+            web_dir,
+            "secret42",
+            "10.20.30.40",
+        )
+        assert offer_resp.status == 200i64
+        let offer_txt: str = std.text.from_utf8_slice(offer_resp.body.view_of())?
+        let offer_val: tr_json.JsonValue = tr_json.parse(offer_txt)?
+        let sid: str = t_field_str(offer_val, "sessionID")
+        let ans_sdp: str = t_field_str(offer_val, "sdp")
+        assert sid.starts_with("tr-")
+        assert ans_sdp.contains("a=fingerprint:sha-256 ")
+        assert ans_sdp.contains("a=ice-ufrag:")
+        assert ans_sdp.contains("a=ice-pwd:")
+        assert ans_sdp.contains("10.20.30.40")
+
+        // Direct bootstrap /T/<token> and /t/<token>
+        let boot_ok = handle_http_request(t_make_req("GET", "/T/secret42", "", ""), empty_body, web_dir, "secret42", "127.0.0.1")
+        assert boot_ok.status == 302i64
+        assert boot_ok.extra_headers.contains("Set-Cookie: tr_direct=secret42")
+
+        let boot_low = handle_http_request(t_make_req("GET", "/t/secret42", "", ""), empty_body, web_dir, "secret42", "127.0.0.1")
+        assert boot_low.status == 302i64
+
+        let boot_bad = handle_http_request(t_make_req("GET", "/T/wrong", "", ""), empty_body, web_dir, "secret42", "127.0.0.1")
+        assert boot_bad.status == 401i64
+
+        // GET & POST /api/control-state
+        let cs_get = handle_http_request(t_make_req("GET", "/api/control-state", "", ""), empty_body, web_dir, "", "127.0.0.1")
+        assert cs_get.status == 200i64
+        let cs_post = handle_http_request(t_make_req("POST", "/api/control-state", "", ""), empty_body, web_dir, "", "127.0.0.1")
+        assert cs_post.status == 200i64
+
+        // POST /api/wake validation and loopback UDP send
+        let bad_wake_body: Vec<u8> = std.bytes.of_str("{\"mac\":\"not-a-mac\"}")
+        let bad_wake = handle_http_request(t_make_req("POST", "/api/wake", "", ""), bad_wake_body.view_of(), web_dir, "", "127.0.0.1")
+        assert bad_wake.status == 400i64
+
+        let loopback_wake_body: Vec<u8> = std.bytes.of_str("{\"mac\":\"aa:bb:cc:dd:ee:ff\",\"broadcast\":\"127.0.0.1\"}")
+        let loopback_wake = handle_http_request(t_make_req("POST", "/api/wake", "", ""), loopback_wake_body.view_of(), web_dir, "", "127.0.0.1")
+        assert loopback_wake.status == 400i64
+
+        // 404 fallback
+        let nf_resp = handle_http_request(t_make_req("GET", "/api/nonexistent", "", ""), empty_body, web_dir, "", "127.0.0.1")
+        assert nf_resp.status == 404i64
+    }
+}
+
+
+priv fn t_offer_with_audio_sdp() -> str {
+    let s = ""
+    s.push("v=0\r\n")
+    s.push("o=- 7711223344 3 IN IP4 127.0.0.1\r\n")
+    s.push("s=-\r\n")
+    s.push("t=0 0\r\n")
+    s.push("a=group:BUNDLE 0 1 2\r\n")
+    s.push("m=video 9 UDP/TLS/RTP/SAVPF 102\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=rtcp:9 IN IP4 0.0.0.0\r\n")
+    s.push("a=ice-ufrag:testufrag\r\n")
+    s.push("a=ice-pwd:testpassword1234567890ab\r\n")
+    s.push("a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n")
+    s.push("a=setup:actpass\r\n")
+    s.push("a=mid:0\r\n")
+    s.push("a=recvonly\r\n")
+    s.push("a=rtcp-mux\r\n")
+    s.push("a=rtpmap:102 H264/90000\r\n")
+    s.push("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n")
+    s.push("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=rtcp:9 IN IP4 0.0.0.0\r\n")
+    s.push("a=ice-ufrag:testufrag\r\n")
+    s.push("a=ice-pwd:testpassword1234567890ab\r\n")
+    s.push("a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n")
+    s.push("a=setup:actpass\r\n")
+    s.push("a=mid:1\r\n")
+    s.push("a=recvonly\r\n")
+    s.push("a=rtcp-mux\r\n")
+    s.push("a=rtpmap:111 opus/48000/2\r\n")
+    s.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=mid:2\r\n")
+    s.push("a=sctp-port:5000\r\n")
+    s.push("a=max-message-size:262144\r\n")
+    s
+}
+
+test "parse_cli_args supports start --direct --tailscale, status, url, install-service, uninstall-service" {
+    let args1: Vec<str> = Vec.new()
+    args1.push("start")
+    args1.push("--direct")
+    args1.push("--direct-port")
+    args1.push("7445")
+    args1.push("--tailscale")
+    args1.push("--bind")
+    args1.push("127.0.0.1")
+    args1.push("--port")
+    args1.push("17581")
+    let p1 = parse_cli_args(args1)
+    assert p1.cmd == "start"
+    assert p1.direct
+    assert p1.direct_port == 7445u16
+    assert p1.tailscale
+    assert p1.bind_ip == "127.0.0.1"
+    assert p1.port == 17581u16
+
+    let s_args: Vec<str> = Vec.new()
+    s_args.push("status")
+    assert parse_cli_args(s_args).cmd == "status"
+
+    let u_args: Vec<str> = Vec.new()
+    u_args.push("url")
+    assert parse_cli_args(u_args).cmd == "url"
+
+    let ins_args: Vec<str> = Vec.new()
+    ins_args.push("install-service")
+    assert parse_cli_args(ins_args).cmd == "install-service"
+
+    let unins_args: Vec<str> = Vec.new()
+    unins_args.push("uninstall-service")
+    assert parse_cli_args(unins_args).cmd == "uninstall-service"
+
+    let plist: str = build_launch_agent_plist("/usr/local/bin/picoframe", "/tmp/pf&log.log")
+    assert plist.contains("<string>com.picoframe.host</string>")
+    assert plist.contains("<string>--tailscale</string>")
+    assert plist.contains("/tmp/pf&amp;log.log")
+}
+
+test "persistent session lifecycle: offer -> stats -> stream -> audio -> tick -> delete" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_sess")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            7444u16,
+            "",
+            "127.0.0.1",
+            "https://mac.tailnet.ts.net:7443",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+
+        // 1. POST /api/offer creates persistent session
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.kv_int("fps", 60i64)
+        offer_jb.kv_bool("audio", false)
+        offer_jb.kv_int("maxBitrateMbps", 10i64)
+        offer_jb.obj_end()
+        let offer_bytes: Vec<u8> = std.bytes.of_str(offer_jb.take() ?? "{}")
+        let offer_resp = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert offer_resp.status == 200i64
+        let offer_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(offer_resp.body.view_of())?)?
+        let sid: str = t_field_str(offer_val, "sessionID")
+        assert sid.starts_with("tr-")
+        assert state.sessions.len_linear() == 1u64
+
+        // Control state reflects active viewer
+        let cs_get = host_handle_request(mut state, t_make_req("GET", "/api/control-state", "", ""), empty_body, false)
+        assert cs_get.status == 200i64
+        let cs_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(cs_get.body.view_of())?)?
+        assert t_field_bool(cs_val, "viewing")
+
+        // 2. GET /api/sessions/<id>/stats returns real stats
+        let stats_resp = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$sid/stats", "", ""), empty_body, false)
+        assert stats_resp.status == 200i64
+        let stats_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(stats_resp.body.view_of())?)?
+        assert t_field_i64(stats_val, "packetsSent") == 0i64
+        assert t_field_i64(stats_val, "targetBitrateBps") > 0i64
+        assert !t_field_bool(stats_val, "dtlsEstablished")
+
+        // 3. POST /api/sessions/<id>/stream updates bitrate and fps
+        let stream_bytes: Vec<u8> = std.bytes.of_str("{\"fps\":30,\"maxBitrateMbps\":4}")
+        let stream_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$sid/stream", "", ""), stream_bytes.view_of(), false)
+        assert stream_resp.status == 200i64
+
+        let st_after_stream = host_handle_request(mut state, t_make_req("GET", "/api/status", "", ""), empty_body, false)
+        assert st_after_stream.status == 200i64
+        let st_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st_after_stream.body.view_of())?)?
+        assert t_field_i64(st_val, "connections") == 1i64
+        match st_val.get_view("sessions") {
+            .Some(s_arr) => {
+                assert s_arr.len() == 1u64
+                match s_arr.at_view(0u64) {
+                    .Some(s0) => {
+                        assert t_field_i64(s0, "fps") == 30i64
+                        assert t_field_i64(s0, "bitrateKbps") == 4000i64
+                    }
+                    .None => assert false,
+                }
+            }
+            .None => assert false,
+        }
+
+        // 4. POST /api/sessions/<id>/audio renegotiates SDP with audio
+        let aud_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        aud_jb.obj_begin()
+        aud_jb.kv_str("sdp", t_offer_with_audio_sdp())
+        aud_jb.obj_end()
+        let aud_bytes: Vec<u8> = std.bytes.of_str(aud_jb.take() ?? "{}")
+        let aud_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$sid/audio", "", ""), aud_bytes.view_of(), false)
+        assert aud_resp.status == 200i64
+        let aud_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(aud_resp.body.view_of())?)?
+        let aud_sdp: str = t_field_str(aud_val, "sdp")
+        assert aud_sdp.contains("opus/48000/2")
+
+        // 5. host_tick executes cleanly with active session
+        host_tick(mut state)
+        assert state.tick_count == 1u64
+
+        // 6. DELETE /api/sessions/<id> closes session
+        let del_resp = host_handle_request(mut state, t_make_req("DELETE", "/api/sessions/$sid", "", ""), empty_body, false)
+        assert del_resp.status == 200i64
+        assert state.sessions.len_linear() == 0u64
+
+        let stats_gone = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$sid/stats", "", ""), empty_body, false)
+        assert stats_gone.status == 404i64
+    }
+}
+
+test "file upload and tokenized download roundtrip with traversal rejection" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_files")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dl_dir: str = dir.join("Downloads")?
+        let dk_dir: str = dir.join("Desktop")?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(dk_dir)?
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            7444u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dl_dir,
+            dk_dir,
+        )
+        defer host_state_close(move state)
+
+        // Upload valid relative path into Downloads
+        let payload: Vec<u8> = std.bytes.of_str("hello-tailremote-transfer")
+        let up_req = t_make_req_with_headers(
+            "POST",
+            "/api/files/upload",
+            "",
+            "X-Filename: report.txt\r\nX-Relative-Path: folder/sub/report.txt\r\nX-Destination: downloads\r\n",
+        )
+        let up_resp = host_handle_request(mut state, up_req, payload.view_of(), false)
+        assert up_resp.status == 200i64
+        let up_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(up_resp.body.view_of())?)?
+        assert t_field_bool(up_val, "ok")
+        assert t_field_str(up_val, "filename") == "report.txt"
+        let tok: str = t_field_str(up_val, "token")
+        assert tok.len() == 12u64
+
+        // Download using returned token
+        let empty_body: [u8; 0] = []
+        let dl_resp = host_handle_request(mut state, t_make_req("GET", "/api/files/download", "token=$tok", ""), empty_body, false)
+        assert dl_resp.status == 200i64
+        assert std.text.from_utf8_slice(dl_resp.body.view_of())? == "hello-tailremote-transfer"
+        assert dl_resp.extra_headers.contains("Content-Disposition: attachment; filename=\"report.txt\"")
+
+        // Missing/unknown token -> 404
+        let dl_bad = host_handle_request(mut state, t_make_req("GET", "/api/files/download", "token=NOPE", ""), empty_body, false)
+        assert dl_bad.status == 404i64
+
+        // Path traversal rejections -> 400
+        let trav1 = t_make_req_with_headers(
+            "POST",
+            "/api/files/upload",
+            "",
+            "X-Filename: passwd\r\nX-Relative-Path: ../../etc/passwd\r\n",
+        )
+        assert host_handle_request(mut state, trav1, payload.view_of(), false).status == 400i64
+
+        let trav2 = t_make_req_with_headers(
+            "POST",
+            "/api/files/upload",
+            "",
+            "X-Filename: abs.txt\r\nX-Relative-Path: /etc/abs.txt\r\n",
+        )
+        assert host_handle_request(mut state, trav2, payload.view_of(), false).status == 400i64
+    }
+}
+
+test "peers, direct settings persistence, drop-target, direct auth gating, and 0x07/0x08 binary guards" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_misc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings_path: str = dir.join("PicoFrame/settings.ini")?
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            7444u16,
+            "directtok",
+            "192.168.1.50",
+            "",
+            settings_path,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+
+        // Direct auth enforced ONLY when is_direct == true
+        let primary_st = host_handle_request(mut state, t_make_req("GET", "/api/status", "", ""), empty_body, false)
+        assert primary_st.status == 200i64
+        let direct_unauth = host_handle_request(mut state, t_make_req("GET", "/api/status", "", ""), empty_body, true)
+        assert direct_unauth.status == 401i64
+        let direct_authed = host_handle_request(mut state, t_make_req("GET", "/api/status", "", "tr_direct=directtok"), empty_body, true)
+        assert direct_authed.status == 200i64
+
+        // GET /api/peers returns JSON array
+        let peers_resp = host_handle_request(mut state, t_make_req("GET", "/api/peers", "", ""), empty_body, false)
+        assert peers_resp.status == 200i64
+        let peers_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(peers_resp.body.view_of())?)?
+        assert peers_val.is_arr()
+
+        // GET & POST /api/drop-target return {"kind":"none"}
+        let dt_get = host_handle_request(mut state, t_make_req("GET", "/api/drop-target", "", ""), empty_body, false)
+        assert dt_get.status == 200i64
+        let dt_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(dt_get.body.view_of())?)?
+        assert t_field_str(dt_val, "kind") == "none"
+
+        let dt_post = host_handle_request(mut state, t_make_req("POST", "/api/drop-target", "", ""), std.bytes.of_str("{\"x\":0.5,\"y\":0.5}").view_of(), false)
+        assert dt_post.status == 200i64
+
+        // POST /api/direct updates state and persists settings.ini
+        let bad_dir = host_handle_request(mut state, t_make_req("POST", "/api/direct", "", ""), std.bytes.of_str("{\"port\":7443}").view_of(), false)
+        assert bad_dir.status == 400i64
+
+        let dir_body: Vec<u8> = std.bytes.of_str("{\"enabled\":true,\"port\":8444,\"rotateToken\":true}")
+        let dir_resp = host_handle_request(mut state, t_make_req("POST", "/api/direct", "", ""), dir_body.view_of(), false)
+        assert dir_resp.status == 200i64
+        let dir_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(dir_resp.body.view_of())?)?
+        assert t_field_bool(dir_val, "enabled")
+        assert t_field_i64(dir_val, "port") == 8444i64
+        let new_tok: str = t_field_str(dir_val, "token")
+        assert new_tok.len() == 12u64
+
+        let saved_ini: str = std.sys.Fs.read_text(settings_path)?
+        let parsed_cfg: Settings = parse_settings(saved_ini)
+        assert parsed_cfg.direct.enabled
+        assert parsed_cfg.direct.port == 8444i64
+        assert parsed_cfg.direct.token == new_tok
+
+        // 0x07 text & 0x08 magnify malformed guards
+        let short_text: [u8; 2] = [0x07u8, 1u8]
+        assert !dispatch_binary_input(short_text, 1920.0, 1080.0)
+        let zero_text: [u8; 3] = [0x07u8, 0u8, 0u8]
+        assert !dispatch_binary_input(zero_text, 1920.0, 1080.0)
+        let trunc_text: [u8; 5] = [0x07u8, 10u8, 0u8, 'h', 'i']
+        assert !dispatch_binary_input(trunc_text, 1920.0, 1080.0)
+        let bad_utf8_text: [u8; 5] = [0x07u8, 2u8, 0u8, 0xFFu8, 0xFEu8]
+        assert !dispatch_binary_input(bad_utf8_text, 1920.0, 1080.0)
+
+        let short_mag: [u8; 10] = [0x08u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !dispatch_binary_input(short_mag, 1920.0, 1080.0)
+        let bad_phase_mag: [u8; 11] = [0x08u8, 3u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !dispatch_binary_input(bad_phase_mag, 1920.0, 1080.0)
+        let nan_mag: [u8; 11] = [0x08u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0xC0u8, 0x7Fu8]
+        assert !dispatch_binary_input(nan_mag, 1920.0, 1080.0)
+        let zero_disp_mag: [u8; 11] = [0x08u8, 1u8, 1u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+        assert !dispatch_binary_input(zero_disp_mag, 0.0, 1080.0)
+    }
+}
+
+test "cursor control frames and stream showCursor toggle" {
+    let emb_false: Vec<u8> = build_cursor_embedded_frame(false)
+    assert emb_false.len() == 2u64
+    assert emb_false[0] == 0x10u8
+    assert emb_false[1] == 0u8
+
+    let emb_true: Vec<u8> = build_cursor_embedded_frame(true)
+    assert emb_true.len() == 2u64
+    assert emb_true[0] == 0x10u8
+    assert emb_true[1] == 1u8
+
+    let shape_ptr: Vec<u8> = build_cursor_shape_frame("pointer")
+    assert shape_ptr.len() == 9u64
+    assert shape_ptr[0] == 0x11u8
+    assert shape_ptr[1] == 7u8
+    assert shape_ptr[2] == 'p'
+    assert shape_ptr[3] == 'o'
+    assert shape_ptr[4] == 'i'
+    assert shape_ptr[5] == 'n'
+    assert shape_ptr[6] == 't'
+    assert shape_ptr[7] == 'e'
+    assert shape_ptr[8] == 'r'
+
+    let shape_empty: Vec<u8> = build_cursor_shape_frame("")
+    assert shape_empty.len() == 2u64
+    assert shape_empty[0] == 0x11u8
+    assert shape_empty[1] == 0u8
+
+    let long_s: str = ""
+    let li: u64 = 0u64
+    while li < 300u64 {
+        long_s.push("a")
+        li = li + 1u64
+    }
+    let shape_clamped: Vec<u8> = build_cursor_shape_frame(long_s)
+    assert shape_clamped.len() == 257u64
+    assert shape_clamped[0] == 0x11u8
+    assert shape_clamped[1] == 255u8
+    assert shape_clamped[2] == 'a'
+    assert shape_clamped[256] == 'a'
+
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_cursor")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            7444u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.kv_int("fps", 60i64)
+        offer_jb.obj_end()
+        let offer_bytes: Vec<u8> = std.bytes.of_str(offer_jb.take() ?? "{}")
+        let offer_resp = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert offer_resp.status == 200i64
+        let offer_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(offer_resp.body.view_of())?)?
+        let sid: str = t_field_str(offer_val, "sessionID")
+        assert state.sessions.len_linear() == 1u64
+        assert !state.sessions[0].show_cursor
+        assert !state.sessions[0].cursor_embedded_sent
+        assert state.sessions[0].last_cursor_shape == ""
+
+        let show_true_bytes: Vec<u8> = std.bytes.of_str("{\"showCursor\":true}")
+        let resp_true = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$sid/stream", "", ""), show_true_bytes.view_of(), false)
+        assert resp_true.status == 200i64
+        assert state.sessions[0].show_cursor
+
+        let show_false_bytes: Vec<u8> = std.bytes.of_str("{\"showCursor\":false}")
+        let resp_false = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$sid/stream", "", ""), show_false_bytes.view_of(), false)
+        assert resp_false.status == 200i64
+        assert !state.sessions[0].show_cursor
+        assert state.sessions[0].last_cursor_shape == ""
+
+        host_tick(mut state)
+        host_tick(mut state)
+        assert state.tick_count == 2u64
+    }
+}

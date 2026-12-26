@@ -1,0 +1,349 @@
+// Pure settings model, defaults, validation, and INI/key-value serializer/parser
+// Ported from linux/src/tr_settings.h and linux/src/tr_settings.c (no file I/O)
+
+pub const TR_DIRECT_DEFAULT_PORT: i64 = 7444
+pub const TR_DIRECT_MIN_PORT: i64 = 1024
+pub const TR_DIRECT_MAX_PORT: i64 = 65535
+pub const TR_RESERVED_PORT_PRIMARY: i64 = 7443
+pub const TR_RESERVED_PORT_ALT: i64 = 17581
+pub const TR_LOCAL_KEY_HEADER: str = "X-TailRemote-Local"
+pub const TR_LOCAL_KEY_BYTES: u64 = 32
+pub const TR_LOCAL_KEY_HEX_LEN: u64 = 64
+pub const TR_TOKEN_MAX_LEN: u64 = 64
+
+pub struct DirectSettings {
+    pub enabled: bool,
+    pub has_enabled: bool,
+    pub port: i64,
+    pub token: str,
+}
+
+pub struct Settings {
+    pub direct: DirectSettings,
+    pub share_tab_is_direct: bool,
+}
+
+pub fn default_direct_settings() -> DirectSettings {
+    DirectSettings {
+        enabled: false,
+        has_enabled: false,
+        port: TR_DIRECT_DEFAULT_PORT,
+        token: "",
+    }
+}
+
+pub fn default_settings() -> Settings {
+    Settings {
+        direct: default_direct_settings(),
+        share_tab_is_direct: false,
+    }
+}
+
+// Validate a direct-mode listening port against range and reserved ports
+pub fn is_valid_direct_port(port: i64, host_port: i64) -> bool {
+    if port < TR_DIRECT_MIN_PORT || port > TR_DIRECT_MAX_PORT {
+        return false
+    }
+    if port == TR_RESERVED_PORT_PRIMARY || port == TR_RESERVED_PORT_ALT {
+        return false
+    }
+    if host_port != 0 && port == host_port {
+        return false
+    }
+    true
+}
+
+// Resolve whether direct mode is enabled given explicit config and Tailscale availability
+pub fn resolve_direct_enabled(config: DirectSettings, tailscale_installed: bool) -> bool {
+    if config.has_enabled {
+        return config.enabled
+    }
+    !tailscale_installed
+}
+
+pub fn is_valid_token(token: str) -> bool {
+    token.len() <= TR_TOKEN_MAX_LEN
+}
+
+// Validate a 64-character lowercase hex local authentication key
+pub fn is_valid_local_key(key: str) -> bool {
+    if key.len() != TR_LOCAL_KEY_HEX_LEN {
+        return false
+    }
+    let i: u64 = 0
+    while i < key.len() {
+        let c: u8 = key.byte(i)
+        let is_digit = c >= 48 && c <= 57
+        let is_lower_hex = c >= 97 && c <= 102
+        if !is_digit && !is_lower_hex {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Constant-time equality check for two non-empty local keys
+pub fn local_key_const_time_eq(a: str, b: str) -> bool {
+    if a.len() == 0 || a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+        i = i + 1
+    }
+    diff == 0
+}
+
+pub fn parse_bool(raw: str) -> Option<bool> {
+    let s = raw.trim()
+    if s == "true" || s == "1" || s == "yes" {
+        return .Some(true)
+    }
+    if s == "false" || s == "0" || s == "no" {
+        return .Some(false)
+    }
+    .None
+}
+
+// Parse a decimal integer string strictly (optional leading '-')
+pub fn parse_i64(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    let n: u64 = s.len()
+    if n == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    let neg = false
+    if s.byte(0) == 45 {
+        neg = true
+        i = 1
+        if i >= n {
+            return .None
+        }
+    }
+    let acc: i64 = 0
+    while i < n {
+        let c: u8 = s.byte(i)
+        if c < 48 || c > 57 {
+            return .None
+        }
+        let digit: i64 = (c - 48).to_i64()
+        if acc > 922337203685477580 {
+            return .None
+        }
+        acc = acc * 10 + digit
+        i = i + 1
+    }
+    if neg {
+        return .Some(0 - acc)
+    }
+    .Some(acc)
+}
+
+pub fn parse_direct_port(raw: str, host_port: i64) -> Option<i64> {
+    match parse_i64(raw) {
+        .Some(p) => {
+            if is_valid_direct_port(p, host_port) {
+                return .Some(p)
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+pub fn share_tab_name(is_direct: bool) -> str {
+    if is_direct {
+        return "direct"
+    }
+    "tailscale"
+}
+
+pub fn parse_share_tab(raw: str) -> Option<bool> {
+    let s = raw.trim()
+    if s == "direct" {
+        return .Some(true)
+    }
+    if s == "tailscale" {
+        return .Some(false)
+    }
+    .None
+}
+
+// Normalize a Settings value by falling back to the default port when invalid
+pub fn sanitize_settings(config: Settings) -> Settings {
+    let port = config.direct.port
+    if !is_valid_direct_port(port, 0) {
+        port = TR_DIRECT_DEFAULT_PORT
+    }
+    let direct = DirectSettings {
+        enabled: config.direct.enabled,
+        has_enabled: config.direct.has_enabled,
+        port: port,
+        token: config.direct.token.clone(),
+    }
+    Settings {
+        direct: direct,
+        share_tab_is_direct: config.share_tab_is_direct,
+    }
+}
+
+// Serialize Settings into a deterministic INI/key-value string
+pub fn serialize_settings(config: Settings) -> str {
+    let out = ""
+    let port = config.direct.port
+    if !is_valid_direct_port(port, 0) {
+        port = TR_DIRECT_DEFAULT_PORT
+    }
+
+    out.push("[directNetwork]\n")
+    if config.direct.has_enabled {
+        let enabled_str = if config.direct.enabled { "true" } else { "false" }
+        out.push("enabled = $enabled_str\n")
+    }
+    out.push("port = $port\n")
+    if config.direct.token.len() > 0 {
+        let tok = config.direct.token
+        out.push("token = $tok\n")
+    }
+    out.push("\n")
+    out.push("[ui]\n")
+    let tab = share_tab_name(config.share_tab_is_direct)
+    out.push("shareTab = $tab\n")
+    out
+}
+
+pub fn serialize_direct_settings(config: DirectSettings) -> str {
+    let s = Settings {
+        direct: DirectSettings {
+            enabled: config.enabled,
+            has_enabled: config.has_enabled,
+            port: config.port,
+            token: config.token.clone(),
+        },
+        share_tab_is_direct: false,
+    }
+    serialize_settings(s)
+}
+
+fn split_kv_line(line: str) -> Option<(str, str)> {
+    let parts = line.split("=")
+    if parts.len() < 2 {
+        return .None
+    }
+    let key = parts[0].trim()
+    if key.len() == 0 {
+        return .None
+    }
+    // Rejoin remaining segments in case the value contains '='
+    let val = parts[1]
+    let i: u64 = 2
+    while i < parts.len() {
+        val.push("=")
+        val.push(parts[i])
+        i = i + 1
+    }
+    .Some((key, val.trim()))
+}
+
+fn is_comment_line(line: str) -> bool {
+    if line.len() == 0 {
+        return true
+    }
+    // '#' (35) or ';' (59)
+    let first: u8 = line.byte(0)
+    first == 35 || first == 59
+}
+
+fn parse_section_name(line: str) -> Option<str> {
+    let n: u64 = line.len()
+    if n < 2 {
+        return .None
+    }
+    // '[' (91) ... ']' (93)
+    if line.byte(0) != 91 || line.byte(n - 1) != 93 {
+        return .None
+    }
+    let inner = line[1..n - 1].trim()
+    .Some(inner)
+}
+
+// Parse INI/key-value text into Settings, keeping defaults for missing or invalid values
+pub fn parse_settings(input: str) -> Settings {
+    let enabled = false
+    let has_enabled = false
+    let port: i64 = TR_DIRECT_DEFAULT_PORT
+    let token = ""
+    let share_tab_is_direct = false
+    let section = ""
+
+    let lines = input.lines()
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i].trim()
+        i = i + 1
+        if is_comment_line(line) {
+            continue
+        }
+        match parse_section_name(line) {
+            .Some(sec) => {
+                section = sec
+                continue
+            }
+            .None => {}
+        }
+        match split_kv_line(line) {
+            .Some((key, val)) => {
+                let in_direct = section == "" || section == "directNetwork"
+                let in_ui = section == "" || section == "ui"
+
+                if key == "directNetwork.enabled" || (in_direct && key == "enabled") {
+                    match parse_bool(val) {
+                        .Some(b) => {
+                            enabled = b
+                            has_enabled = true
+                        }
+                        .None => {}
+                    }
+                } else if key == "directNetwork.port" || (in_direct && key == "port") {
+                    match parse_direct_port(val, 0) {
+                        .Some(p) => {
+                            port = p
+                        }
+                        .None => {}
+                    }
+                } else if key == "directNetwork.token" || (in_direct && key == "token") {
+                    if val.len() > 0 && is_valid_token(val) {
+                        token = val
+                    }
+                } else if key == "shareTab" && in_ui {
+                    match parse_share_tab(val) {
+                        .Some(is_dir) => {
+                            share_tab_is_direct = is_dir
+                        }
+                        .None => {}
+                    }
+                }
+            }
+            .None => {}
+        }
+    }
+
+    let direct = DirectSettings {
+        enabled: enabled,
+        has_enabled: has_enabled,
+        port: port,
+        token: token,
+    }
+    Settings {
+        direct: direct,
+        share_tab_is_direct: share_tab_is_direct,
+    }
+}
+
+pub fn parse_direct_settings(input: str) -> DirectSettings {
+    parse_settings(input).direct
+}

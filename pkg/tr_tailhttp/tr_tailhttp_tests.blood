@@ -1,0 +1,180 @@
+// Unit tests for tr_tailhttp: request parsing, header/query/cookie lookup,
+// path traversal and security guards, and response formatting.
+
+test "parse valid GET HTTP/1.1 request" {
+    let raw: str = "GET /api/files%20list?dir=%2Ftmp+a&sort=name HTTP/1.1\r\nHost: localhost\r\nConnection: keep-alive\r\nX-Custom:  hello world \t\r\nCookie: a=1; session=tok123; b=2\r\n\r\n"
+    let req: Request = match parse_request_head(raw, "127.0.0.1", 8080) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert req.method == "GET"
+    assert req.path == "/api/files list"
+    assert req.query == "dir=%2Ftmp+a&sort=name"
+    assert req.version == "HTTP/1.1"
+    assert req.peer_ip == "127.0.0.1"
+    assert req.peer_port == 8080
+    assert req.keep_alive == true
+    assert req.is_head == false
+    assert req.content_length == -1
+    assert req.chunked == false
+    assert req.headers.len() == 4
+    match header(req, "x-custom") {
+        .Some(v) => assert v == "hello world",
+        .None => assert false,
+    }
+    match header(req, "Missing") {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+    match query_param(req, "dir") {
+        .Some(v) => assert v == "/tmp a",
+        .None => assert false,
+    }
+    match query_param(req, "sort") {
+        .Some(v) => assert v == "name",
+        .None => assert false,
+    }
+    match cookie(req, "session") {
+        .Some(v) => assert v == "tok123",
+        .None => assert false,
+    }
+}
+
+test "parse POST with Content-Length and HEAD" {
+    let raw_post: str = "POST /upload HTTP/1.1\r\nContent-Length: 42\r\nConnection: close\r\n\r\n"
+    let req: Request = match parse_request_head(raw_post, "10.0.0.2", 9000) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert req.content_length == 42
+    assert req.keep_alive == false
+    assert req.chunked == false
+
+    let raw_head: str = "HEAD /index.html HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
+    let hreq: Request = match parse_request_head(raw_head, "10.0.0.2", 9001) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            return
+        }
+    }
+    assert hreq.is_head == true
+    assert hreq.keep_alive == true
+}
+
+test "reject request smuggling and malformed requests" {
+    // Both Transfer-Encoding: chunked and Content-Length
+    let cl_te: str = "POST /x HTTP/1.1\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n"
+    match parse_request_head(cl_te, "127.0.0.1", 1) {
+        .Err(.BadRequest) => assert true,
+        _ => assert false,
+    }
+
+    // Conflicting duplicate Content-Length
+    let dup_cl: str = "POST /x HTTP/1.1\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n"
+    match parse_request_head(dup_cl, "127.0.0.1", 1) {
+        .Err(.BadRequest) => assert true,
+        _ => assert false,
+    }
+
+    // Percent-encoded NUL byte in path
+    let nul_path: str = "GET /a%00b HTTP/1.1\r\n\r\n"
+    match parse_request_head(nul_path, "127.0.0.1", 1) {
+        .Err(.BadRequest) => assert true,
+        _ => assert false,
+    }
+
+    // Empty input -> Eof
+    match parse_request_head("", "127.0.0.1", 1) {
+        .Err(.Eof) => assert true,
+        _ => assert false,
+    }
+
+    // Lowercase method rejected
+    let bad_method: str = "get / HTTP/1.1\r\n\r\n"
+    match parse_request_head(bad_method, "127.0.0.1", 1) {
+        .Err(.BadRequest) => assert true,
+        _ => assert false,
+    }
+
+    // Invalid header name
+    let bad_hdr: str = "GET / HTTP/1.1\r\nBad Header: v\r\n\r\n"
+    match parse_request_head(bad_hdr, "127.0.0.1", 1) {
+        .Err(.BadRequest) => assert true,
+        _ => assert false,
+    }
+}
+
+test "security guards: const_time_eq, origin, headers, path traversal" {
+    assert const_time_eq("secret-token", "secret-token") == true
+    assert const_time_eq("secret-token", "secret-tokeN") == false
+    assert const_time_eq("", "") == false
+
+    assert origin_matches("", "https://example.local") == true
+    assert origin_matches("https://EXAMPLE.local", "https://example.local") == true
+    assert origin_matches("https://evil.test", "https://example.local") == false
+    assert origin_matches("https://evil.test", "") == false
+
+    assert is_valid_header_name("X-TailRemote-Token") == true
+    assert is_valid_header_name("Bad:Name") == false
+    assert is_valid_header_value("ok\tvalue") == true
+    assert is_valid_header_value("bad\r\nInjected: 1") == false
+
+    assert is_safe_static_path("/app/index.html") == true
+    assert is_safe_static_path("/../etc/passwd") == false
+    assert is_safe_static_path("/app\\secret") == false
+
+    match safe_static_rel_path("/") {
+        .Some(p) => assert p == "index.html",
+        .None => assert false,
+    }
+    match safe_static_rel_path("///assets/app.js") {
+        .Some(p) => assert p == "assets/app.js",
+        .None => assert false,
+    }
+    match safe_static_rel_path("/../../etc/shadow") {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+
+    assert is_path_within_root("/srv/web", "/srv/web/index.html") == true
+    assert is_path_within_root("/srv/web", "/srv/web") == true
+    assert is_path_within_root("/srv/web", "/srv/web2/secret") == false
+}
+
+test "response formatting and MIME types" {
+    assert mime_for_path("/index.HTML") == "text/html; charset=utf-8"
+    assert mime_for_path("/bundle.mjs") == "application/javascript; charset=utf-8"
+    assert mime_for_path("/font.woff2") == "font/woff2"
+    assert mime_for_path("/blob.bin") == "application/octet-stream"
+
+    let ok_resp: str = format_response(200, "text/plain", "hi", ResponseOptions { keep_alive: true, is_head: false }, "")
+    assert ok_resp == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\nhi"
+
+    let head_resp: str = format_response(200, "text/plain", "hi", ResponseOptions { keep_alive: true, is_head: true }, "")
+    assert head_resp == "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n"
+
+    let no_content: str = format_response(204, "text/plain", "", ResponseOptions { keep_alive: true, is_head: false }, "")
+    assert no_content == "HTTP/1.1 204 No Content\r\nContent-Type: text/plain\r\nX-Content-Type-Options: nosniff\r\nConnection: keep-alive\r\n\r\n"
+
+    let err_resp: str = format_error_response(401, "Auth required", "UNAUTH", true)
+    assert err_resp.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+    match find_opt(err_resp, "Cache-Control: no-store\r\n") {
+        .Some(_) => assert true,
+        .None => assert false,
+    }
+    match find_opt(err_resp, "Connection: close\r\n") {
+        .Some(_) => assert true,
+        .None => assert false,
+    }
+    match find_opt(err_resp, "{\"error\":\"Auth required\",\"code\":\"UNAUTH\",\"authRequired\":true}") {
+        .Some(_) => assert true,
+        .None => assert false,
+    }
+}

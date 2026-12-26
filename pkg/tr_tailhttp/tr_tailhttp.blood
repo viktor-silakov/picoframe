@@ -1,0 +1,739 @@
+// Pure HTTP/1.1 request parser, response builder, and path/header security guards
+// ported from linux/src/tailhttp/{tailhttp.h,tailhttp_request_internal.h,tailhttp_request.c,tailhttp_response.c}.
+// No sockets, epoll, or file I/O.
+
+pub const TAILHTTP_MAX_HEADERS: u64 = 64
+pub const TAILHTTP_MAX_HEADER_BYTES: u64 = 65536
+pub const TAILHTTP_MAX_BODY_BYTES: u64 = 4194304
+pub const TAILHTTP_MAX_METHOD_LEN: u64 = 15
+pub const TAILHTTP_MAX_RAW_TARGET_LEN: u64 = 2047
+pub const TAILHTTP_MAX_PATH_LEN: u64 = 1023
+pub const TAILHTTP_MAX_QUERY_LEN: u64 = 1023
+pub const TAILHTTP_MAX_LINE_BYTES: u64 = 4095
+
+@derive(Copy)
+pub enum ParseError {
+    Eof,
+    BadRequest,
+    HeaderTooLarge,
+}
+
+pub struct Header {
+    pub name: str,
+    pub value: str,
+}
+
+pub struct Request {
+    pub method: str,
+    pub raw_target: str,
+    pub path: str,
+    pub query: str,
+    pub version: str,
+    pub peer_ip: str,
+    pub peer_port: u16,
+    pub headers: Vec<Header>,
+    pub content_length: i64,
+    pub chunked: bool,
+    pub keep_alive: bool,
+    pub is_head: bool,
+}
+
+pub struct Response {
+    pub status: i64,
+    pub content_type: str,
+    pub body: str,
+    pub extra_headers: str,
+    pub keep_alive: bool,
+    pub is_head: bool,
+}
+
+// ---------- Byte & ASCII helpers ----------
+
+fn is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn is_upper(b: u8) -> bool {
+    b >= 65 && b <= 90
+}
+
+fn is_lower(b: u8) -> bool {
+    b >= 97 && b <= 122
+}
+
+fn to_lower_byte(b: u8) -> u8 {
+    if is_upper(b) {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn hex_digit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        (b - 48).to_i64()
+    } else if b >= 97 && b <= 102 {
+        (b - 97).to_i64() + 10
+    } else if b >= 65 && b <= 70 {
+        (b - 65).to_i64() + 10
+    } else {
+        -1
+    }
+}
+
+fn is_tchar(b: u8) -> bool {
+    if is_digit(b) || is_upper(b) || is_lower(b) {
+        return true
+    }
+    // ! # $ % & ' * + - . ^ _ ` | ~
+    b == 33 || b == 35 || b == 36 || b == 37 || b == 38 || b == 39 ||
+    b == 42 || b == 43 || b == 45 || b == 46 || b == 94 || b == 95 ||
+    b == 96 || b == 124 || b == 126
+}
+
+fn is_bad_ctl(b: u8) -> bool {
+    (b < 32 && b != 9) || b == 127
+}
+
+pub fn eq_ignore_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if to_lower_byte(a.byte(i)) != to_lower_byte(b.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn str_slice(s: str, start: u64, end: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        out.push_byte(s.byte(i))
+        i = i + 1
+    }
+    out.into_str_lossy()
+}
+
+pub fn find_opt(haystack: str, needle: str) -> Option<u64> {
+    try {
+        let pos: u64 = haystack.find(needle)?
+        .Some(pos)
+    } catch {
+        std.NotFound {} => .None
+    }
+}
+
+pub fn trim_ows(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == 32 || s.byte(start) == 9) {
+        start = start + 1
+    }
+    while end > start && (s.byte(end - 1) == 32 || s.byte(end - 1) == 9) {
+        end = end - 1
+    }
+    str_slice(s, start, end)
+}
+
+fn parse_non_neg_i64(s: str) -> Option<i64> {
+    if s.len() == 0 {
+        return .None
+    }
+    let acc: i64 = 0
+    let max_div10: i64 = 922337203685477580
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if !is_digit(b) {
+            return .None
+        }
+        let d: i64 = (b - 48).to_i64()
+        if acc > max_div10 || (acc == max_div10 && d > 7) {
+            return .None
+        }
+        acc = acc * 10 + d
+        i = i + 1
+    }
+    .Some(acc)
+}
+
+fn strip_trailing_cr(line: str) -> str {
+    if line.len() > 0 && line.byte(line.len() - 1) == 13 {
+        str_slice(line, 0, line.len() - 1)
+    } else {
+        line
+    }
+}
+
+fn contains_nul(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) == 0 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 34 {
+            out.push_str("\\\"")
+        } else if b == 92 {
+            out.push_str("\\\\")
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b == 13 {
+            out.push_str("\\r")
+        } else if b == 9 {
+            out.push_str("\\t")
+        } else {
+            out.push_byte(b)
+        }
+        i = i + 1
+    }
+    out.into_str_lossy()
+}
+
+// ---------- Percent decoding ----------
+
+pub fn percent_decode(src: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let i: u64 = 0
+    while i < src.len() {
+        let b: u8 = src.byte(i)
+        if b == 37 && i + 2 < src.len() {
+            let hi: i64 = hex_digit(src.byte(i + 1))
+            let lo: i64 = hex_digit(src.byte(i + 2))
+            if hi >= 0 && lo >= 0 {
+                let decoded: u8 = (hi * 16 + lo).to_u8()
+                if decoded == 0 {
+                    return .None
+                }
+                out.push_byte(decoded)
+                i = i + 3
+                continue
+            }
+        }
+        out.push_byte(b)
+        i = i + 1
+    }
+    .Some(out.into_str_lossy())
+}
+
+// ---------- Security guards ----------
+
+pub fn const_time_eq(a: str, b: str) -> bool {
+    let la: u64 = a.len()
+    let lb: u64 = b.len()
+    let maxl: u64 = if la > lb { la } else { lb }
+    let diff: u8 = (la ^ lb).to_u8()
+    let i: u64 = 0
+    while i < maxl {
+        let ca: u8 = if i < la { a.byte(i) } else { 0 }
+        let cb: u8 = if i < lb { b.byte(i) } else { 0 }
+        diff = diff | (ca ^ cb)
+        i = i + 1
+    }
+    diff == 0 && la > 0
+}
+
+pub fn origin_matches(origin_hdr: str, expected_origin: str) -> bool {
+    if origin_hdr.len() == 0 {
+        return true
+    }
+    if expected_origin.len() == 0 {
+        return false
+    }
+    eq_ignore_case(origin_hdr, expected_origin)
+}
+
+pub fn is_valid_header_name(name: str) -> bool {
+    if name.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        if !is_tchar(name.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn is_valid_header_value(value: str) -> bool {
+    let i: u64 = 0
+    while i < value.len() {
+        if is_bad_ctl(value.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn is_safe_static_path(req_path: str) -> bool {
+    if contains_nul(req_path) {
+        return false
+    }
+    match find_opt(req_path, "..") {
+        .Some(_) => return false,
+        .None => {}
+    }
+    match find_opt(req_path, "\\") {
+        .Some(_) => return false,
+        .None => {}
+    }
+    true
+}
+
+pub fn safe_static_rel_path(req_path: str) -> Option<str> {
+    if !is_safe_static_path(req_path) {
+        return .None
+    }
+    let start: u64 = 0
+    while start < req_path.len() && req_path.byte(start) == 47 {
+        start = start + 1
+    }
+    if start == req_path.len() {
+        .Some("index.html")
+    } else {
+        .Some(str_slice(req_path, start, req_path.len()))
+    }
+}
+
+pub fn is_path_within_root(root_real: str, resolved: str) -> bool {
+    if !resolved.starts_with(root_real) {
+        return false
+    }
+    let root_len: u64 = root_real.len()
+    if resolved.len() == root_len {
+        return true
+    }
+    resolved.byte(root_len) == 47
+}
+
+// ---------- Header, query, and cookie lookup ----------
+
+pub fn header(req: Request, name: str) -> Option<str> {
+    let i: u64 = 0
+    while i < req.headers.len() {
+        if eq_ignore_case(req.headers[i].name, name) {
+            return .Some(req.headers[i].value.clone())
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn connection_has_token(req: Request, token: str) -> bool {
+    let i: u64 = 0
+    while i < req.headers.len() {
+        if eq_ignore_case(req.headers[i].name, "Connection") {
+            let parts: [str] = req.headers[i].value.split(",")
+            let j: u64 = 0
+            while j < parts.len() {
+                if eq_ignore_case(trim_ows(parts[j]), token) {
+                    return true
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn query_param(req: Request, key: str) -> Option<str> {
+    if key.len() == 0 || req.query.len() == 0 {
+        return .None
+    }
+    let pairs: [str] = req.query.split("&")
+    let i: u64 = 0
+    while i < pairs.len() {
+        let seg: str = pairs[i]
+        match find_opt(seg, "=") {
+            .Some(eq_pos) => {
+                let k: str = str_slice(seg, 0, eq_pos)
+                if k == key {
+                    let vb = std.bytes.Bytes.with_capacity(seg.len() - eq_pos - 1)
+                    let j: u64 = eq_pos + 1
+                    while j < seg.len() {
+                        let b: u8 = seg.byte(j)
+                        if b == 43 {
+                            vb.push_byte(32)
+                        } else {
+                            vb.push_byte(b)
+                        }
+                        j = j + 1
+                    }
+                    return percent_decode(vb.into_str_lossy())
+                }
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+    .None
+}
+
+pub fn cookie(req: Request, name: str) -> Option<str> {
+    if name.len() == 0 {
+        return .None
+    }
+    let hdr: str = match header(req, "Cookie") {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let pairs: [str] = hdr.split(";")
+    let i: u64 = 0
+    while i < pairs.len() {
+        let seg: str = trim_ows(pairs[i])
+        match find_opt(seg, "=") {
+            .Some(eq_pos) => {
+                let k: str = trim_ows(str_slice(seg, 0, eq_pos))
+                if k == name {
+                    let v: str = trim_ows(str_slice(seg, eq_pos + 1, seg.len()))
+                    return .Some(v)
+                }
+            }
+            .None => {}
+        }
+        i = i + 1
+    }
+    .None
+}
+
+// ---------- Request head parser ----------
+
+fn is_valid_method(method: str) -> bool {
+    if method.len() == 0 || method.len() > TAILHTTP_MAX_METHOD_LEN {
+        return false
+    }
+    let i: u64 = 0
+    while i < method.len() {
+        if !is_upper(method.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn is_valid_target(target: str) -> bool {
+    if target.len() == 0 || target.len() > TAILHTTP_MAX_RAW_TARGET_LEN || target.byte(0) != 47 {
+        return false
+    }
+    let i: u64 = 0
+    while i < target.len() {
+        let b: u8 = target.byte(i)
+        if b < 32 || b == 127 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn parse_request_head(raw: str, peer_ip: str, peer_port: u16) -> Result<Request, ParseError> {
+    if raw.len() == 0 {
+        return .Err(.Eof)
+    }
+
+    let lines: [str] = raw.lines()
+    if lines.len() == 0 {
+        return .Err(.Eof)
+    }
+
+    let req_line: str = strip_trailing_cr(lines[0])
+    if contains_nul(req_line) {
+        return .Err(.BadRequest)
+    }
+    if req_line.len() > TAILHTTP_MAX_LINE_BYTES {
+        return .Err(.HeaderTooLarge)
+    }
+
+    let sp1: u64 = match find_opt(req_line, " ") {
+        .Some(pos) => pos,
+        .None => return .Err(.BadRequest),
+    }
+    if sp1 == 0 {
+        return .Err(.BadRequest)
+    }
+    let method: str = str_slice(req_line, 0, sp1)
+    let rest: str = str_slice(req_line, sp1 + 1, req_line.len())
+
+    let sp2: u64 = match find_opt(rest, " ") {
+        .Some(pos) => pos,
+        .None => return .Err(.BadRequest),
+    }
+    if sp2 == 0 {
+        return .Err(.BadRequest)
+    }
+    let raw_target: str = str_slice(rest, 0, sp2)
+    let version: str = str_slice(rest, sp2 + 1, rest.len())
+
+    let is_http11: bool = version == "HTTP/1.1"
+    if !is_http11 && version != "HTTP/1.0" {
+        return .Err(.BadRequest)
+    }
+    if !is_valid_method(method) || !is_valid_target(raw_target) {
+        return .Err(.BadRequest)
+    }
+
+    let path_enc: str = ""
+    let query: str = ""
+    match find_opt(raw_target, "?") {
+        .Some(qpos) => {
+            path_enc = str_slice(raw_target, 0, qpos)
+            query = str_slice(raw_target, qpos + 1, raw_target.len())
+            if query.len() > TAILHTTP_MAX_QUERY_LEN {
+                return .Err(.BadRequest)
+            }
+        }
+        .None => {
+            path_enc = raw_target.clone()
+        }
+    }
+
+    let path: str = match percent_decode(path_enc) {
+        .Some(p) => p,
+        .None => return .Err(.BadRequest),
+    }
+    if path.len() > TAILHTTP_MAX_PATH_LEN {
+        return .Err(.BadRequest)
+    }
+
+    let headers: Vec<Header> = Vec.new()
+    let total_hdr: u64 = 0
+    let idx: u64 = 1
+    while idx < lines.len() {
+        let line: str = strip_trailing_cr(lines[idx])
+        if contains_nul(line) {
+            return .Err(.BadRequest)
+        }
+        if line.len() == 0 {
+            break
+        }
+        if line.len() > TAILHTTP_MAX_LINE_BYTES {
+            return .Err(.HeaderTooLarge)
+        }
+        total_hdr = total_hdr + line.len() + 2
+        if total_hdr > TAILHTTP_MAX_HEADER_BYTES {
+            return .Err(.HeaderTooLarge)
+        }
+        let colon: u64 = match find_opt(line, ":") {
+            .Some(pos) => pos,
+            .None => return .Err(.BadRequest),
+        }
+        if colon == 0 {
+            return .Err(.BadRequest)
+        }
+        let hname: str = str_slice(line, 0, colon)
+        if !is_valid_header_name(hname) {
+            return .Err(.BadRequest)
+        }
+        let hval: str = trim_ows(str_slice(line, colon + 1, line.len()))
+        if !is_valid_header_value(hval) {
+            return .Err(.BadRequest)
+        }
+        if headers.len() >= TAILHTTP_MAX_HEADERS {
+            return .Err(.HeaderTooLarge)
+        }
+        headers.push(Header { name: hname, value: hval })
+        idx = idx + 1
+    }
+
+    let content_length: i64 = -1
+    let seen_cl: bool = false
+    let chunked: bool = false
+    let seen_te: bool = false
+    let hi: u64 = 0
+    while hi < headers.len() {
+        let h: Header = headers[hi]
+        if eq_ignore_case(h.name, "Content-Length") {
+            let v: i64 = match parse_non_neg_i64(h.value) {
+                .Some(n) => n,
+                .None => return .Err(.BadRequest),
+            }
+            if seen_cl && content_length != v {
+                return .Err(.BadRequest)
+            }
+            content_length = v
+            seen_cl = true
+        } else if eq_ignore_case(h.name, "Transfer-Encoding") {
+            if seen_te || !eq_ignore_case(h.value, "chunked") {
+                return .Err(.BadRequest)
+            }
+            chunked = true
+            seen_te = true
+        }
+        hi = hi + 1
+    }
+    if chunked && seen_cl {
+        return .Err(.BadRequest)
+    }
+
+    let is_head: bool = method == "HEAD"
+    let req: Request = Request {
+        method: method,
+        raw_target: raw_target,
+        path: path,
+        query: query,
+        version: version,
+        peer_ip: peer_ip.clone(),
+        peer_port: peer_port,
+        headers: headers,
+        content_length: content_length,
+        chunked: chunked,
+        keep_alive: false,
+        is_head: is_head,
+    }
+
+    let wants_close: bool = connection_has_token(req, "close")
+    let wants_keep: bool = connection_has_token(req, "keep-alive")
+    let keep: bool = if wants_close {
+        false
+    } else if is_http11 {
+        true
+    } else {
+        wants_keep
+    }
+    req.keep_alive = keep
+    .Ok(req)
+}
+
+// ---------- Response formatting & MIME ----------
+
+pub fn status_text(status: i64) -> str {
+    if status == 100 { "Continue" }
+    else if status == 103 { "Early Hints" }
+    else if status == 200 { "OK" }
+    else if status == 201 { "Created" }
+    else if status == 204 { "No Content" }
+    else if status == 302 { "Found" }
+    else if status == 304 { "Not Modified" }
+    else if status == 400 { "Bad Request" }
+    else if status == 401 { "Unauthorized" }
+    else if status == 403 { "Forbidden" }
+    else if status == 404 { "Not Found" }
+    else if status == 405 { "Method Not Allowed" }
+    else if status == 409 { "Conflict" }
+    else if status == 411 { "Length Required" }
+    else if status == 412 { "Precondition Failed" }
+    else if status == 413 { "Payload Too Large" }
+    else if status == 422 { "Unprocessable Entity" }
+    else if status == 429 { "Too Many Requests" }
+    else if status == 431 { "Request Header Fields Too Large" }
+    else if status == 500 { "Internal Server Error" }
+    else if status == 503 { "Service Unavailable" }
+    else { "OK" }
+}
+
+pub fn mime_for_path(path: str) -> str {
+    let last_dot: i64 = -1
+    let i: u64 = 0
+    while i < path.len() {
+        if path.byte(i) == 46 {
+            last_dot = i.to_i64()
+        }
+        i = i + 1
+    }
+    if last_dot < 0 {
+        return "application/octet-stream"
+    }
+    let ext: str = str_slice(path, last_dot.to_u64(), path.len())
+    if eq_ignore_case(ext, ".html") || eq_ignore_case(ext, ".htm") { "text/html; charset=utf-8" }
+    else if eq_ignore_case(ext, ".js") || eq_ignore_case(ext, ".mjs") { "application/javascript; charset=utf-8" }
+    else if eq_ignore_case(ext, ".css") { "text/css; charset=utf-8" }
+    else if eq_ignore_case(ext, ".svg") { "image/svg+xml" }
+    else if eq_ignore_case(ext, ".png") { "image/png" }
+    else if eq_ignore_case(ext, ".ico") { "image/x-icon" }
+    else if eq_ignore_case(ext, ".json") { "application/json; charset=utf-8" }
+    else if eq_ignore_case(ext, ".webmanifest") { "application/manifest+json; charset=utf-8" }
+    else if eq_ignore_case(ext, ".woff2") { "font/woff2" }
+    else { "application/octet-stream" }
+}
+
+pub fn format_response_head(
+    status: i64,
+    content_type: str,
+    body_len: u64,
+    keep_alive: bool,
+    extra_headers: str,
+) -> str {
+    let reason: str = status_text(status)
+    if status >= 100 && status < 200 {
+        return "HTTP/1.1 $status $reason\r\n$extra_headers\r\n"
+    }
+    let effective_keep: bool = keep_alive && status < 400
+    let conn_val: str = if effective_keep { "keep-alive" } else { "close" }
+    let ct: str = if content_type.len() > 0 { content_type } else { "application/octet-stream" }
+    let out: str = "HTTP/1.1 $status $reason\r\nContent-Type: $ct\r\n"
+    if status != 204 {
+        out.push("Content-Length: $body_len\r\n")
+    }
+    out.push("X-Content-Type-Options: nosniff\r\nConnection: $conn_val\r\n$extra_headers\r\n")
+    out
+}
+
+@derive(Copy)
+pub struct ResponseOptions {
+    pub keep_alive: bool,
+    pub is_head: bool,
+}
+
+pub fn format_response(
+    status: i64,
+    content_type: str,
+    body: str,
+    options: ResponseOptions,
+    extra_headers: str,
+) -> str {
+    let head: str = format_response_head(status, content_type, body.len(), options.keep_alive, extra_headers)
+    if options.is_head || status == 204 || status == 304 || (status >= 100 && status < 200) {
+        return head
+    }
+    head.push(body)
+    head
+}
+
+pub fn format_json_response(
+    status: i64,
+    json: str,
+    options: ResponseOptions,
+    extra_headers: str,
+) -> str {
+    let combined: str = "Cache-Control: no-store\r\n$extra_headers"
+    let payload: str = if json.len() > 0 { json } else { "{}" }
+    format_response(status, "application/json; charset=utf-8", payload, options, combined)
+}
+
+pub fn format_error_response(
+    status: i64,
+    message: str,
+    code: str,
+    auth_required: bool,
+) -> str {
+    let msg: str = if message.len() > 0 { json_escape(message) } else { "Error" }
+    let body: str = "{\"error\":\"$msg\""
+    if code.len() > 0 {
+        let esc_code: str = json_escape(code)
+        body.push(",\"code\":\"$esc_code\"")
+    }
+    if auth_required {
+        body.push(",\"authRequired\":true")
+    }
+    body.push("}")
+    format_json_response(status, body, ResponseOptions { keep_alive: false, is_head: false }, "")
+}

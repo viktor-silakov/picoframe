@@ -1,0 +1,2651 @@
+// Standalone macOS PicoFrame host CLI & live HTTP/WebRTC server.
+namespace picoframe_host
+
+priv const HOST_VERSION: str = "0.1.0"
+priv const DEFAULT_BIND_IP: str = "127.0.0.1"
+priv const DEFAULT_HTTP_PORT: u16 = 17581u16
+priv const DEFAULT_TAILSCALE_PORT: u16 = 7443u16
+priv const DEFAULT_DIRECT_PORT: u16 = 7444u16
+priv const DEFAULT_BROADCAST_IP: str = "255.255.255.255"
+priv const DEFAULT_BITRATE_KBPS: u32 = 8000u32
+priv const CLIPBOARD_POLL_TICKS: u64 = 62u64
+priv const MDNS_ANNOUNCE_TICKS: u64 = 3750u64
+priv const LAUNCH_AGENT_LABEL: str = "com.picoframe.host"
+
+pub struct CliArgs {
+    pub cmd: str,
+    pub bind_ip: str,
+    pub port: u16,
+    pub direct: bool,
+    pub direct_port: u16,
+    pub tailscale: bool,
+    pub web_dir: str,
+    pub token: str,
+    pub mac_addr: str,
+    pub broadcast_ip: str,
+    pub qr_text: str,
+    pub max_requests: u64,
+}
+
+pub linear struct ActiveSession {
+    pub id: str,
+    pub rtc: RtcSession,
+    pub capture_handle: i64,
+    pub display_id: u32,
+    pub disp_w: f64,
+    pub disp_h: f64,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub audio_enabled: bool,
+    pub hevc: bool,
+    pub show_cursor: bool,
+    pub cursor_embedded_sent: bool,
+    pub last_cursor_shape: str,
+    pub video_rtp_ts: u32,
+    pub audio_rtp_ts: u32,
+    pub first_video_pts_us: i64,
+    pub first_audio_pts_us: i64,
+}
+
+pub linear struct HostState {
+    pub sessions: Vec<ActiveSession>,
+    pub next_session_num: u64,
+    pub web_dir: str,
+    pub direct_enabled: bool,
+    pub direct_port: u16,
+    pub direct_token: str,
+    pub advertised_ip: str,
+    pub tailscale_url: str,
+    pub last_clipboard: str,
+    pub tick_count: u64,
+    pub power_asserted: bool,
+    pub download_tokens: Map<str, str>,
+    pub virtual_displays: Vec<u32>,
+    pub settings_path: str,
+    pub downloads_dir: str,
+    pub desktop_dir: str,
+    pub direct_listening: bool,
+}
+
+priv fn default_cli_args() -> CliArgs {
+    CliArgs {
+        cmd: "start",
+        bind_ip: DEFAULT_BIND_IP,
+        port: DEFAULT_HTTP_PORT,
+        direct: false,
+        direct_port: 0u16,
+        tailscale: false,
+        web_dir: "",
+        token: "",
+        mac_addr: "",
+        broadcast_ip: "",
+        qr_text: "",
+        max_requests: 0u64,
+    }
+}
+
+priv fn parse_u16_str(s: str) -> Option<u16> {
+    let parsed: Option<u64> = try std.num.parse_u64(s)
+    match parsed {
+        .Some(v) => {
+            if v <= 65535u64 {
+                .Some(v.to_u16())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_u64_str(s: str) -> Option<u64> {
+    try std.num.parse_u64(s)
+}
+
+priv fn str_slice_range(s: str, start: u64, end: u64) -> str {
+    if end <= start || start >= s.len() {
+        return ""
+    }
+    let lim: u64 = if end > s.len() { s.len() } else { end }
+    let out = std.bytes.Bytes.with_capacity(lim - start)
+    let i: u64 = start
+    while i < lim {
+        out.push_byte(s.byte(i))
+        i = i + 1u64
+    }
+    out.into_str_lossy()
+}
+
+pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
+    let out = default_cli_args()
+    let n: u64 = args.len()
+    if n == 0u64 {
+        return out
+    }
+
+    let first: str = args[0]
+    if first == "--version" || first == "-v" {
+        out.cmd = "version"
+        return out
+    }
+    if first == "--help" || first == "-h" || first == "help" {
+        out.cmd = "help"
+        return out
+    }
+    if first == "status" || first == "url" || first == "displays" || first == "install-service" || first == "uninstall-service" {
+        out.cmd = first.clone()
+        return out
+    }
+    if first == "qr" {
+        out.cmd = "qr"
+        if n > 1u64 {
+            out.qr_text = args[1].clone()
+        }
+        return out
+    }
+    if first == "wake" {
+        out.cmd = "wake"
+        if n > 1u64 {
+            out.mac_addr = args[1].clone()
+        }
+        if n > 2u64 {
+            out.broadcast_ip = args[2].clone()
+        }
+        return out
+    }
+
+    let i: u64 = if first == "start" { 1u64 } else { 0u64 }
+    while i < n {
+        let arg: str = args[i]
+        if arg == "--version" || arg == "-v" {
+            out.cmd = "version"
+            return out
+        } else if arg == "--help" || arg == "-h" {
+            out.cmd = "help"
+            return out
+        } else if arg == "--bind" && i + 1u64 < n {
+            out.bind_ip = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        } else if arg.starts_with("--bind=") {
+            out.bind_ip = str_slice_range(arg, 7u64, arg.len())
+            i = i + 1u64
+            continue
+        } else if arg == "--port" && i + 1u64 < n {
+            match parse_u16_str(args[i + 1u64]) {
+                .Some(p) => { out.port = p }
+                .None => {}
+            }
+            i = i + 2u64
+            continue
+        } else if arg.starts_with("--port=") {
+            match parse_u16_str(str_slice_range(arg, 7u64, arg.len())) {
+                .Some(p) => { out.port = p }
+                .None => {}
+            }
+            i = i + 1u64
+            continue
+        } else if arg == "--direct" {
+            out.direct = true
+            i = i + 1u64
+            continue
+        } else if arg == "--direct-port" && i + 1u64 < n {
+            match parse_u16_str(args[i + 1u64]) {
+                .Some(p) => { out.direct_port = p }
+                .None => {}
+            }
+            i = i + 2u64
+            continue
+        } else if arg.starts_with("--direct-port=") {
+            match parse_u16_str(str_slice_range(arg, 14u64, arg.len())) {
+                .Some(p) => { out.direct_port = p }
+                .None => {}
+            }
+            i = i + 1u64
+            continue
+        } else if arg == "--tailscale" {
+            out.tailscale = true
+            i = i + 1u64
+            continue
+        } else if arg == "--web-dir" && i + 1u64 < n {
+            out.web_dir = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        } else if arg.starts_with("--web-dir=") {
+            out.web_dir = str_slice_range(arg, 10u64, arg.len())
+            i = i + 1u64
+            continue
+        } else if arg == "--token" && i + 1u64 < n {
+            out.token = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        } else if arg.starts_with("--token=") {
+            out.token = str_slice_range(arg, 8u64, arg.len())
+            i = i + 1u64
+            continue
+        } else if arg == "--max-requests" && i + 1u64 < n {
+            match parse_u64_str(args[i + 1u64]) {
+                .Some(m) => { out.max_requests = m }
+                .None => {}
+            }
+            i = i + 2u64
+            continue
+        } else if arg.starts_with("--max-requests=") {
+            match parse_u64_str(str_slice_range(arg, 15u64, arg.len())) {
+                .Some(m) => { out.max_requests = m }
+                .None => {}
+            }
+            i = i + 1u64
+            continue
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+// ---------- HostState lifecycle & helpers ----------
+
+pub fn host_state_new(
+    web_dir: str,
+    direct_enabled: bool,
+    direct_port: u16,
+    direct_token: str,
+    advertised_ip: str,
+    tailscale_url: str,
+    settings_path: str,
+    downloads_dir: str,
+    desktop_dir: str,
+) -> HostState {
+    HostState {
+        sessions: Vec.new_linear<ActiveSession>(),
+        next_session_num: 1u64,
+        web_dir: web_dir.clone(),
+        direct_enabled: direct_enabled,
+        direct_port: if direct_port > 0u16 { direct_port } else { DEFAULT_DIRECT_PORT },
+        direct_token: direct_token.clone(),
+        advertised_ip: advertised_ip.clone(),
+        tailscale_url: tailscale_url.clone(),
+        last_clipboard: "",
+        tick_count: 0u64,
+        power_asserted: false,
+        download_tokens: Map.new<str, str>(),
+        virtual_displays: Vec.new<u32>(),
+        settings_path: settings_path.clone(),
+        downloads_dir: downloads_dir.clone(),
+        desktop_dir: desktop_dir.clone(),
+        direct_listening: false,
+    }
+}
+
+pub fn close_active_session(move sess: ActiveSession) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
+    let ActiveSession { rtc, capture_handle, .. } = move sess
+    if capture_handle > 0i64 {
+        tr_macos.capture_stop(capture_handle)
+    }
+    rtc_session_close(move rtc)
+}
+
+pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
+    let HostState { sessions, power_asserted, .. } = move state
+    Vec.drain_with(move sessions) { move s => close_active_session(move s) }
+    if power_asserted {
+        let _ = try tr_macos.power_prevent_sleep(false)
+    }
+}
+
+priv fn clear_all_sessions(mut state: HostState) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
+    let old: Vec<ActiveSession> = std.mem.replace(mut state.sessions, Vec.new_linear<ActiveSession>())
+    Vec.drain_with(move old) { move s => close_active_session(move s) }
+    if state.power_asserted {
+        let _ = try tr_macos.power_prevent_sleep(false)
+        state.power_asserted = false
+    }
+}
+
+priv fn find_session_index(sessions: Vec<ActiveSession>, id: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < sessions.len_linear() {
+        if sessions[i].id == id {
+            return .Some(i)
+        }
+        i = i + 1u64
+    }
+    .None
+}
+
+priv fn is_virtual_display(virtual_displays: [u32], display_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < virtual_displays.len() {
+        if virtual_displays[i] == display_id {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn remove_virtual_display_id(mut virtual_displays: Vec<u32>, display_id: u32) {
+    let next: Vec<u32> = Vec.new()
+    let i: u64 = 0u64
+    while i < virtual_displays.len() {
+        if virtual_displays[i] != display_id {
+            next.push(virtual_displays[i])
+        }
+        i = i + 1u64
+    }
+    virtual_displays = next
+}
+
+// ---------- JSON builders ----------
+
+priv fn write_display_row(
+    mut jb: tr_json.JsonBuilder,
+    d: tr_macos.MacDisplay,
+    idx: u64,
+    is_virtual: bool,
+) {
+    let idx_num: u64 = idx + 1u64
+    let disp_id: str = "${d.id}"
+    let disp_name: str = if is_virtual {
+        "Virtual Display"
+    } else if d.is_primary {
+        "Primary Display"
+    } else {
+        "Display $idx_num"
+    }
+    let pixel_w: u64 = (d.width.to_u64() * d.scale_x100.to_u64()) / 100u64
+    let pixel_h: u64 = (d.height.to_u64() * d.scale_x100.to_u64()) / 100u64
+    let scale: f64 = d.scale_x100.to_f64() / 100.0
+    jb.obj_begin()
+    jb.kv_str("id", disp_id)
+    jb.kv_str("name", disp_name)
+    jb.kv_uint("width", d.width.to_u64())
+    jb.kv_uint("height", d.height.to_u64())
+    jb.kv_uint("pixelWidth", pixel_w)
+    jb.kv_uint("pixelHeight", pixel_h)
+    jb.kv_double("scale", scale)
+    jb.kv_uint("refreshRate", d.hz.to_u64())
+    jb.kv_bool("primary", d.is_primary)
+    jb.kv_bool("isVirtual", is_virtual)
+    jb.obj_end()
+}
+
+priv fn write_displays_array(
+    mut jb: tr_json.JsonBuilder,
+    displays: [tr_macos.MacDisplay],
+    virtual_displays: [u32],
+) {
+    jb.kv_arr_begin("displays")
+    let i: u64 = 0u64
+    while i < displays.len() {
+        let d: tr_macos.MacDisplay = displays[i]
+        write_display_row(mut jb, d, i, is_virtual_display(virtual_displays, d.id))
+        i = i + 1u64
+    }
+    jb.arr_end()
+}
+
+priv fn take_json_or_empty(move jb: tr_json.JsonBuilder) -> str {
+    match (try jb.take()) {
+        .Ok(s) => s,
+        .Err(_) => "{}",
+    }
+}
+
+pub fn build_status_json(
+    displays: [tr_macos.MacDisplay],
+    screen_recording: bool,
+    accessibility: bool,
+    active_sessions: u64,
+) -> str {
+    let empty_v: [u32; 0] = []
+    let jb = tr_json.JsonBuilder.with_capacity(512u64)
+    jb.obj_begin()
+    jb.kv_str("name", "PicoFrame Mac")
+    jb.kv_str("platform", "macos")
+    jb.kv_bool("sameDevice", false)
+    jb.kv_bool("screenRecording", screen_recording)
+    jb.kv_bool("accessibility", accessibility)
+    jb.kv_uint("connections", active_sessions)
+    jb.kv_arr_begin("sessions")
+    jb.arr_end()
+    write_displays_array(mut jb, displays, empty_v)
+    jb.kv_arr_begin("codecs")
+    jb.put_str("h264")
+    jb.put_str("hevc")
+    jb.arr_end()
+    jb.kv_bool("localSettings", false)
+    jb.obj_end()
+    take_json_or_empty(move jb)
+}
+
+priv fn build_state_status_json(
+    state: HostState,
+    displays: [tr_macos.MacDisplay],
+    screen_recording: bool,
+    accessibility: bool,
+    is_direct: bool,
+) -> str {
+    let jb = tr_json.JsonBuilder.with_capacity(768u64)
+    jb.obj_begin()
+    jb.kv_str("name", "PicoFrame Mac")
+    jb.kv_str("platform", "macos")
+    if state.tailscale_url.len() > 0u64 {
+        jb.kv_str("url", state.tailscale_url)
+    }
+    jb.kv_bool("sameDevice", false)
+    jb.kv_bool("screenRecording", screen_recording)
+    jb.kv_bool("accessibility", accessibility)
+    jb.kv_uint("connections", state.sessions.len_linear())
+    jb.kv_arr_begin("sessions")
+    let si: u64 = 0u64
+    while si < state.sessions.len_linear() {
+        let st: RtcSessionStats = rtc_session_stats(state.sessions[si].rtc)
+        jb.obj_begin()
+        jb.kv_str("id", state.sessions[si].id)
+        jb.kv_uint("displayId", state.sessions[si].display_id.to_u64())
+        jb.kv_uint("fps", state.sessions[si].fps.to_u64())
+        jb.kv_uint("bitrateKbps", state.sessions[si].bitrate_kbps.to_u64())
+        jb.kv_bool("audio", state.sessions[si].audio_enabled)
+        jb.kv_str("codec", if state.sessions[si].hevc { "hevc" } else { "h264" })
+        jb.kv_bool("dtlsEstablished", st.dtls_established)
+        jb.kv_bool("iceNominated", st.ice_nominated)
+        jb.obj_end()
+        si = si + 1u64
+    }
+    jb.arr_end()
+    write_displays_array(mut jb, displays, state.virtual_displays.view_of())
+    jb.kv_arr_begin("codecs")
+    jb.put_str("h264")
+    jb.put_str("hevc")
+    jb.arr_end()
+    jb.kv_bool("localSettings", !is_direct)
+    jb.kv_obj_begin("direct")
+    jb.kv_bool("enabled", state.direct_enabled)
+    jb.kv_bool("listening", state.direct_listening)
+    jb.kv_uint("port", state.direct_port.to_u64())
+    if !is_direct && state.direct_token.len() > 0u64 {
+        jb.kv_str("token", state.direct_token)
+        if state.advertised_ip.len() > 0u64 {
+            jb.kv_arr_begin("urls")
+            jb.put_str("http://${state.advertised_ip}:${state.direct_port}/T/${state.direct_token}")
+            jb.arr_end()
+        }
+    }
+    jb.obj_end()
+    jb.obj_end()
+    take_json_or_empty(move jb)
+}
+
+pub fn build_device_json(displays: [tr_macos.MacDisplay]) -> str {
+    let empty_v: [u32; 0] = []
+    let jb = tr_json.JsonBuilder.with_capacity(384u64)
+    jb.obj_begin()
+    jb.kv_str("service", "tailremote")
+    jb.kv_str("name", "PicoFrame Mac")
+    jb.kv_str("platform", "macos")
+    jb.kv_str("deviceType", "desktop")
+    jb.kv_bool("viewing", false)
+    write_displays_array(mut jb, displays, empty_v)
+    jb.obj_end()
+    take_json_or_empty(move jb)
+}
+
+priv fn build_state_device_json(state: HostState, displays: [tr_macos.MacDisplay]) -> str {
+    let jb = tr_json.JsonBuilder.with_capacity(384u64)
+    jb.obj_begin()
+    jb.kv_str("service", "tailremote")
+    jb.kv_str("name", "PicoFrame Mac")
+    jb.kv_str("platform", "macos")
+    jb.kv_str("deviceType", "desktop")
+    jb.kv_bool("viewing", state.sessions.len_linear() > 0u64)
+    write_displays_array(mut jb, displays, state.virtual_displays.view_of())
+    jb.obj_end()
+    take_json_or_empty(move jb)
+}
+
+// ---------- Binary DataChannel input decoding ----------
+
+priv fn read_u16_le(b: [u8], off: u64) -> u16 {
+    b[off].to_u16() | (b[off + 1u64].to_u16() << 8)
+}
+
+priv fn read_u32_le(b: [u8], off: u64) -> u32 {
+    b[off].to_u32()
+        | (b[off + 1u64].to_u32() << 8)
+        | (b[off + 2u64].to_u32() << 16)
+        | (b[off + 3u64].to_u32() << 24)
+}
+
+priv fn decode_f32_bits_finite(bits: u32) -> Option<f64> {
+    let sign: bool = (bits >> 31) != 0u32
+    let exp_raw: i64 = ((bits >> 23) & 0xFFu32).to_i64()
+    let frac: u64 = (bits & 0x7FFFFFu32).to_u64()
+    if exp_raw == 255i64 {
+        return .None
+    }
+    if exp_raw == 0i64 && frac == 0u64 {
+        return .Some(0.0)
+    }
+    let mant: f64 = if exp_raw == 0i64 {
+        frac.to_f64() / 8388608.0
+    } else {
+        1.0 + (frac.to_f64() / 8388608.0)
+    }
+    let exp: i64 = if exp_raw == 0i64 { -126i64 } else { exp_raw - 127i64 }
+    let val: f64 = mant
+    if exp > 0i64 {
+        let k: i64 = 0i64
+        while k < exp {
+            val = val * 2.0
+            k = k + 1i64
+        }
+    } else if exp < 0i64 {
+        let k: i64 = 0i64
+        let steps: i64 = -exp
+        while k < steps {
+            val = val / 2.0
+            k = k + 1i64
+        }
+    }
+    if sign { .Some(-val) } else { .Some(val) }
+}
+
+priv fn scale_coord(raw: u16, span: f64) -> f64 {
+    let norm: f64 = raw.to_f64() / 65535.0
+    let clamped: f64 = if norm < 0.0 { 0.0 } else if norm > 1.0 { 1.0 } else { norm }
+    let max_pos: f64 = if span > 1.0 { span - 1.0 } else { span }
+    clamped * max_pos
+}
+
+priv fn mod_bits_to_cg_flags(mods: u8) -> u64 {
+    let flags: u64 = 0u64
+    if (mods & 1u8) != 0u8 { flags = flags | 0x00020000u64 } // Shift
+    if (mods & 2u8) != 0u8 { flags = flags | 0x00040000u64 } // Control
+    if (mods & 4u8) != 0u8 { flags = flags | 0x00080000u64 } // Alternate (Option)
+    if (mods & 8u8) != 0u8 { flags = flags | 0x00100000u64 } // Command
+    if (mods & 16u8) != 0u8 { flags = flags | 0x00010000u64 } // AlphaShift (CapsLock)
+    flags
+}
+
+priv fn dom_code_to_macos_keycode(code: str) -> Option<u16> {
+    if code == "KeyA" { return .Some(0x00u16) }
+    if code == "KeyS" { return .Some(0x01u16) }
+    if code == "KeyD" { return .Some(0x02u16) }
+    if code == "KeyF" { return .Some(0x03u16) }
+    if code == "KeyH" { return .Some(0x04u16) }
+    if code == "KeyG" { return .Some(0x05u16) }
+    if code == "KeyZ" { return .Some(0x06u16) }
+    if code == "KeyX" { return .Some(0x07u16) }
+    if code == "KeyC" { return .Some(0x08u16) }
+    if code == "KeyV" { return .Some(0x09u16) }
+    if code == "IntlBackslash" { return .Some(0x0Au16) }
+    if code == "KeyB" { return .Some(0x0Bu16) }
+    if code == "KeyQ" { return .Some(0x0Cu16) }
+    if code == "KeyW" { return .Some(0x0Du16) }
+    if code == "KeyE" { return .Some(0x0Eu16) }
+    if code == "KeyR" { return .Some(0x0Fu16) }
+    if code == "KeyY" { return .Some(0x10u16) }
+    if code == "KeyT" { return .Some(0x11u16) }
+    if code == "Digit1" { return .Some(0x12u16) }
+    if code == "Digit2" { return .Some(0x13u16) }
+    if code == "Digit3" { return .Some(0x14u16) }
+    if code == "Digit4" { return .Some(0x15u16) }
+    if code == "Digit6" { return .Some(0x16u16) }
+    if code == "Digit5" { return .Some(0x17u16) }
+    if code == "Equal" { return .Some(0x18u16) }
+    if code == "Digit9" { return .Some(0x19u16) }
+    if code == "Digit7" { return .Some(0x1Au16) }
+    if code == "Minus" { return .Some(0x1Bu16) }
+    if code == "Digit8" { return .Some(0x1Cu16) }
+    if code == "Digit0" { return .Some(0x1Du16) }
+    if code == "BracketRight" { return .Some(0x1Eu16) }
+    if code == "KeyO" { return .Some(0x1Fu16) }
+    if code == "KeyU" { return .Some(0x20u16) }
+    if code == "BracketLeft" { return .Some(0x21u16) }
+    if code == "KeyI" { return .Some(0x22u16) }
+    if code == "KeyP" { return .Some(0x23u16) }
+    if code == "Enter" { return .Some(0x24u16) }
+    if code == "KeyL" { return .Some(0x25u16) }
+    if code == "KeyJ" { return .Some(0x26u16) }
+    if code == "Quote" { return .Some(0x27u16) }
+    if code == "KeyK" { return .Some(0x28u16) }
+    if code == "Semicolon" { return .Some(0x29u16) }
+    if code == "Backslash" || code == "IntlHash" { return .Some(0x2Au16) }
+    if code == "Comma" { return .Some(0x2Bu16) }
+    if code == "Slash" { return .Some(0x2Cu16) }
+    if code == "KeyN" { return .Some(0x2Du16) }
+    if code == "KeyM" { return .Some(0x2Eu16) }
+    if code == "Period" { return .Some(0x2Fu16) }
+    if code == "Tab" { return .Some(0x30u16) }
+    if code == "Space" { return .Some(0x31u16) }
+    if code == "Backquote" { return .Some(0x32u16) }
+    if code == "Backspace" { return .Some(0x33u16) }
+    if code == "Escape" { return .Some(0x35u16) }
+    if code == "MetaRight" { return .Some(0x36u16) }
+    if code == "MetaLeft" { return .Some(0x37u16) }
+    if code == "ShiftLeft" { return .Some(0x38u16) }
+    if code == "CapsLock" { return .Some(0x39u16) }
+    if code == "AltLeft" { return .Some(0x3Au16) }
+    if code == "ControlLeft" { return .Some(0x3Bu16) }
+    if code == "ShiftRight" { return .Some(0x3Cu16) }
+    if code == "AltRight" { return .Some(0x3Du16) }
+    if code == "ControlRight" { return .Some(0x3Eu16) }
+    if code == "Fn" { return .Some(0x3Fu16) }
+    if code == "F17" { return .Some(0x40u16) }
+    if code == "NumpadDecimal" { return .Some(0x41u16) }
+    if code == "NumpadMultiply" { return .Some(0x43u16) }
+    if code == "NumpadAdd" { return .Some(0x45u16) }
+    if code == "NumLock" { return .Some(0x47u16) }
+    if code == "AudioVolumeUp" { return .Some(0x48u16) }
+    if code == "AudioVolumeDown" { return .Some(0x49u16) }
+    if code == "AudioVolumeMute" { return .Some(0x4Au16) }
+    if code == "NumpadDivide" { return .Some(0x4Bu16) }
+    if code == "NumpadEnter" { return .Some(0x4Cu16) }
+    if code == "NumpadSubtract" { return .Some(0x4Eu16) }
+    if code == "F18" { return .Some(0x4Fu16) }
+    if code == "F19" { return .Some(0x50u16) }
+    if code == "NumpadEqual" { return .Some(0x51u16) }
+    if code == "Numpad0" { return .Some(0x52u16) }
+    if code == "Numpad1" { return .Some(0x53u16) }
+    if code == "Numpad2" { return .Some(0x54u16) }
+    if code == "Numpad3" { return .Some(0x55u16) }
+    if code == "Numpad4" { return .Some(0x56u16) }
+    if code == "Numpad5" { return .Some(0x57u16) }
+    if code == "Numpad6" { return .Some(0x58u16) }
+    if code == "Numpad7" { return .Some(0x59u16) }
+    if code == "F20" { return .Some(0x5Au16) }
+    if code == "Numpad8" { return .Some(0x5Bu16) }
+    if code == "Numpad9" { return .Some(0x5Cu16) }
+    if code == "IntlYen" { return .Some(0x5Du16) }
+    if code == "IntlRo" { return .Some(0x5Eu16) }
+    if code == "NumpadComma" { return .Some(0x5Fu16) }
+    if code == "F5" { return .Some(0x60u16) }
+    if code == "F6" { return .Some(0x61u16) }
+    if code == "F7" { return .Some(0x62u16) }
+    if code == "F3" { return .Some(0x63u16) }
+    if code == "F8" { return .Some(0x64u16) }
+    if code == "F9" { return .Some(0x65u16) }
+    if code == "Lang2" || code == "NonConvert" { return .Some(0x66u16) }
+    if code == "F11" { return .Some(0x67u16) }
+    if code == "Lang1" || code == "KanaMode" || code == "Convert" { return .Some(0x68u16) }
+    if code == "F13" { return .Some(0x69u16) }
+    if code == "F16" { return .Some(0x6Au16) }
+    if code == "F14" { return .Some(0x6Bu16) }
+    if code == "F10" { return .Some(0x6Du16) }
+    if code == "ContextMenu" { return .Some(0x6Eu16) }
+    if code == "F12" { return .Some(0x6Fu16) }
+    if code == "F15" { return .Some(0x71u16) }
+    if code == "Insert" || code == "Help" { return .Some(0x72u16) }
+    if code == "Home" { return .Some(0x73u16) }
+    if code == "PageUp" { return .Some(0x74u16) }
+    if code == "Delete" { return .Some(0x75u16) }
+    if code == "F4" { return .Some(0x76u16) }
+    if code == "End" { return .Some(0x77u16) }
+    if code == "F2" { return .Some(0x78u16) }
+    if code == "PageDown" { return .Some(0x79u16) }
+    if code == "F1" { return .Some(0x7Au16) }
+    if code == "ArrowLeft" { return .Some(0x7Bu16) }
+    if code == "ArrowRight" { return .Some(0x7Cu16) }
+    if code == "ArrowDown" { return .Some(0x7Du16) }
+    if code == "ArrowUp" { return .Some(0x7Eu16) }
+    .None
+}
+
+priv fn round_f64_to_i32(v: f64) -> i32 {
+    let clamped: f64 = if v > 2147483647.0 {
+        2147483647.0
+    } else if v < -2147483648.0 {
+        -2147483648.0
+    } else {
+        v
+    }
+    if clamped >= 0.0 {
+        (clamped + 0.5).to_i64().to_i32()
+    } else {
+        (clamped - 0.5).to_i64().to_i32()
+    }
+}
+
+pub fn dispatch_binary_input(frame: [u8], disp_w: f64, disp_h: f64) -> bool needs { tr_macos.MacSys } {
+    if frame.len() == 0u64 {
+        return false
+    }
+    let tag: u8 = frame[0]
+    if tag == 0x01u8 {
+        if frame.len() != 10u64 || disp_w <= 0.0 || disp_h <= 0.0 {
+            return false
+        }
+        let x_raw: u16 = read_u16_le(frame, 2u64)
+        let y_raw: u16 = read_u16_le(frame, 4u64)
+        let _seq: u32 = read_u32_le(frame, 6u64)
+        let px: f64 = scale_coord(x_raw, disp_w)
+        let py: f64 = scale_coord(y_raw, disp_h)
+        tr_macos.mouse_move(px, py)
+        return true
+    }
+    if tag == 0x02u8 || tag == 0x03u8 {
+        if frame.len() != 11u64 || disp_w <= 0.0 || disp_h <= 0.0 {
+            return false
+        }
+        let down: bool = tag == 0x02u8
+        let dom_btn: u8 = frame[2]
+        let cg_btn: i32 = if dom_btn == 0u8 {
+            0i32
+        } else if dom_btn == 1u8 {
+            2i32
+        } else if dom_btn == 2u8 {
+            1i32
+        } else if dom_btn == 3u8 || dom_btn == 4u8 {
+            dom_btn.to_i32()
+        } else {
+            return false
+        }
+        let x_raw: u16 = read_u16_le(frame, 3u64)
+        let y_raw: u16 = read_u16_le(frame, 5u64)
+        let _seq: u32 = read_u32_le(frame, 7u64)
+        let px: f64 = scale_coord(x_raw, disp_w)
+        let py: f64 = scale_coord(y_raw, disp_h)
+        tr_macos.mouse_button(px, py, cg_btn, down)
+        return true
+    }
+    if tag == 0x04u8 {
+        if frame.len() != 15u64 {
+            return false
+        }
+        let dx_bits: u32 = read_u32_le(frame, 7u64)
+        let dy_bits: u32 = read_u32_le(frame, 11u64)
+        let dx: f64 = match decode_f32_bits_finite(dx_bits) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let dy: f64 = match decode_f32_bits_finite(dy_bits) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let flags: u8 = frame[2]
+        let is_pixel: bool = (flags & 1u8) != 0u8
+        let scale: f64 = if is_pixel { 1.0 } else { 16.0 }
+        let idx: i32 = round_f64_to_i32(-dx * scale)
+        let idy: i32 = round_f64_to_i32(-dy * scale)
+        tr_macos.mouse_wheel(idx, idy)
+        return true
+    }
+    if tag == 0x05u8 || tag == 0x06u8 {
+        if frame.len() < 4u64 {
+            return false
+        }
+        let down: bool = tag == 0x05u8
+        let mods: u8 = frame[1]
+        let code_len: u64 = frame[3].to_u64()
+        if code_len == 0u64 || frame.len() != 4u64 + code_len {
+            return false
+        }
+        let code: str = match (try std.text.from_utf8_slice(frame[4u64..frame.len()])) {
+            .Ok(s) => s,
+            .Err(_) => return false,
+        }
+        let keycode: u16 = match dom_code_to_macos_keycode(code) {
+            .Some(kc) => kc,
+            .None => return false,
+        }
+        tr_macos.key_event(keycode, down, mod_bits_to_cg_flags(mods))
+        return true
+    }
+    if tag == 0x07u8 {
+        if frame.len() < 3u64 {
+            return false
+        }
+        let text_len: u64 = read_u16_le(frame, 1u64).to_u64()
+        if text_len == 0u64 || frame.len() < 3u64 + text_len {
+            return false
+        }
+        let txt: str = match (try std.text.from_utf8_slice(frame[3u64..3u64 + text_len])) {
+            .Ok(s) => s,
+            .Err(_) => return false,
+        }
+        tr_macos.text_input(txt)
+        return true
+    }
+    if tag == 0x08u8 {
+        if frame.len() != 11u64 {
+            return false
+        }
+        let phase: u8 = frame[1]
+        if phase > 2u8 {
+            return false
+        }
+        let has_pos: bool = (frame[2] & 1u8) != 0u8
+        let x_raw: u16 = read_u16_le(frame, 3u64)
+        let y_raw: u16 = read_u16_le(frame, 5u64)
+        let amount_bits: u32 = read_u32_le(frame, 7u64)
+        let amount: f64 = match decode_f32_bits_finite(amount_bits) {
+            .Some(v) => v,
+            .None => return false,
+        }
+        let px: f64 = 0.0
+        let py: f64 = 0.0
+        if has_pos {
+            if disp_w <= 0.0 || disp_h <= 0.0 {
+                return false
+            }
+            px = scale_coord(x_raw, disp_w)
+            py = scale_coord(y_raw, disp_h)
+        } else if disp_w > 0.0 && disp_h > 0.0 {
+            px = disp_w * 0.5
+            py = disp_h * 0.5
+        }
+        tr_macos.magnify(px, py, amount)
+        return true
+    }
+    false
+}
+
+// ---------- 8ms Live Media & Control Tick ----------
+
+priv fn rtp_ts_from_pts_us(base_ts: u32, first_pts_us: i64, pts_us: i64, khz: u64) -> u32 {
+    let dt_us: u64 = if pts_us >= first_pts_us {
+        (pts_us - first_pts_us).to_u64()
+    } else {
+        0u64
+    }
+    let ticks: u64 = (dt_us * khz) / 1000u64
+    ((base_ts.to_u64() + ticks) & 0xFFFFFFFFu64).to_u32()
+}
+
+pub fn build_cursor_embedded_frame(embedded: bool) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(2u64)
+    out.push_byte(0x10u8)
+    out.push_byte(if embedded { 1u8 } else { 0u8 })
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn build_cursor_shape_frame(shape: str) -> Vec<u8> {
+    let raw: Vec<u8> = std.bytes.of_str(shape)
+    let slen: u64 = if raw.len() > 255u64 { 255u64 } else { raw.len() }
+    let out = std.bytes.Bytes.with_capacity(2u64 + slen)
+    out.push_byte(0x11u8)
+    out.push_byte(slen.to_u8())
+    let i: u64 = 0u64
+    while i < slen {
+        out.push_byte(raw[i])
+        i = i + 1u64
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn build_clipboard_text_frame(text: str) -> Vec<u8> {
+    let raw: Vec<u8> = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.with_capacity(6u64 + raw.len())
+    out.push_byte(0x12u8)
+    if raw.len() > MAX_CLIP_TEXT_LEN {
+        out.push_byte(0x01u8)
+        out.push_u32_le(0u32)
+    } else {
+        out.push_byte(0x00u8)
+        out.push_u32_le(raw.len().to_u32())
+        out.push_bytes(raw.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn tick_one_session(mut sess: ActiveSession, send_sr: bool, poll_cursor: bool) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    let payloads: Vec<Vec<u8>> = rtc_session_poll_udp(mut sess.rtc, 64u64)
+    let pi: u64 = 0u64
+    while pi < payloads.len() {
+        let _ = dispatch_binary_input(payloads[pi].view_of(), sess.disp_w, sess.disp_h)
+        pi = pi + 1u64
+    }
+
+    if sess.capture_handle > 0i64 {
+        if rtc_session_take_keyframe_request(mut sess.rtc) {
+            tr_macos.capture_request_keyframe(sess.capture_handle)
+        }
+
+        let vf: u64 = 0u64
+        while vf < 8u64 {
+            match (try tr_macos.capture_poll_frame(sess.capture_handle)) {
+                .Ok(.Some(frame)) => {
+                    if sess.first_video_pts_us < 0i64 {
+                        sess.first_video_pts_us = frame.pts_us
+                    }
+                    let ts: u32 = rtp_ts_from_pts_us(sess.video_rtp_ts, sess.first_video_pts_us, frame.pts_us, 90u64)
+                    let _ = rtc_session_send_video_frame(mut sess.rtc, frame.data.view_of(), ts, frame.is_keyframe)
+                }
+                _ => break,
+            }
+            vf = vf + 1u64
+        }
+
+        if sess.audio_enabled {
+            let af: u64 = 0u64
+            while af < 8u64 {
+                match (try tr_macos.audio_poll_packet(sess.capture_handle)) {
+                    .Ok(.Some(pkt)) => {
+                        if sess.first_audio_pts_us < 0i64 {
+                            sess.first_audio_pts_us = pkt.pts_us
+                        }
+                        let ts: u32 = rtp_ts_from_pts_us(sess.audio_rtp_ts, sess.first_audio_pts_us, pkt.pts_us, 48u64)
+                        let _ = rtc_session_send_audio_packet(mut sess.rtc, pkt.data.view_of(), ts)
+                    }
+                    _ => break,
+                }
+                af = af + 1u64
+            }
+        }
+    }
+
+    if sess.rtc.sctp.dc_input_open && !sess.cursor_embedded_sent {
+        let frame: Vec<u8> = build_cursor_embedded_frame(sess.show_cursor)
+        if rtc_session_send_datachannel(mut sess.rtc, frame.view_of(), true) {
+            sess.cursor_embedded_sent = true
+        }
+    }
+
+    if poll_cursor && sess.rtc.sctp.dc_input_open && !sess.show_cursor {
+        let shape: str = tr_macos.cursor_shape()
+        if shape != sess.last_cursor_shape {
+            let frame: Vec<u8> = build_cursor_shape_frame(shape)
+            if rtc_session_send_datachannel(mut sess.rtc, frame.view_of(), true) {
+                sess.last_cursor_shape = shape
+            }
+        }
+    }
+
+    if send_sr {
+        let _ = rtc_session_send_rtcp_sr(mut sess.rtc)
+    }
+}
+
+pub fn host_tick(mut state: HostState) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    state.tick_count = state.tick_count + 1u64
+    let send_sr: bool = (state.tick_count % 125u64) == 0u64
+    let poll_cursor: bool = (state.tick_count % 2u64) == 0u64
+
+    let next_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
+    while state.sessions.len_linear() > 0u64 {
+        match (try Vec.pop_linear(mut state.sessions)) {
+            .Ok(sess) => {
+                tick_one_session(mut sess, send_sr, poll_cursor)
+                next_sessions.push_linear(move sess)
+            }
+            .Err(_) => break,
+        }
+    }
+    let drained1: Vec<ActiveSession> = std.mem.replace(mut state.sessions, move next_sessions)
+    Vec.drain_with(move drained1) { move s => close_active_session(move s) }
+
+    if (state.tick_count % CLIPBOARD_POLL_TICKS) == 0u64 && state.sessions.len_linear() > 0u64 {
+        match (try tr_macos.clipboard_get()) {
+            .Ok(clip) => {
+                if clip.len() > 0u64 && clip != state.last_clipboard {
+                    state.last_clipboard = clip.clone()
+                    let frame: Vec<u8> = build_clipboard_text_frame(clip)
+                    let broadcast_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
+                    while state.sessions.len_linear() > 0u64 {
+                        match (try Vec.pop_linear(mut state.sessions)) {
+                            .Ok(sess) => {
+                                let _ = rtc_session_send_datachannel(mut sess.rtc, frame.view_of(), true)
+                                broadcast_sessions.push_linear(move sess)
+                            }
+                            .Err(_) => break,
+                        }
+                    }
+                    let drained2: Vec<ActiveSession> = std.mem.replace(mut state.sessions, move broadcast_sessions)
+                    Vec.drain_with(move drained2) { move s => close_active_session(move s) }
+                }
+            }
+            .Err(_) => {}
+        }
+    }
+
+    if (state.tick_count % MDNS_ANNOUNCE_TICKS) == 0u64 && state.direct_enabled && state.advertised_ip.len() > 0u64 {
+        let _ = tr_tailscale.announce_mdns_once("PicoFrame Mac", state.direct_port, state.advertised_ip)
+    }
+}
+
+// ---------- Wake-on-LAN UDP helper ----------
+
+priv fn send_wol_packet(mac_str: str, broadcast_ip: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let target_ip: str = if broadcast_ip.len() > 0u64 { broadcast_ip } else { DEFAULT_BROADCAST_IP }
+    let norm_mac: str = match tr_wol.normalize_mac(mac_str) {
+        .Some(m) => m,
+        .None => fail std.sys.io(std.sys.IoKind.Invalid, "invalid MAC address"),
+    }
+    if !tr_wol.is_valid_broadcast_ipv4(target_ip) {
+        fail std.sys.io(std.sys.IoKind.Invalid, "invalid broadcast IP")
+    }
+    let pkt: std.bytes.Bytes = match tr_wol.build_magic_packet(norm_mac) {
+        .Some(b) => b,
+        .None => fail std.sys.io(std.sys.IoKind.Invalid, "invalid MAC address"),
+    }
+    let dst_addr: std.sys.SocketAddr = match (try std.sys.SocketAddr.parse_ip(target_ip, tr_wol.WOL_PORT)) {
+        .Ok(a) => a,
+        .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, target_ip),
+    }
+    let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(0u16)
+    let sock: std.os.Fd = std.sys.bind_udp(bind_addr)?
+    defer std.sys.Net.close_quiet(move sock)
+    let _ = std.sys.Net.send_to(sock, dst_addr, pkt.view_of())?
+    norm_mac
+}
+
+// ---------- HTTP response & JSON helpers ----------
+
+priv fn json_response(status: i64, json_body: str, extra_headers: str) -> tr_http_server.HttpResponseData {
+    let hdrs: str = "Cache-Control: no-store\r\n$extra_headers"
+    tr_http_server.HttpResponseData {
+        status: status,
+        content_type: "application/json; charset=utf-8",
+        body: std.bytes.of_str(json_body),
+        extra_headers: hdrs,
+    }
+}
+
+priv fn json_error(status: i64, message: str, code: str, auth_required: bool) -> tr_http_server.HttpResponseData {
+    let jb = tr_json.JsonBuilder.with_capacity(128u64)
+    jb.obj_begin()
+    jb.kv_str("error", message)
+    if code.len() > 0u64 {
+        jb.kv_str("code", code)
+    }
+    if auth_required {
+        jb.kv_bool("authRequired", true)
+    }
+    jb.obj_end()
+    json_response(status, take_json_or_empty(move jb), "")
+}
+
+priv fn safe_list_displays() -> Vec<tr_macos.MacDisplay> needs { tr_macos.MacSys } {
+    match (try tr_macos.list_displays()) {
+        .Ok(d) => d,
+        .Err(_) => Vec.new<tr_macos.MacDisplay>(),
+    }
+}
+
+priv fn json_get_str(root: tr_json.JsonValue, key: str) -> Option<str> {
+    match root.get_view(key) {
+        .Some(v) => {
+            if v.is_str() {
+                .Some(v.as_str(""))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn json_get_bool(root: tr_json.JsonValue, key: str) -> Option<bool> {
+    match root.get_view(key) {
+        .Some(v) => {
+            if v.is_bool() {
+                .Some(v.as_bool(false))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn json_get_i64(root: tr_json.JsonValue, key: str) -> Option<i64> {
+    match root.get_view(key) {
+        .Some(v) => {
+            if v.is_num() {
+                .Some(v.as_i64(0i64))
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn parse_json_body(body: [u8]) -> Result<tr_json.JsonValue, tr_http_server.HttpResponseData> {
+    let body_str: str = match (try std.text.from_utf8_slice(body)) {
+        .Ok(s) => s,
+        .Err(_) => return .Err(json_error(400i64, "Invalid UTF-8 body.", "BAD_REQUEST", false)),
+    }
+    match (try tr_json.parse(body_str)) {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err(json_error(400i64, "Invalid JSON payload.", "BAD_REQUEST", false)),
+    }
+}
+
+priv fn resolve_display_for_request(
+    displays: [tr_macos.MacDisplay],
+    virtual_displays: [u32],
+    requested: str,
+) -> Option<tr_macos.MacDisplay> {
+    if displays.len() == 0u64 {
+        return .None
+    }
+    if requested.len() == 0u64 {
+        let i: u64 = 0u64
+        while i < displays.len() {
+            if displays[i].is_primary {
+                return .Some(displays[i])
+            }
+            i = i + 1u64
+        }
+        return .Some(displays[0])
+    }
+    if requested == "virtual" {
+        if virtual_displays.len() > 0u64 {
+            let vid: u32 = virtual_displays[0]
+            let i: u64 = 0u64
+            while i < displays.len() {
+                if displays[i].id == vid {
+                    return .Some(displays[i])
+                }
+                i = i + 1u64
+            }
+        }
+        return .None
+    }
+    let parsed_id: Option<u64> = try std.num.parse_u64(requested)
+    match parsed_id {
+        .Some(want_id) => {
+            let i: u64 = 0u64
+            while i < displays.len() {
+                if displays[i].id.to_u64() == want_id {
+                    return .Some(displays[i])
+                }
+                i = i + 1u64
+            }
+            .None
+        }
+        .None => .None,
+    }
+}
+
+priv fn resolve_display_id_str(virtual_displays: [u32], raw: str) -> Option<u32> {
+    if raw == "virtual" {
+        if virtual_displays.len() > 0u64 {
+            return .Some(virtual_displays[0])
+        }
+        return .None
+    }
+    let parsed: Option<u64> = try std.num.parse_u64(raw)
+    match parsed {
+        .Some(v) => {
+            if v > 0u64 && v <= 4294967295u64 {
+                .Some(v.to_u32())
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+priv fn start_session_capture(
+    display_id: u32,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate_kbps: u32,
+    hevc: bool,
+    audio_enabled: bool,
+    show_cursor: bool,
+) -> i64 needs { tr_macos.MacSys } {
+    if !tr_macos.has_screen_recording() || display_id == 0u32 || width == 0u32 || height == 0u32 {
+        return 0i64
+    }
+    let cfg = tr_macos.MacCaptureConfig {
+        display_id: display_id,
+        width: width,
+        height: height,
+        fps: fps,
+        bitrate_kbps: bitrate_kbps,
+        hevc: hevc,
+        capture_audio: audio_enabled,
+        show_cursor: show_cursor,
+    }
+    match (try tr_macos.capture_start_ex(cfg)) {
+        .Ok(h) => h,
+        .Err(_) => 0i64,
+    }
+}
+
+priv fn restart_session_capture(mut sess: ActiveSession) needs { tr_macos.MacSys } {
+    if sess.capture_handle > 0i64 {
+        tr_macos.capture_stop(sess.capture_handle)
+        sess.capture_handle = 0i64
+    }
+    let w: u32 = if sess.disp_w > 0.0 { sess.disp_w.to_u64().to_u32() } else { 1920u32 }
+    let h: u32 = if sess.disp_h > 0.0 { sess.disp_h.to_u64().to_u32() } else { 1080u32 }
+    sess.capture_handle = start_session_capture(
+        sess.display_id,
+        w,
+        h,
+        sess.fps,
+        sess.bitrate_kbps,
+        sess.hevc,
+        sess.audio_enabled,
+        sess.show_cursor,
+    )
+}
+
+// ---------- Settings & path helpers ----------
+
+priv fn default_home_dir() -> str needs { std.sys.Env } {
+    std.sys.home_dir() ?? "/tmp"
+}
+
+pub fn default_settings_path() -> str needs { std.sys.Env } {
+    "${default_home_dir()}/Library/Application Support/PicoFrame/settings.ini"
+}
+
+pub fn default_downloads_dir() -> str needs { std.sys.Env } {
+    "${default_home_dir()}/Downloads"
+}
+
+pub fn default_desktop_dir() -> str needs { std.sys.Env } {
+    "${default_home_dir()}/Desktop"
+}
+
+pub fn load_settings_file(path: str) -> Settings needs { std.sys.Fs } {
+    let txt_opt: Option<str> = try std.sys.Fs.read_text(path)
+    match txt_opt {
+        .Some(txt) => parse_settings(txt),
+        .None => default_settings(),
+    }
+}
+
+pub fn save_settings_file(path: str, cfg: Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.path.parent(path)) {
+        .Ok(dir) => {
+            if dir.len() > 0u64 {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        }
+        .Err(_) => {}
+    }
+    std.sys.write_text(path, serialize_settings(cfg))?
+}
+
+// ---------- REST API endpoint handlers ----------
+
+priv fn handle_offer_post(
+    mut state: HostState,
+    body: [u8],
+) -> tr_http_server.HttpResponseData needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    let parsed: tr_json.JsonValue = match parse_json_body(body) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let offer_sdp: str = match json_get_str(parsed, "sdp") {
+        .Some(s) => s,
+        .None => return json_error(400i64, "Missing offer SDP.", "BAD_REQUEST", false),
+    }
+    if offer_sdp.len() == 0u64 {
+        return json_error(400i64, "Empty offer SDP.", "BAD_REQUEST", false)
+    }
+
+    let fps_i64: i64 = json_get_i64(parsed, "fps") ?? 60i64
+    if fps_i64 <= 0i64 || fps_i64 > 240i64 {
+        return json_error(400i64, "Unsupported frame rate.", "BAD_FPS", false)
+    }
+    let fps: u32 = fps_i64.to_u32()
+    let audio_enabled: bool = json_get_bool(parsed, "audio") ?? false
+    let max_mbps: i64 = json_get_i64(parsed, "maxBitrateMbps") ?? 8i64
+    let bitrate_kbps: u32 = if max_mbps > 0i64 {
+        let k: i64 = max_mbps * 1000i64
+        if k > 200000i64 { 200000u32 } else { k.to_u32() }
+    } else {
+        DEFAULT_BITRATE_KBPS
+    }
+    let req_disp: str = json_get_str(parsed, "displayID") ?? (json_get_str(parsed, "displayId") ?? "")
+    let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
+    let disp_id: u32 = 0u32
+    let disp_w: f64 = 1920.0
+    let disp_h: f64 = 1080.0
+    match resolve_display_for_request(displays.view_of(), state.virtual_displays.view_of(), req_disp) {
+        .Some(d) => {
+            disp_id = d.id
+            disp_w = if d.width > 0u32 { d.width.to_f64() } else { 1920.0 }
+            disp_h = if d.height > 0u32 { d.height.to_f64() } else { 1080.0 }
+        }
+        .None => {
+            if req_disp.len() > 0u64 && displays.len() > 0u64 {
+                return json_error(404i64, "This display is unavailable.", "DISPLAY_NOT_FOUND", false)
+            }
+        }
+    }
+
+    let adv_ip: str = if state.advertised_ip.len() > 0u64 { state.advertised_ip } else { "127.0.0.1" }
+    let rtc_opt: Option<RtcSession> = try rtc_session_new("0.0.0.0", adv_ip)
+    let rtc: RtcSession = match move rtc_opt {
+        .Some(s) => move s,
+        .None => return json_error(500i64, "Failed to initialize WebRTC session.", "RTC_INIT_FAILED", false),
+    }
+    let sid: str = "tr-${state.next_session_num}-${rtc.ice_ufrag}"
+    let ans_res: Result<str, SdpError> = try rtc_session_handle_offer(mut rtc, offer_sdp)
+    let answer_sdp: str = match ans_res {
+        .Ok(s) => s,
+        .Err(_) => {
+            rtc_session_close(move rtc)
+            return json_error(400i64, "Invalid SDP offer.", "BAD_SDP", false)
+        }
+    }
+    state.next_session_num = state.next_session_num + 1u64
+    rtc_session_set_bitrate_limits(mut rtc, 500u32, bitrate_kbps)
+
+    let pref_codec: str = json_get_str(parsed, "codec") ?? (json_get_str(parsed, "preferredCodec") ?? "")
+    let want_hevc: bool = rtc_session_is_hevc(rtc) || pref_codec == "hevc" || pref_codec == "h265"
+    let show_cursor: bool = json_get_bool(parsed, "showCursor") ?? false
+    let cap_w: u32 = disp_w.to_u64().to_u32()
+    let cap_h: u32 = disp_h.to_u64().to_u32()
+    let cap_handle: i64 = start_session_capture(disp_id, cap_w, cap_h, fps, bitrate_kbps, want_hevc, audio_enabled, show_cursor)
+
+    let active = ActiveSession {
+        id: sid.clone(),
+        rtc: move rtc,
+        capture_handle: cap_handle,
+        display_id: disp_id,
+        disp_w: disp_w,
+        disp_h: disp_h,
+        fps: fps,
+        bitrate_kbps: bitrate_kbps,
+        audio_enabled: audio_enabled,
+        hevc: want_hevc,
+        show_cursor: show_cursor,
+        cursor_embedded_sent: false,
+        last_cursor_shape: "",
+        video_rtp_ts: 90000u32,
+        audio_rtp_ts: 48000u32,
+        first_video_pts_us: -1i64,
+        first_audio_pts_us: -1i64,
+    }
+    state.sessions.push_linear(move active)
+    let _ = try tr_macos.power_prevent_sleep(true)
+    tr_macos.power_wake_display()
+    state.power_asserted = true
+
+    let jb = tr_json.JsonBuilder.with_capacity(256u64 + answer_sdp.len())
+    jb.obj_begin()
+    jb.kv_str("sessionID", sid)
+    jb.kv_str("sdp", answer_sdp)
+    jb.obj_end()
+    json_response(200i64, take_json_or_empty(move jb), "")
+}
+
+priv fn apply_session_show_cursor(
+    mut sess: ActiveSession,
+    show_cursor: bool,
+    update_capture: bool,
+) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys } {
+    sess.show_cursor = show_cursor
+    sess.last_cursor_shape = ""
+    if update_capture {
+        tr_macos.capture_set_show_cursor(sess.capture_handle, show_cursor)
+    }
+    if sess.rtc.sctp.established {
+        let frame: Vec<u8> = build_cursor_embedded_frame(show_cursor)
+        sess.cursor_embedded_sent = rtc_session_send_datachannel(mut sess.rtc, frame.view_of(), true)
+    } else {
+        sess.cursor_embedded_sent = false
+    }
+}
+
+priv fn handle_session_request(
+    mut state: HostState,
+    req: Request,
+    body: [u8],
+) -> tr_http_server.HttpResponseData needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    let rest: str = str_slice_range(req.path, 14u64, req.path.len())
+    let parts: Vec<str> = rest.split("/")
+    if parts.len() == 0u64 || parts[0].len() == 0u64 {
+        return json_error(404i64, "Unknown session endpoint.", "NOT_FOUND", false)
+    }
+    let sid: str = parts[0]
+
+    if req.method == "DELETE" && parts.len() == 1u64 {
+        let idx: u64 = match find_session_index(state.sessions, sid) {
+            .Some(i) => i,
+            .None => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
+        }
+        match (try Vec.swap_remove(mut state.sessions, idx)) {
+            .Ok(sess) => close_active_session(move sess),
+            .Err(_) => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
+        }
+        if state.sessions.len_linear() == 0u64 && state.power_asserted {
+            let _ = try tr_macos.power_prevent_sleep(false)
+            state.power_asserted = false
+        }
+        return json_response(200i64, "{}", "")
+    }
+
+    if parts.len() != 2u64 {
+        return json_error(404i64, "Unknown session endpoint.", "NOT_FOUND", false)
+    }
+    let action: str = parts[1]
+
+    if req.method == "GET" && action == "stats" {
+        let idx: u64 = match find_session_index(state.sessions, sid) {
+            .Some(i) => i,
+            .None => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
+        }
+        let st: RtcSessionStats = rtc_session_stats(state.sessions[idx].rtc)
+        let jb = tr_json.JsonBuilder.with_capacity(256u64)
+        jb.obj_begin()
+        jb.kv_uint("packetsSent", st.packets_sent)
+        jb.kv_uint("bytesSent", st.bytes_sent)
+        jb.kv_uint("packetsRecv", st.packets_recv)
+        jb.kv_uint("framesSent", st.frames_sent)
+        jb.kv_uint("audioPacketsSent", st.audio_packets_sent)
+        jb.kv_bool("dtlsEstablished", st.dtls_established)
+        jb.kv_bool("iceNominated", st.ice_nominated)
+        jb.kv_uint("targetBitrateBps", st.target_bitrate_bps)
+        jb.obj_end()
+        return json_response(200i64, take_json_or_empty(move jb), "")
+    }
+
+    if req.method != "POST" {
+        return json_error(405i64, "Method not allowed.", "METHOD_NOT_ALLOWED", false)
+    }
+
+    let parsed: tr_json.JsonValue = match parse_json_body(body) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+
+    let idx: u64 = match find_session_index(state.sessions, sid) {
+        .Some(i) => i,
+        .None => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
+    }
+
+    if action == "audio" {
+        let offer_sdp: str = match json_get_str(parsed, "sdp") {
+            .Some(s) => s,
+            .None => return json_error(400i64, "Invalid audio offer.", "BAD_REQUEST", false),
+        }
+        let sess: ActiveSession = match (try Vec.swap_remove(mut state.sessions, idx)) {
+            .Ok(s) => s,
+            .Err(_) => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
+        }
+        let ans_res: Result<str, SdpError> = try rtc_session_renegotiate_offer(mut sess.rtc, offer_sdp)
+        match ans_res {
+            .Ok(ans) => {
+                let was_audio: bool = sess.audio_enabled
+                sess.audio_enabled = true
+                if !was_audio && sess.capture_handle > 0i64 {
+                    restart_session_capture(mut sess)
+                }
+                state.sessions.push_linear(move sess)
+                let jb = tr_json.JsonBuilder.with_capacity(256u64 + ans.len())
+                jb.obj_begin()
+                jb.kv_str("sdp", ans)
+                jb.obj_end()
+                return json_response(200i64, take_json_or_empty(move jb), "")
+            }
+            .Err(_) => {
+                state.sessions.push_linear(move sess)
+                return json_error(400i64, "Invalid audio SDP offer.", "BAD_SDP", false)
+            }
+        }
+    }
+
+    if action == "stream" {
+        let new_fps_opt: Option<i64> = json_get_i64(parsed, "fps")
+        match new_fps_opt {
+            .Some(f) => {
+                if f <= 0i64 || f > 240i64 {
+                    return json_error(400i64, "Unsupported frame rate.", "BAD_FPS", false)
+                }
+            }
+            .None => {}
+        }
+        let sess: ActiveSession = match (try Vec.swap_remove(mut state.sessions, idx)) {
+            .Ok(s) => s,
+            .Err(_) => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
+        }
+        let fps_changed: bool = false
+        match new_fps_opt {
+            .Some(f) => {
+                let nf: u32 = f.to_u32()
+                if nf != sess.fps {
+                    sess.fps = nf
+                    fps_changed = true
+                }
+            }
+            .None => {}
+        }
+        match json_get_i64(parsed, "maxBitrateMbps") {
+            .Some(mbps) => {
+                if mbps > 0i64 {
+                    let k: i64 = mbps * 1000i64
+                    sess.bitrate_kbps = if k > 200000i64 { 200000u32 } else { k.to_u32() }
+                    rtc_session_set_bitrate_limits(mut sess.rtc, 500u32, sess.bitrate_kbps)
+                    if sess.capture_handle > 0i64 && !fps_changed {
+                        tr_macos.capture_set_bitrate(sess.capture_handle, sess.bitrate_kbps)
+                    }
+                }
+            }
+            .None => {}
+        }
+        match json_get_bool(parsed, "showCursor") {
+            .Some(sc) => apply_session_show_cursor(mut sess, sc, !fps_changed)
+            .None => {}
+        }
+        if fps_changed && sess.capture_handle > 0i64 {
+            restart_session_capture(mut sess)
+        }
+        state.sessions.push_linear(move sess)
+        return json_response(200i64, "{}", "")
+    }
+
+    if action == "display" {
+        let req_disp: str = match json_get_str(parsed, "displayId") {
+            .Some(s) => s,
+            .None => match json_get_str(parsed, "displayID") {
+                .Some(s) => s,
+                .None => return json_error(400i64, "Missing displayId.", "BAD_REQUEST", false),
+            },
+        }
+        let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
+        let new_id: u32 = 0u32
+        let new_w: f64 = 1920.0
+        let new_h: f64 = 1080.0
+        match resolve_display_for_request(displays.view_of(), state.virtual_displays.view_of(), req_disp) {
+            .Some(d) => {
+                new_id = d.id
+                new_w = if d.width > 0u32 { d.width.to_f64() } else { 1920.0 }
+                new_h = if d.height > 0u32 { d.height.to_f64() } else { 1080.0 }
+            }
+            .None => {
+                if displays.len() > 0u64 {
+                    return json_error(404i64, "Display not found.", "DISPLAY_NOT_FOUND", false)
+                }
+                match resolve_display_id_str(state.virtual_displays.view_of(), req_disp) {
+                    .Some(id) => { new_id = id }
+                    .None => return json_error(404i64, "Display not found.", "DISPLAY_NOT_FOUND", false),
+                }
+            }
+        }
+        let sess: ActiveSession = match (try Vec.swap_remove(mut state.sessions, idx)) {
+            .Ok(s) => s,
+            .Err(_) => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
+        }
+        sess.display_id = new_id
+        sess.disp_w = new_w
+        sess.disp_h = new_h
+        match json_get_bool(parsed, "showCursor") {
+            .Some(sc) => apply_session_show_cursor(mut sess, sc, false)
+            .None => {}
+        }
+        if sess.capture_handle > 0i64 {
+            restart_session_capture(mut sess)
+        }
+        state.sessions.push_linear(move sess)
+        return json_response(200i64, "{}", "")
+    }
+
+    json_error(404i64, "Unknown session endpoint.", "NOT_FOUND", false)
+}
+
+priv fn handle_displays_request(
+    mut state: HostState,
+    req: Request,
+    body: [u8],
+) -> tr_http_server.HttpResponseData needs { tr_macos.MacSys } {
+    if req.method == "POST" && req.path == "/api/displays" {
+        let parsed: tr_json.JsonValue = match parse_json_body(body) {
+            .Ok(v) => v,
+            .Err(resp) => return resp,
+        }
+        let w_i64: i64 = match json_get_i64(parsed, "width") {
+            .Some(v) => v,
+            .None => return json_error(400i64, "Supply width and height.", "BAD_REQUEST", false),
+        }
+        let h_i64: i64 = match json_get_i64(parsed, "height") {
+            .Some(v) => v,
+            .None => return json_error(400i64, "Supply width and height.", "BAD_REQUEST", false),
+        }
+        if w_i64 <= 0i64 || h_i64 <= 0i64 {
+            return json_error(400i64, "Display dimensions must be positive.", "BAD_REQUEST", false)
+        }
+        let hidpi: bool = json_get_bool(parsed, "hiDPI") ?? false
+        let hz_i64: i64 = json_get_i64(parsed, "refreshRate") ?? 60i64
+        if hz_i64 <= 0i64 {
+            return json_error(400i64, "Invalid refreshRate.", "BAD_REQUEST", false)
+        }
+        let ppi: u32 = if hidpi { 220u32 } else { 110u32 }
+        let w: u32 = w_i64.to_u32()
+        let h: u32 = h_i64.to_u32()
+        let hz: u32 = hz_i64.to_u32()
+        match (try tr_macos.virtual_display_create(w, h, ppi, hz)) {
+            .Ok(did) => {
+                state.virtual_displays.push(did)
+                let scale_x100: u32 = if hidpi { 200u32 } else { 100u32 }
+                let row = tr_macos.MacDisplay {
+                    id: did,
+                    width: w,
+                    height: h,
+                    scale_x100: scale_x100,
+                    hz: hz,
+                    is_primary: false,
+                }
+                let jb = tr_json.JsonBuilder.with_capacity(256u64)
+                write_display_row(mut jb, row, 0u64, true)
+                return json_response(200i64, take_json_or_empty(move jb), "")
+            }
+            .Err(_) => return json_error(500i64, "Failed to create virtual display.", "VIRTUAL_DISPLAY_FAILED", false),
+        }
+    }
+
+    if req.path.starts_with("/api/displays/") {
+        let rest: str = str_slice_range(req.path, 14u64, req.path.len())
+        let parts: Vec<str> = rest.split("/")
+        if parts.len() == 0u64 || parts[0].len() == 0u64 {
+            return json_error(404i64, "Display not found.", "NOT_FOUND", false)
+        }
+        let did: u32 = match resolve_display_id_str(state.virtual_displays.view_of(), parts[0]) {
+            .Some(d) => d,
+            .None => return json_error(404i64, "Display not found.", "NOT_FOUND", false),
+        }
+        if req.method == "DELETE" && parts.len() == 1u64 {
+            match (try tr_macos.virtual_display_destroy(did)) {
+                .Ok(_) => {
+                    remove_virtual_display_id(mut state.virtual_displays, did)
+                    return json_response(200i64, "{}", "")
+                }
+                .Err(_) => return json_error(404i64, "Virtual display not found.", "NOT_FOUND", false),
+            }
+        }
+        if req.method == "POST" && parts.len() == 2u64 && parts[1] == "mode" {
+            let parsed: tr_json.JsonValue = match parse_json_body(body) {
+                .Ok(v) => v,
+                .Err(resp) => return resp,
+            }
+            let restore: bool = json_get_bool(parsed, "restore") ?? false
+            if restore {
+                match (try tr_macos.display_restore_mode(did)) {
+                    .Ok(_) => return json_response(200i64, "{\"id\":\"$did\",\"restored\":true}", ""),
+                    .Err(_) => return json_error(500i64, "Failed to restore display mode.", "DISPLAY_MODE_FAILED", false),
+                }
+            }
+            let w_i64: i64 = match json_get_i64(parsed, "width") {
+                .Some(v) => v,
+                .None => return json_error(400i64, "Supply width and height, or restore: true.", "BAD_REQUEST", false),
+            }
+            let h_i64: i64 = match json_get_i64(parsed, "height") {
+                .Some(v) => v,
+                .None => return json_error(400i64, "Supply width and height, or restore: true.", "BAD_REQUEST", false),
+            }
+            if w_i64 <= 0i64 || h_i64 <= 0i64 {
+                return json_error(400i64, "Display size must be positive.", "BAD_REQUEST", false)
+            }
+            let hidpi: bool = json_get_bool(parsed, "hiDPI") ?? false
+            let hz_i64: i64 = json_get_i64(parsed, "refreshRate") ?? 60i64
+            if hz_i64 <= 0i64 {
+                return json_error(400i64, "Invalid refreshRate.", "BAD_REQUEST", false)
+            }
+            match (try tr_macos.display_set_mode(did, w_i64.to_u32(), h_i64.to_u32(), hidpi, hz_i64.to_u32())) {
+                .Ok(_) => {
+                    let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
+                    let di: u64 = 0u64
+                    while di < displays.len() {
+                        if displays[di].id == did {
+                            let jb = tr_json.JsonBuilder.with_capacity(256u64)
+                            write_display_row(mut jb, displays[di], di, is_virtual_display(state.virtual_displays.view_of(), did))
+                            return json_response(200i64, take_json_or_empty(move jb), "")
+                        }
+                        di = di + 1u64
+                    }
+                    return json_response(200i64, "{\"id\":\"$did\",\"width\":$w_i64,\"height\":$h_i64}", "")
+                }
+                .Err(_) => return json_error(500i64, "Failed to change display mode.", "DISPLAY_MODE_FAILED", false),
+            }
+        }
+    }
+
+    json_error(404i64, "Unknown displays endpoint.", "NOT_FOUND", false)
+}
+
+priv fn handle_files_upload(
+    mut state: HostState,
+    req: Request,
+    body: [u8],
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, CryptoSys } {
+    let raw_filename: str = header(req, "x-filename") ?? "upload"
+    let raw_rel_path: str = header(req, "x-relative-path") ?? ""
+    let dest_hdr: str = header(req, "x-destination") ?? "downloads"
+    let dest_root: str = if dest_hdr == "desktop" || dest_hdr == "Desktop" {
+        state.desktop_dir.clone()
+    } else {
+        state.downloads_dir.clone()
+    }
+
+    if !is_safe_absolute_path(dest_root) {
+        return json_error(500i64, "Invalid destination root.", "BAD_DESTINATION", false)
+    }
+
+    let clean_leaf: str = sanitize_leaf(raw_filename, "upload")
+    let target_dir: str = dest_root.clone()
+    let final_leaf: str = clean_leaf.clone()
+
+    if raw_rel_path.len() > 0u64 {
+        match (try split_rel_path(dest_root, raw_rel_path, false)) {
+            .Ok(split) => {
+                target_dir = split.dir_path
+                if split.leaf_name.len() > 0u64 {
+                    final_leaf = split.leaf_name
+                }
+            }
+            .Err(_) => return json_error(400i64, "Invalid relative upload path.", "BAD_PATH", false),
+        }
+    }
+
+    match (try std.sys.Fs.make_dir_all(target_dir)) {
+        .Ok(_) => {}
+        .Err(_) => return json_error(500i64, "Failed to prepare upload directory.", "FS_ERROR", false),
+    }
+
+    let target_path: str = std.path.join(target_dir, final_leaf)
+    let body_vec: Vec<u8> = Vec.with_capacity(body.len())
+    if body.len() > 0u64 {
+        body_vec.push_bytes(body)
+    }
+    match (try std.sys.Fs.write(target_path, body_vec)) {
+        .Ok(_) => {}
+        .Err(_) => return json_error(500i64, "Failed to write uploaded file.", "FS_ERROR", false),
+    }
+
+    let tok: str = tr_tailscale.generate_short_token(12u64)
+    state.download_tokens.insert(tok.clone(), target_path.clone())
+
+    let jb = tr_json.JsonBuilder.with_capacity(256u64)
+    jb.obj_begin()
+    jb.kv_bool("ok", true)
+    jb.kv_str("filename", final_leaf)
+    jb.kv_str("path", target_path)
+    jb.kv_str("token", tok)
+    jb.obj_end()
+    json_response(200i64, take_json_or_empty(move jb), "")
+}
+
+priv fn handle_files_download(
+    state: HostState,
+    req: Request,
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs } {
+    let tok: str = match query_param(req, "token") {
+        .Some(t) => t,
+        .None => return json_error(404i64, "File is no longer available.", "NOT_FOUND", false),
+    }
+    let path: str = match state.download_tokens.lookup(tok) {
+        .Some(p) => p,
+        .None => return json_error(404i64, "File is no longer available.", "NOT_FOUND", false),
+    }
+    let bytes: Vec<u8> = match (try std.sys.Fs.read(path)) {
+        .Ok(b) => b,
+        .Err(_) => return json_error(404i64, "File is no longer available.", "NOT_FOUND", false),
+    }
+    let leaf: str = sanitize_leaf(path, "download")
+    let disp_hdrs: str = build_content_disposition_headers(leaf)
+    tr_http_server.HttpResponseData {
+        status: 200i64,
+        content_type: "application/octet-stream",
+        body: bytes,
+        extra_headers: "Cache-Control: no-store\r\n$disp_hdrs",
+    }
+}
+
+priv fn handle_peers_get() -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Process } {
+    let ts: tr_tailscale.TailscaleStatus = tr_tailscale.query_tailscale_status(DEFAULT_TAILSCALE_PORT)
+    let jb = tr_json.JsonBuilder.with_capacity(512u64)
+    jb.arr_begin()
+    let i: u64 = 0u64
+    while i < ts.peers.len() {
+        let p: tr_tailscale.TailscalePeer = ts.peers[i]
+        jb.obj_begin()
+        jb.kv_str("hostName", p.host_name)
+        jb.kv_str("dnsName", p.dns_name)
+        jb.kv_str("ip", p.ip)
+        jb.kv_str("os", p.os)
+        jb.kv_bool("online", p.online)
+        jb.obj_end()
+        i = i + 1u64
+    }
+    jb.arr_end()
+    json_response(200i64, take_json_or_empty(move jb), "")
+}
+
+priv fn handle_direct_post(
+    mut state: HostState,
+    body: [u8],
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, CryptoSys } {
+    let parsed: tr_json.JsonValue = match parse_json_body(body) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    match json_get_bool(parsed, "enabled") {
+        .Some(en) => { state.direct_enabled = en }
+        .None => {}
+    }
+    match json_get_i64(parsed, "port") {
+        .Some(p) => {
+            if !is_valid_direct_port(p, 0i64) {
+                return json_error(400i64, "Direct port must be between 1024 and 65535 (excluding 7443 and 17581).", "BAD_PORT", false)
+            }
+            state.direct_port = p.to_u16()
+        }
+        .None => {}
+    }
+    let rotate: bool = json_get_bool(parsed, "rotateToken") ?? false
+    if rotate || (state.direct_enabled && state.direct_token.len() == 0u64) {
+        state.direct_token = tr_tailscale.generate_short_token(12u64)
+    }
+
+    let cfg = Settings {
+        direct: DirectSettings {
+            enabled: state.direct_enabled,
+            has_enabled: true,
+            port: state.direct_port.to_i64(),
+            token: state.direct_token.clone(),
+        },
+        share_tab_is_direct: state.direct_enabled,
+    }
+    if state.settings_path.len() > 0u64 {
+        match (try save_settings_file(state.settings_path, cfg)) {
+            .Ok(_) => {}
+            .Err(_) => return json_error(500i64, "Failed to save Direct Network settings.", "SETTINGS_SAVE_FAILED", false),
+        }
+    }
+
+    let jb = tr_json.JsonBuilder.with_capacity(256u64)
+    jb.obj_begin()
+    jb.kv_bool("enabled", state.direct_enabled)
+    jb.kv_bool("listening", state.direct_listening)
+    jb.kv_uint("port", state.direct_port.to_u64())
+    jb.kv_str("token", state.direct_token)
+    if state.advertised_ip.len() > 0u64 && state.direct_token.len() > 0u64 {
+        let share_url: str = "http://${state.advertised_ip}:${state.direct_port}/T/${state.direct_token}"
+        jb.kv_str("url", share_url)
+        jb.kv_arr_begin("urls")
+        jb.put_str(share_url)
+        jb.arr_end()
+    }
+    jb.obj_end()
+    json_response(200i64, take_json_or_empty(move jb), "")
+}
+
+// ---------- Main HTTP API router ----------
+
+pub fn host_handle_request(
+    mut state: HostState,
+    req: Request,
+    body: [u8],
+    is_direct: bool,
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    let enforce_auth: bool = is_direct && state.direct_token.len() > 0u64
+
+    // 1. Direct auth bootstrap /T/<token> & /t/<token>
+    if state.direct_token.len() > 0u64 && (req.path.starts_with("/T/") || req.path.starts_with("/t/")) {
+        match tr_http_server.handle_direct_bootstrap(req, state.direct_token) {
+            .Some(resp) => return resp,
+            .None => return json_error(401i64, "Authentication required.", "UNAUTHORIZED", true),
+        }
+    }
+
+    // 2. POST /api/auth (before auth gate)
+    if req.method == "POST" && req.path == "/api/auth" {
+        if state.direct_token.len() == 0u64 {
+            return json_response(200i64, "{\"ok\":true}", "")
+        }
+        let parsed: tr_json.JsonValue = match parse_json_body(body) {
+            .Ok(v) => v,
+            .Err(_) => return json_error(400i64, "Invalid JSON payload.", "BAD_REQUEST", true),
+        }
+        let tok: str = match json_get_str(parsed, "token") {
+            .Some(t) => t.trim(),
+            .None => return json_error(400i64, "Enter the passcode to connect.", "BAD_REQUEST", true),
+        }
+        if !const_time_eq(tok, state.direct_token) {
+            return json_error(401i64, "Incorrect passcode.", "UNAUTHORIZED", true)
+        }
+        let cookie_hdr: str = "Set-Cookie: tr_direct=${state.direct_token}; Path=/; HttpOnly; SameSite=Lax\r\n"
+        return json_response(200i64, "{\"ok\":true}", cookie_hdr)
+    }
+
+    // 3. Auth gate for /api/* when direct_token is configured on direct listener
+    let authed: bool = if enforce_auth {
+        tr_http_server.check_direct_auth(req, state.direct_token)
+    } else {
+        true
+    }
+    if req.path.starts_with("/api/") && !authed {
+        return json_error(401i64, "Authentication required.", "UNAUTHORIZED", true)
+    }
+
+    // 4. API endpoints
+    if req.method == "GET" && req.path == "/api/status" {
+        let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
+        let sr: bool = tr_macos.has_screen_recording()
+        let ax: bool = tr_macos.has_accessibility()
+        return json_response(200i64, build_state_status_json(state, displays.view_of(), sr, ax, is_direct), "")
+    }
+
+    if req.method == "GET" && req.path == "/api/device" {
+        let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
+        return json_response(200i64, build_state_device_json(state, displays.view_of()), "")
+    }
+
+    if req.method == "GET" && req.path == "/api/control-state" {
+        let viewing: bool = state.sessions.len_linear() > 0u64
+        return json_response(200i64, "{\"viewing\":$viewing}", "")
+    }
+
+    if req.method == "POST" && req.path == "/api/control-state" {
+        clear_all_sessions(mut state)
+        return json_response(200i64, "{\"viewing\":false}", "")
+    }
+
+    if req.method == "POST" && req.path == "/api/offer" {
+        return handle_offer_post(mut state, body)
+    }
+
+    if req.path.starts_with("/api/sessions/") {
+        return handle_session_request(mut state, req, body)
+    }
+
+    if req.path == "/api/displays" || req.path.starts_with("/api/displays/") {
+        return handle_displays_request(mut state, req, body)
+    }
+
+    if req.method == "GET" && req.path == "/api/clipboard" {
+        let txt: str = match (try tr_macos.clipboard_get()) {
+            .Ok(s) => s,
+            .Err(_) => "",
+        }
+        let jb = tr_json.JsonBuilder.with_capacity(64u64 + txt.len())
+        jb.obj_begin()
+        jb.kv_str("text", txt)
+        jb.obj_end()
+        return json_response(200i64, take_json_or_empty(move jb), "")
+    }
+
+    if req.method == "POST" && req.path == "/api/clipboard" {
+        let parsed: tr_json.JsonValue = match parse_json_body(body) {
+            .Ok(v) => v,
+            .Err(resp) => return resp,
+        }
+        let txt: str = match json_get_str(parsed, "text") {
+            .Some(s) => s,
+            .None => return json_error(400i64, "Expected clipboard text.", "BAD_REQUEST", false),
+        }
+        match (try tr_macos.clipboard_set(txt)) {
+            .Ok(_) => {
+                state.last_clipboard = txt
+                return json_response(200i64, "{\"ok\":true}", "")
+            }
+            .Err(_) => return json_error(500i64, "Failed to update clipboard.", "CLIPBOARD_ERROR", false),
+        }
+    }
+
+    if req.method == "POST" && req.path == "/api/files/upload" {
+        return handle_files_upload(mut state, req, body)
+    }
+
+    if req.method == "GET" && req.path == "/api/files/download" {
+        return handle_files_download(state, req)
+    }
+
+    if (req.method == "GET" || req.method == "POST") && req.path == "/api/drop-target" {
+        return json_response(200i64, "{\"kind\":\"none\"}", "")
+    }
+
+    if req.method == "GET" && req.path == "/api/peers" {
+        return handle_peers_get()
+    }
+
+    if req.method == "POST" && req.path == "/api/direct" {
+        return handle_direct_post(mut state, body)
+    }
+
+    if req.method == "POST" && req.path == "/api/wake" {
+        let parsed: tr_json.JsonValue = match parse_json_body(body) {
+            .Ok(v) => v,
+            .Err(resp) => return resp,
+        }
+        let raw_mac: str = match json_get_str(parsed, "mac") {
+            .Some(m) => m,
+            .None => return json_error(400i64, "Missing MAC address.", "BAD_REQUEST", false),
+        }
+        if tr_wol.normalize_mac(raw_mac) is .None {
+            return json_error(400i64, "Invalid MAC address. Expected XX:XX:XX:XX:XX:XX.", "BAD_MAC", false)
+        }
+        let bcast: str = json_get_str(parsed, "broadcast") ?? DEFAULT_BROADCAST_IP
+        let bcast_eff: str = if bcast.len() > 0u64 { bcast } else { DEFAULT_BROADCAST_IP }
+        if !tr_wol.is_valid_broadcast_ipv4(bcast_eff) {
+            return json_error(400i64, "Invalid broadcast IPv4 address.", "BAD_BROADCAST", false)
+        }
+        match (try send_wol_packet(raw_mac, bcast_eff)) {
+            .Ok(norm_mac) => {
+                let jb = tr_json.JsonBuilder.with_capacity(96u64)
+                jb.obj_begin()
+                jb.kv_bool("ok", true)
+                jb.kv_str("mac", norm_mac)
+                jb.kv_str("broadcast", bcast_eff)
+                jb.obj_end()
+                return json_response(200i64, take_json_or_empty(move jb), "")
+            }
+            .Err(_) => return json_error(500i64, "Failed to send Wake-on-LAN packet.", "WOL_SEND_FAILED", false),
+        }
+    }
+
+    // 5. Static assets
+    if req.method == "GET" || req.method == "HEAD" {
+        let initial_status: str = if authed {
+            let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
+            let sr: bool = tr_macos.has_screen_recording()
+            let ax: bool = tr_macos.has_accessibility()
+            build_state_status_json(state, displays.view_of(), sr, ax, is_direct)
+        } else {
+            ""
+        }
+        match tr_http_server.serve_static_asset(state.web_dir, req.path, initial_status) {
+            .Some(resp) => {
+                if enforce_auth {
+                    match query_param(req, "token") {
+                        .Some(qt) => {
+                            if const_time_eq(qt, state.direct_token) {
+                                let cookie_hdr: str = "Set-Cookie: tr_direct=${state.direct_token}; Path=/; HttpOnly; SameSite=Lax\r\nCache-Control: no-store\r\n${resp.extra_headers}"
+                                return tr_http_server.HttpResponseData {
+                                    status: resp.status,
+                                    content_type: resp.content_type,
+                                    body: resp.body,
+                                    extra_headers: cookie_hdr,
+                                }
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+                return resp
+            }
+            .None => {}
+        }
+    }
+
+    // 6. 404 JSON fallback
+    json_error(404i64, "Not found", "NOT_FOUND", false)
+}
+
+pub fn handle_http_request(
+    req: Request,
+    body: [u8],
+    web_dir: str,
+    direct_token: str,
+    advertised_ip: str,
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    let st: HostState = host_state_new(
+        web_dir,
+        direct_token.len() > 0u64,
+        DEFAULT_DIRECT_PORT,
+        direct_token,
+        advertised_ip,
+        "",
+        "",
+        "/tmp",
+        "/tmp",
+    )
+    let resp: tr_http_server.HttpResponseData = host_handle_request(mut st, req, body, direct_token.len() > 0u64)
+    host_state_close(move st)
+    resp
+}
+
+// ---------- CLI rendering, LaunchAgent, & entry point ----------
+
+priv fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let b: Vec<u8> = std.bytes.of_str(s)
+    std.sys.Stdio.write_out(b.view_of())?
+}
+
+priv fn render_qr_utf8(text: str) -> Option<str> {
+    if text.len() == 0u64 || text.len() > MAX_DATA_LEN {
+        return .None
+    }
+    let qr_buf: Vec<u8> = match encode(std.bytes.of_str(text)) {
+        .Some(b) => b,
+        .None => return .None,
+    }
+    let size: u64 = get_size(qr_buf)
+    if size == 0u64 {
+        return .None
+    }
+    let size_i: i64 = size.to_i64()
+    let border: i64 = 1i64
+    let out = std.bytes.Bytes.with_capacity((size + 4u64) * (size + 4u64))
+    let y: i64 = -border
+    while y < size_i + border {
+        let x: i64 = -border
+        while x < size_i + border {
+            let top: bool = get_module(qr_buf, x, y)
+            let bot: bool = if y + 1i64 < size_i + border {
+                get_module(qr_buf, x, y + 1i64)
+            } else {
+                false
+            }
+            if top && bot {
+                out.push_str("\u{2588}")
+            } else if top && !bot {
+                out.push_str("\u{2580}")
+            } else if !top && bot {
+                out.push_str("\u{2584}")
+            } else {
+                out.push_byte(' ')
+            }
+            x = x + 1i64
+        }
+        out.push_byte('\n')
+        y = y + 2i64
+    }
+    .Some(out.into_str_lossy())
+}
+
+priv fn pick_advertised_ip(bind_ip: str) -> str needs { std.sys.Net } {
+    if bind_ip.len() > 0u64 && bind_ip != "0.0.0.0" && bind_ip != "::" && bind_ip != "127.0.0.1" {
+        return bind_ip.clone()
+    }
+    tr_tailscale.primary_lan_ipv4()
+}
+
+priv fn resolve_default_web_dir() -> str needs { std.sys.Fs, std.sys.Process } {
+    match (try std.sys.Process.self_path()) {
+        .Ok(exe_path) => {
+            let resolved_exe: str = match (try std.sys.Fs.resolve(exe_path)) {
+                .Ok(rp) => rp,
+                .Err(_) => exe_path,
+            }
+            match (try std.path.parent(resolved_exe)) {
+                .Ok(exe_dir) => {
+                    match (try std.path.parent(exe_dir)) {
+                        .Ok(contents_dir) => {
+                            let bundle_web: str = std.path.join(contents_dir, "Resources/Web")
+                            let bundle_idx: str = std.path.join(bundle_web, "index.html")
+                            match (try std.sys.Fs.exists(bundle_idx)) {
+                                .Ok(true) => return bundle_web,
+                                _ => {}
+                            }
+                        }
+                        .Err(_) => {}
+                    }
+                    let rel_bundle_web: str = std.path.join(exe_dir, "../Resources/Web")
+                    let rel_bundle_idx: str = std.path.join(rel_bundle_web, "index.html")
+                    match (try std.sys.Fs.exists(rel_bundle_idx)) {
+                        .Ok(true) => return rel_bundle_web,
+                        _ => {}
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .Err(_) => {}
+    }
+
+    let candidates: [str; 3] = [
+        "../Resources/Web",
+        "web",
+        "/Applications/PicoFrame.app/Contents/Resources/Web",
+    ]
+    let i: u64 = 0u64
+    while i < 3u64 {
+        let dir: str = candidates[i]
+        let idx: str = std.path.join(dir, "index.html")
+        match (try std.sys.Fs.exists(idx)) {
+            .Ok(true) => return dir.clone(),
+            _ => {}
+        }
+        i = i + 1u64
+    }
+    ""
+}
+
+priv fn xml_escape(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c: u8 = s.byte(i)
+        if c == '&' {
+            out.push("&amp;")
+        } else if c == '<' {
+            out.push("&lt;")
+        } else if c == '>' {
+            out.push("&gt;")
+        } else if c == '"' {
+            out.push("&quot;")
+        } else {
+            out.push(str_slice_range(s, i, i + 1u64))
+        }
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn build_launch_agent_plist(bin_path: str, log_path: str) -> str {
+    let esc_bin: str = xml_escape(bin_path)
+    let esc_log: str = xml_escape(log_path)
+    let out: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+    out.push("<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n")
+    out.push("<plist version=\"1.0\">\n")
+    out.push("<dict>\n")
+    out.push("  <key>Label</key>\n")
+    out.push("  <string>$LAUNCH_AGENT_LABEL</string>\n")
+    out.push("  <key>ProgramArguments</key>\n")
+    out.push("  <array>\n")
+    out.push("    <string>$esc_bin</string>\n")
+    out.push("    <string>start</string>\n")
+    out.push("    <string>--tailscale</string>\n")
+    out.push("  </array>\n")
+    out.push("  <key>RunAtLoad</key>\n")
+    out.push("  <true/>\n")
+    out.push("  <key>KeepAlive</key>\n")
+    out.push("  <true/>\n")
+    out.push("  <key>StandardOutPath</key>\n")
+    out.push("  <string>$esc_log</string>\n")
+    out.push("  <key>StandardErrorPath</key>\n")
+    out.push("  <string>$esc_log</string>\n")
+    out.push("</dict>\n")
+    out.push("</plist>\n")
+    out
+}
+
+priv fn run_cmd_ok(exe: str, move args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(exe)
+    cmd.args = move args
+    cmd.stdout = std.sys.Stream.Capture
+    cmd.stderr = std.sys.Stream.Null
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => {
+            match out.status {
+                .Code { code } => if code == 0u8 { (true, out.stdout) } else { (false, out.stdout) },
+                _ => (false, ""),
+            }
+        }
+        .Err(_) => (false, ""),
+    }
+}
+
+priv fn current_gui_domain() -> str needs { std.sys.Process } {
+    let args: Vec<str> = Vec.new()
+    args.push("-u")
+    let res = run_cmd_ok("/usr/bin/id", move args)
+    let uid: str = res.1.trim()
+    if res.0 && uid.len() > 0u64 {
+        "gui/$uid"
+    } else {
+        ""
+    }
+}
+
+priv fn resolve_self_bin_path() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    match (try std.sys.Process.self_path()) {
+        .Ok(p) => {
+            if p.len() > 0u64 {
+                return match (try std.sys.Fs.resolve(p)) {
+                    .Ok(rp) => rp,
+                    .Err(_) => p,
+                }
+            }
+        }
+        .Err(_) => {}
+    }
+    match std.os.argv0_bytes() {
+        .Some(b) => {
+            match (try std.text.from_utf8_slice(b.view_of())) {
+                .Ok(s) => {
+                    if s.len() > 0u64 {
+                        return s
+                    }
+                }
+                .Err(_) => {}
+            }
+        }
+        .None => {}
+    }
+    "${default_home_dir()}/Applications/picoframe"
+}
+
+priv fn launch_agent_plist_path() -> str needs { std.sys.Env } {
+    "${default_home_dir()}/Library/LaunchAgents/$LAUNCH_AGENT_LABEL.plist"
+}
+
+priv fn run_install_service_cmd() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let home: str = default_home_dir()
+    let agents_dir: str = "$home/Library/LaunchAgents"
+    let logs_dir: str = "$home/Library/Logs"
+    std.sys.Fs.make_dir_all(agents_dir)?
+    std.sys.Fs.make_dir_all(logs_dir)?
+
+    let plist_path: str = launch_agent_plist_path()
+    let log_path: str = "$logs_dir/picoframe.log"
+    let bin_path: str = resolve_self_bin_path()
+    let plist: str = build_launch_agent_plist(bin_path, log_path)
+    std.sys.write_text(plist_path, plist)?
+
+    let domain: str = current_gui_domain()
+    let loaded: bool = false
+    if domain.len() > 0u64 {
+        let out_args: Vec<str> = Vec.new()
+        out_args.push("bootout")
+        out_args.push(domain.clone())
+        out_args.push(plist_path.clone())
+        let _ = run_cmd_ok("/bin/launchctl", move out_args)
+
+        let boot_args: Vec<str> = Vec.new()
+        boot_args.push("bootstrap")
+        boot_args.push(domain)
+        boot_args.push(plist_path.clone())
+        loaded = run_cmd_ok("/bin/launchctl", move boot_args).0
+    }
+    if !loaded {
+        let load_args: Vec<str> = Vec.new()
+        load_args.push("load")
+        load_args.push("-w")
+        load_args.push(plist_path.clone())
+        let _ = run_cmd_ok("/bin/launchctl", move load_args)
+    }
+    write_stdout("Installed LaunchAgent: $plist_path (bin=$bin_path)\n")?
+}
+
+priv fn run_uninstall_service_cmd() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let plist_path: str = launch_agent_plist_path()
+    let domain: str = current_gui_domain()
+    let unloaded: bool = false
+    if domain.len() > 0u64 {
+        let out_args: Vec<str> = Vec.new()
+        out_args.push("bootout")
+        out_args.push(domain)
+        out_args.push(plist_path.clone())
+        unloaded = run_cmd_ok("/bin/launchctl", move out_args).0
+    }
+    if !unloaded {
+        let unload_args: Vec<str> = Vec.new()
+        unload_args.push("unload")
+        unload_args.push("-w")
+        unload_args.push(plist_path.clone())
+        let _ = run_cmd_ok("/bin/launchctl", move unload_args)
+    }
+    match (try std.sys.Fs.exists(plist_path)) {
+        .Ok(true) => { std.sys.Fs.remove(plist_path)? }
+        _ => {}
+    }
+    write_stdout("Uninstalled LaunchAgent: $plist_path\n")?
+}
+
+priv fn run_displays_cmd() needs { std.sys.Stdio, tr_macos.MacSys } fails { std.sys.IoError } {
+    let sr: bool = tr_macos.has_screen_recording()
+    let ax: bool = tr_macos.has_accessibility()
+    write_stdout("permissions: screen_recording=$sr accessibility=$ax\n")?
+    match (try tr_macos.list_displays()) {
+        .Ok(displays) => {
+            write_stdout("displays: ${displays.len()}\n")?
+            let i: u64 = 0u64
+            while i < displays.len() {
+                let d: tr_macos.MacDisplay = displays[i]
+                let scale_whole: u32 = d.scale_x100 / 100u32
+                let scale_frac: u32 = d.scale_x100 % 100u32
+                let frac_str: str = if scale_frac < 10u32 { "0${scale_frac}" } else { "${scale_frac}" }
+                let prim: str = if d.is_primary { " [primary]" } else { "" }
+                write_stdout("  [${i}] id=${d.id} ${d.width}x${d.height} scale=${scale_whole}.${frac_str}x ${d.hz}Hz${prim}\n")?
+                i = i + 1u64
+            }
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("displays error: $e")
+        }
+    }
+}
+
+priv fn run_status_cmd() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys } fails { std.sys.IoError } {
+    let ts: tr_tailscale.TailscaleStatus = tr_tailscale.query_tailscale_status(DEFAULT_TAILSCALE_PORT)
+    let cfg: Settings = load_settings_file(default_settings_path())
+    let lan_ip: str = tr_tailscale.primary_lan_ipv4()
+    let direct_en: bool = resolve_direct_enabled(cfg.direct, ts.installed && ts.running)
+    write_stdout("PicoFrame Host $HOST_VERSION\n")?
+    write_stdout("Tailscale: installed=${ts.installed} running=${ts.running}\n")?
+    if ts.https_url.len() > 0u64 {
+        write_stdout("URL:       ${ts.https_url}\n")?
+    } else {
+        write_stdout("URL:       (unavailable)\n")?
+    }
+    if direct_en {
+        let tok_part: str = if cfg.direct.token.len() > 0u64 { "/T/${cfg.direct.token}" } else { "" }
+        write_stdout("Direct:    enabled (http://${lan_ip}:${cfg.direct.port}${tok_part})\n")?
+    } else {
+        write_stdout("Direct:    disabled (port ${cfg.direct.port})\n")?
+    }
+    run_displays_cmd()?
+    write_stdout("Peers:     ${ts.peers.len()}\n")?
+    let pi: u64 = 0u64
+    while pi < ts.peers.len() {
+        let p: tr_tailscale.TailscalePeer = ts.peers[pi]
+        let st: str = if p.online { "online" } else { "offline" }
+        write_stdout("  - ${p.host_name} (${p.os}, $st) ${p.ip} ${p.dns_name}\n")?
+        pi = pi + 1u64
+    }
+}
+
+priv fn run_url_cmd() needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let ts: tr_tailscale.TailscaleStatus = tr_tailscale.query_tailscale_status(DEFAULT_TAILSCALE_PORT)
+    if ts.https_url.len() > 0u64 {
+        write_stdout("${ts.https_url}\n")?
+        return ()
+    }
+    let cfg: Settings = load_settings_file(default_settings_path())
+    if resolve_direct_enabled(cfg.direct, ts.installed && ts.running) {
+        let ip: str = tr_tailscale.primary_lan_ipv4()
+        let tok_part: str = if cfg.direct.token.len() > 0u64 { "/T/${cfg.direct.token}" } else { "" }
+        write_stdout("http://${ip}:${cfg.direct.port}${tok_part}\n")?
+        return ()
+    }
+    std.sys.Stdio.eprintln("No Tailscale HTTPS URL or Direct Network URL available.")
+}
+
+priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let msg: str = "PicoFrame Host $HOST_VERSION\n"
+    msg.push("Usage:\n")
+    msg.push("  picoframe --version | -v\n")
+    msg.push("  picoframe status\n")
+    msg.push("  picoframe url\n")
+    msg.push("  picoframe displays\n")
+    msg.push("  picoframe qr <text>\n")
+    msg.push("  picoframe wake <mac> [broadcast_ip]\n")
+    msg.push("  picoframe install-service | uninstall-service\n")
+    msg.push("  picoframe [start] [--bind IP] [--port PORT] [--direct] [--direct-port PORT]\n")
+    msg.push("                    [--tailscale] [--web-dir DIR] [--token TOK] [--max-requests N]\n")
+    write_stdout(msg)?
+}
+
+priv fn print_startup_banner(
+    bind_ip: str,
+    port: u16,
+    state: HostState,
+) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    write_stdout("picoframe listening on ${bind_ip}:$port (advertised ${state.advertised_ip})\n")?
+    if state.tailscale_url.len() > 0u64 {
+        write_stdout("Tailscale URL: ${state.tailscale_url}\n")?
+        match render_qr_utf8(state.tailscale_url) {
+            .Some(qr) => { write_stdout(qr)? }
+            .None => {}
+        }
+    }
+    if state.direct_listening {
+        let tok_suffix: str = if state.direct_token.len() > 0u64 { "/T/${state.direct_token}" } else { "" }
+        let durl: str = "http://${state.advertised_ip}:${state.direct_port}${tok_suffix}"
+        write_stdout("Direct URL:    $durl\n")?
+        if state.tailscale_url.len() == 0u64 {
+            match render_qr_utf8(durl) {
+                .Some(qr) => { write_stdout(qr)? }
+                .None => {}
+            }
+        }
+    }
+}
+
+pub fn main() fails { std.sys.IoError, std.Malformed } {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let args: Vec<str> = std.os.args()
+        let cli: CliArgs = parse_cli_args(args)
+
+        if cli.cmd == "version" {
+            write_stdout("PicoFrame Host $HOST_VERSION\n")?
+            return ()
+        }
+        if cli.cmd == "help" {
+            print_help()?
+            return ()
+        }
+        if cli.cmd == "displays" {
+            run_displays_cmd()?
+            return ()
+        }
+        if cli.cmd == "status" {
+            run_status_cmd()?
+            return ()
+        }
+        if cli.cmd == "url" {
+            run_url_cmd()?
+            return ()
+        }
+        if cli.cmd == "install-service" {
+            run_install_service_cmd()?
+            return ()
+        }
+        if cli.cmd == "uninstall-service" {
+            run_uninstall_service_cmd()?
+            return ()
+        }
+        if cli.cmd == "qr" {
+            match render_qr_utf8(cli.qr_text) {
+                .Some(art) => { write_stdout(art)? }
+                .None => { std.sys.Stdio.eprintln("qr: invalid or empty input") }
+            }
+            return ()
+        }
+        if cli.cmd == "wake" {
+            if cli.mac_addr.len() == 0u64 {
+                std.sys.Stdio.eprintln("wake: missing MAC address (XX:XX:XX:XX:XX:XX)")
+                return ()
+            }
+            let bcast: str = if cli.broadcast_ip.len() > 0u64 { cli.broadcast_ip } else { DEFAULT_BROADCAST_IP }
+            let norm: str = send_wol_packet(cli.mac_addr, bcast)?
+            write_stdout("Sent Wake-on-LAN magic packet to $norm via $bcast:${tr_wol.WOL_PORT}\n")?
+            return ()
+        }
+
+        let settings_path: str = default_settings_path()
+        let saved: Settings = load_settings_file(settings_path)
+        let ts_status: tr_tailscale.TailscaleStatus = tr_tailscale.query_tailscale_status(DEFAULT_TAILSCALE_PORT)
+
+        let direct_en: bool = cli.direct || saved.direct.enabled
+        let direct_port: u16 = if cli.direct_port > 0u16 {
+            cli.direct_port
+        } else if saved.direct.port >= 1024i64 && saved.direct.port <= 65535i64 {
+            saved.direct.port.to_u16()
+        } else {
+            DEFAULT_DIRECT_PORT
+        }
+        let direct_tok: str = if cli.token.len() > 0u64 {
+            cli.token.clone()
+        } else if saved.direct.token.len() > 0u64 {
+            saved.direct.token.clone()
+        } else if direct_en {
+            tr_tailscale.generate_short_token(12u64)
+        } else {
+            ""
+        }
+        let web_dir: str = if cli.web_dir.len() > 0u64 {
+            cli.web_dir.clone()
+        } else {
+            resolve_default_web_dir()
+        }
+        let adv_ip: str = pick_advertised_ip(cli.bind_ip)
+
+        let primary_listener: std.os.Fd = tr_http_server.bind_listener(cli.bind_ip, cli.port)?
+        defer std.sys.Net.close_quiet(move primary_listener)
+        let actual_port: u16 = std.sys.Net.local_port(primary_listener)?
+
+        let tailscale_url: str = ""
+        if cli.tailscale {
+            if tr_tailscale.enable_tailscale_serve(DEFAULT_TAILSCALE_PORT, actual_port) {
+                let refreshed: tr_tailscale.TailscaleStatus = tr_tailscale.query_tailscale_status(DEFAULT_TAILSCALE_PORT)
+                tailscale_url = refreshed.https_url
+            }
+        } else if ts_status.https_url.len() > 0u64 {
+            tailscale_url = ts_status.https_url
+        }
+
+        let (direct_listener, direct_listening, actual_direct_port): (Option<std.os.Fd>, bool, u16) = if direct_en {
+            match (try tr_http_server.bind_listener("0.0.0.0", direct_port)) {
+                .Ok(dl) => {
+                    let p: u16 = std.sys.Net.local_port(dl) ?? direct_port
+                    (.Some(move dl), true, p)
+                }
+                .Err(e) => {
+                    std.sys.Stdio.eprintln("warning: failed to bind direct listener on 0.0.0.0:$direct_port: $e")
+                    (.None, false, direct_port)
+                }
+            }
+        } else {
+            (.None, false, direct_port)
+        }
+        defer {
+            match move direct_listener {
+                .Some(fd) => std.sys.Net.close_quiet(move fd),
+                .None => {},
+            }
+        }
+
+        let init_state: HostState = host_state_new(
+            web_dir,
+            direct_en,
+            actual_direct_port,
+            direct_tok,
+            adv_ip,
+            tailscale_url,
+            settings_path,
+            default_downloads_dir(),
+            default_desktop_dir(),
+        )
+        init_state.direct_listening = direct_listening
+        match (try print_startup_banner(cli.bind_ip, actual_port, init_state)) {
+            .Ok(_) => {}
+            .Err(e) => {
+                host_state_close(move init_state)
+                fail e
+            }
+        }
+
+        let state_lock: std.sync.Mutex<HostState> = std.sync.Mutex.new(move init_state)
+        let def_cfg: tr_http_server.LoopConfig = tr_http_server.loop_config_default()
+        let loop_cfg = tr_http_server.LoopConfig {
+            max_requests: cli.max_requests,
+            tick_ms: def_cfg.tick_ms,
+            max_body_bytes: def_cfg.max_body_bytes,
+        }
+
+        let loop_res = try tr_http_server.run_dual_server_loop(
+            primary_listener,
+            direct_listener,
+            loop_cfg,
+            { req, body, is_direct =>
+                std.sync.Mutex.with(state_lock) { mut st =>
+                    host_handle_request(mut st, req, body, is_direct)
+                }
+            },
+            { =>
+                std.sync.Mutex.with(state_lock) { mut st =>
+                    host_tick(mut st)
+                    true
+                }
+            },
+        )
+        let final_state: HostState = std.sync.Mutex.into_inner(move state_lock)
+        host_state_close(move final_state)
+        loop_res?
+    }
+}

@@ -1,0 +1,1179 @@
+// Unified WebRTC peer session engine:
+// non-blocking UDP socket, RFC 7983 demux (STUN / DTLS / SRTP+SRTCP),
+// SDP offer/answer negotiation, H.264/H.265 RTP packetization,
+// NACK retransmission cache, and SCTP/DCEP DataChannel transport.
+
+priv const RTX_CACHE_CAP: u64 = 2048
+priv const MAX_UDP_RECV_BYTES: u64 = 2048
+priv const CC_ALG_HMAC_SHA1: u32 = 0
+priv const CC_ALG_HMAC_SHA256: u32 = 2
+
+@derive(Copy)
+pub struct RtcSessionStats {
+    pub packets_sent: u64,
+    pub bytes_sent: u64,
+    pub packets_recv: u64,
+    pub frames_sent: u64,
+    pub audio_packets_sent: u64,
+    pub dtls_established: bool,
+    pub ice_nominated: bool,
+    pub target_bitrate_bps: u64,
+}
+
+pub struct SctpAssoc {
+    pub established: bool,
+    pub local_port: u16,
+    pub peer_port: u16,
+    pub local_vtag: u32,
+    pub peer_vtag: u32,
+    pub next_tsn: u32,
+    pub peer_cum_tsn: u32,
+    pub has_peer_tsn: bool,
+    pub packets_recv: u64,
+    pub messages_recv: u64,
+    pub dc_input_open: bool,
+    priv cookie_secret: [u8; 32],
+    priv reasm_active: bool,
+    priv reasm_ppid: u32,
+    priv reasm_stream_id: u16,
+    priv reasm_buf: std.bytes.Bytes,
+    priv dc_stream_id: u16,
+    priv dc_stream_seq: u16,
+}
+
+pub linear struct RtcSession {
+    pub sock: std.os.Fd,
+    pub local_port: u16,
+    pub local_ip: str,
+    pub ice_ufrag: str,
+    pub ice_pwd: str,
+    pub remote_ufrag: str,
+    pub remote_pwd: str,
+    pub peer_addr: Option<std.sys.SocketAddr>,
+    pub dtls: DtlsServer,
+    pub srtp_tx: Option<SrtpContext>,
+    pub srtp_audio_tx: Option<SrtpContext>,
+    pub srtp_rx: Option<SrtpContext>,
+    pub sctp: SctpAssoc,
+    pub bwe: Bwe,
+    pub video_ssrc: u32,
+    pub video_pt: u8,
+    pub video_seq: u16,
+    pub video_codec: RtpVideoCodec,
+    pub audio_ssrc: u32,
+    pub audio_pt: u8,
+    pub audio_seq: u16,
+    pub audio_packets_sent: u64,
+    pub rtx_cache: Vec<Vec<u8>>,
+    pub stats: RtcSessionStats,
+    pub keyframe_requested: bool,
+    priv rtp_sender: RtpSender,
+    priv fir_state: RtcpFirState,
+    priv has_sdp_offer: bool,
+    priv sdp_version: u32,
+}
+
+// ---- Hex, random, and crypto helpers ----
+
+priv fn hex_lower_nibble(n: u8) -> u8 {
+    if n < 10 {
+        0x30 + n
+    } else {
+        0x61 + (n - 10)
+    }
+}
+
+priv fn bytes_to_hex_lower(src: [u8]) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len() * 2)
+    let i: u64 = 0
+    while i < src.len() {
+        let b: u8 = src[i]
+        out.push_byte(hex_lower_nibble((b >> 4) & 0x0F))
+        out.push_byte(hex_lower_nibble(b & 0x0F))
+        i = i + 1
+    }
+    out.into_str_lossy()
+}
+
+priv fn random_u32_nonzero() -> u32 needs { CryptoSys } {
+    let raw: Vec<u8> = random_bytes(4)
+    let v: u32 = rd_be32(raw.view_of(), 0)
+    if v == 0 { 0x54524301 } else { v }
+}
+
+priv fn hmac_sha1_bytes(key: [u8], data: [u8]) -> [u8; 20] needs { CryptoSys } {
+    let out: [u8; 20] = [0; 20]
+    let dummy: [u8; 1] = [0]
+    let k_ptr: [u8] = if key.len() == 0 { dummy } else { key }
+    let d_ptr: [u8] = if data.len() == 0 { dummy } else { data }
+    CryptoSys.cc_hmac(
+        CC_ALG_HMAC_SHA1,
+        k_ptr,
+        std.ffi.CSize.from_u64(key.len()),
+        d_ptr,
+        std.ffi.CSize.from_u64(data.len()),
+        mut out,
+    )
+    out
+}
+
+priv fn hmac_sha256_bytes(key: [u8], data: [u8]) -> [u8; 32] needs { DtlsCryptoSys } {
+    let out: [u8; 32] = [0; 32]
+    let dummy: [u8; 1] = [0]
+    let k_ptr: [u8] = if key.len() == 0 { dummy } else { key }
+    let d_ptr: [u8] = if data.len() == 0 { dummy } else { data }
+    DtlsCryptoSys.cc_hmac(
+        CC_ALG_HMAC_SHA256,
+        k_ptr,
+        std.ffi.CSize.from_u64(key.len()),
+        d_ptr,
+        std.ffi.CSize.from_u64(data.len()),
+        mut out,
+    )
+    out
+}
+
+priv fn socket_addr_to_peer_addr(addr: std.sys.SocketAddr) -> PeerAddr {
+    match addr {
+        .V4 { ip, port } => peer_addr_v4(std.sys.Ipv4Addr.bits(ip), port),
+        .V6 { ip, port, scope_id } => {
+            let oct: [u8; 16] = std.sys.Ipv6Addr.octets(ip)
+            let w0: u32 = read_be32(oct, 0)
+            let w1: u32 = read_be32(oct, 4)
+            let w2: u32 = read_be32(oct, 8)
+            let w3: u32 = read_be32(oct, 12)
+            peer_addr_v6(w0, w1, w2, w3, port, scope_id)
+        }
+    }
+}
+
+priv fn send_udp(mut sess: RtcSession, addr: std.sys.SocketAddr, data: [u8]) -> bool needs { std.sys.Net } {
+    if data.len() == 0 {
+        return true
+    }
+    match (try std.sys.Net.send_to(sess.sock, addr, data)) {
+        .Ok(sent) => {
+            sess.stats.packets_sent = sess.stats.packets_sent + 1
+            sess.stats.bytes_sent = sess.stats.bytes_sent + sent
+            true
+        }
+        .Err(_) => false,
+    }
+}
+
+priv fn sctp_assoc_new() -> SctpAssoc needs { CryptoSys } {
+    let sec_vec: Vec<u8> = random_bytes(32)
+    let sec: [u8; 32] = [0; 32]
+    let i: u64 = 0
+    while i < 32 {
+        sec[i] = sec_vec[i]
+        i = i + 1
+    }
+    SctpAssoc {
+        established: false,
+        local_port: SCTP_DEFAULT_PORT,
+        peer_port: SCTP_DEFAULT_PORT,
+        local_vtag: 0,
+        peer_vtag: 0,
+        next_tsn: 1,
+        peer_cum_tsn: 0,
+        has_peer_tsn: false,
+        packets_recv: 0,
+        messages_recv: 0,
+        dc_input_open: false,
+        cookie_secret: sec,
+        reasm_active: false,
+        reasm_ppid: 0,
+        reasm_stream_id: 0,
+        reasm_buf: std.bytes.Bytes.new(),
+        dc_stream_id: 0,
+        dc_stream_seq: 0,
+    }
+}
+
+// ---- STUN Binding Request verification & response ----
+
+priv fn parse_pre_offer_binding_request(pkt: [u8], local_ufrag: [u8]) -> Option<ParsedBindingRequest> {
+    let hdr: StunHeader = match (try parse_header(pkt)) {
+        .Ok(h) => h,
+        .Err(_) => return .None,
+    }
+    if hdr.msg_type != STUN_METHOD_BINDING_REQUEST {
+        return .None
+    }
+
+    let use_candidate: bool = false
+    let saw_username: bool = false
+    let saw_mi: bool = false
+    let saw_mi256: bool = false
+    let saw_fp: bool = false
+    let fp_valid: bool = false
+    let mi_attr_off: u64 = 0
+    let mi_val_off: u64 = 0
+    let mi_len: u16 = 0
+    let mi_is_sha256: bool = false
+
+    let offset: u64 = STUN_HEADER_LEN
+    let done: bool = false
+    while !done {
+        let attr_opt: Option<StunAttr> = match (try next_attr(pkt, hdr.end, offset)) {
+            .Ok(a) => a,
+            .Err(_) => return .None,
+        }
+        match attr_opt {
+            .None => {
+                done = true
+            }
+            .Some(attr) => {
+                if saw_fp {
+                    return .None
+                }
+                if attr.attr_type == STUN_ATTR_MESSAGE_INTEGRITY {
+                    if saw_mi || saw_mi256 || attr.attr_len.to_u64() != STUN_MI_LEN {
+                        return .None
+                    }
+                    saw_mi = true
+                    mi_attr_off = attr.attr_off
+                    mi_val_off = attr.val_off
+                    mi_len = attr.attr_len
+                    mi_is_sha256 = false
+                } else if attr.attr_type == STUN_ATTR_MESSAGE_INTEGRITY_SHA256 {
+                    if saw_mi256 || attr.attr_len.to_u64() != STUN_MI_SHA256_LEN {
+                        return .None
+                    }
+                    saw_mi256 = true
+                    mi_attr_off = attr.attr_off
+                    mi_val_off = attr.val_off
+                    mi_len = attr.attr_len
+                    mi_is_sha256 = true
+                } else if attr.attr_type == STUN_ATTR_FINGERPRINT {
+                    if (!saw_mi && !saw_mi256) || !verify_fingerprint(pkt, attr.attr_off, attr.val_off, attr.attr_len) {
+                        return .None
+                    }
+                    saw_fp = true
+                    fp_valid = true
+                } else if !saw_mi && !saw_mi256 {
+                    if attr.attr_type == STUN_ATTR_USE_CANDIDATE {
+                        use_candidate = true
+                    } else if attr.attr_type == STUN_ATTR_USERNAME {
+                        let ulen: u64 = attr.attr_len.to_u64()
+                        if ulen <= local_ufrag.len() + 1 {
+                            return .None
+                        }
+                        if !ct_eq(pkt, attr.val_off, local_ufrag, 0, local_ufrag.len()) {
+                            return .None
+                        }
+                        if pkt[attr.val_off + local_ufrag.len()] != 0x3A {
+                            return .None
+                        }
+                        saw_username = true
+                    }
+                }
+                offset = attr.next_off
+            }
+        }
+    }
+
+    if !saw_username || (!saw_mi && !saw_mi256) {
+        return .None
+    }
+    .Some(ParsedBindingRequest {
+        use_candidate: use_candidate,
+        saw_username: saw_username,
+        tx_off: hdr.tx_off,
+        mi_attr_off: mi_attr_off,
+        mi_val_off: mi_val_off,
+        mi_len: mi_len,
+        mi_is_sha256: mi_is_sha256,
+        has_fp: saw_fp,
+        fp_valid: fp_valid,
+    })
+}
+
+priv fn handle_stun_packet(mut sess: RtcSession, pkt: [u8], src_addr: std.sys.SocketAddr) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
+    let local_ufrag_bytes: Vec<u8> = std.bytes.of_str(sess.ice_ufrag)
+    let parsed_opt: Option<ParsedBindingRequest> = if sess.remote_ufrag.len() > 0 {
+        let remote_ufrag_bytes: Vec<u8> = std.bytes.of_str(sess.remote_ufrag)
+        let expected_uname: std.bytes.Bytes = match (try build_username(local_ufrag_bytes.view_of(), remote_ufrag_bytes.view_of())) {
+            .Ok(u) => u,
+            .Err(_) => return (),
+        }
+        match (try parse_binding_request(pkt, expected_uname.view_of())) {
+            .Ok(req) => .Some(req),
+            .Err(_) => .None,
+        }
+    } else {
+        parse_pre_offer_binding_request(pkt, local_ufrag_bytes.view_of())
+    }
+
+    let req: ParsedBindingRequest = match parsed_opt {
+        .Some(r) => r,
+        .None => return (),
+    }
+
+    let attr_total_len: u16 = if req.mi_is_sha256 { 36 } else { 24 }
+    let mi_input: std.bytes.Bytes = match (try prepare_mi_input(pkt, req.mi_attr_off, attr_total_len)) {
+        .Ok(b) => b,
+        .Err(_) => return (),
+    }
+
+    let pwd_bytes: Vec<u8> = std.bytes.of_str(sess.ice_pwd)
+    let mi_valid: bool = if req.mi_is_sha256 {
+        let mac: [u8; 32] = hmac_sha256_bytes(pwd_bytes.view_of(), mi_input.view_of())
+        ct_eq(pkt, req.mi_val_off, mac, 0, STUN_MI_SHA256_LEN)
+    } else {
+        let mac: [u8; 20] = hmac_sha1_bytes(pwd_bytes.view_of(), mi_input.view_of())
+        ct_eq(pkt, req.mi_val_off, mac, 0, STUN_MI_LEN)
+    }
+
+    if !mi_valid {
+        return ()
+    }
+
+    sess.peer_addr = .Some(src_addr)
+    sess.stats.ice_nominated = true
+
+    let tx_id: [u8] = pkt[req.tx_off..req.tx_off + STUN_TX_ID_LEN]
+    let mapped: PeerAddr = socket_addr_to_peer_addr(src_addr)
+    let resp_unsigned: std.bytes.Bytes = match (try build_binding_response_unsigned(tx_id, mapped, req.mi_is_sha256)) {
+        .Ok(b) => b,
+        .Err(_) => return (),
+    }
+
+    if req.mi_is_sha256 {
+        let resp_mac: [u8; 32] = hmac_sha256_bytes(pwd_bytes.view_of(), resp_unsigned.view_of())
+        match (try finalize_mi_and_fingerprint(mut resp_unsigned, resp_mac, true)) {
+            .Ok(_) => {}
+            .Err(_) => return (),
+        }
+    } else {
+        let resp_mac: [u8; 20] = hmac_sha1_bytes(pwd_bytes.view_of(), resp_unsigned.view_of())
+        match (try finalize_mi_and_fingerprint(mut resp_unsigned, resp_mac, false)) {
+            .Ok(_) => {}
+            .Err(_) => return (),
+        }
+    }
+
+    let _ = send_udp(mut sess, src_addr, resp_unsigned.view_of())
+}
+
+// ---- SCTP over DTLS handling ----
+
+priv fn sctp_send_encrypted(
+    mut sess: RtcSession,
+    reply_addr: std.sys.SocketAddr,
+    src_port: u16,
+    dst_port: u16,
+    vtag: u32,
+    chunks: std.bytes.Bytes,
+) -> bool needs { std.sys.Net, DtlsCryptoSys } {
+    let pkt: std.bytes.Bytes = match encode_packet(src_port, dst_port, vtag, chunks) {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let rec: Vec<u8> = match (try encrypt_app_data(mut sess.dtls, pkt.view_of())) {
+        .Ok(r) => r,
+        .Err(_) => return false,
+    }
+    send_udp(mut sess, reply_addr, rec.view_of())
+}
+
+priv fn sctp_cookie_mac(secret: [u8], body: [u8]) -> [u8; 16] needs { DtlsCryptoSys } {
+    let full: [u8; 32] = hmac_sha256_bytes(secret, body)
+    let tag: [u8; 16] = [0; 16]
+    let i: u64 = 0
+    while i < 16 {
+        tag[i] = full[i]
+        i = i + 1
+    }
+    tag
+}
+
+priv fn sctp_ct_eq_16(a: [u8], b: [u8]) -> bool {
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < 16 {
+        diff = diff | (a[i] ^ b[i])
+        i = i + 1
+    }
+    diff == 0
+}
+
+priv fn sctp_handle_packet(
+    mut sess: RtcSession,
+    move plain_vec: Vec<u8>,
+    reply_addr: std.sys.SocketAddr,
+    mut out_payloads: Vec<Vec<u8>>,
+) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
+    let pkt: std.bytes.Bytes = std.bytes.Bytes.from_vec(move plain_vec)
+    if !verify_packet_crc32c(pkt) {
+        return ()
+    }
+    let hdr: SctpHeader = match decode_header(pkt) {
+        .Some(h) => h,
+        .None => return (),
+    }
+    sess.sctp.packets_recv = sess.sctp.packets_recv + 1
+
+    let need_sack: bool = false
+    let offset: u64 = SCTP_HEADER_LEN
+    while offset < pkt.len() {
+        let span: SctpChunkSpan = match decode_chunk_at(pkt, offset) {
+            .Some(s) => s,
+            .None => break,
+        }
+
+        if span.chunk_type == SCTP_CHUNK_INIT {
+            let init_opt: Option<SctpInit> = decode_init(pkt, span.body_offset, span.body_len)
+            match init_opt {
+                .Some(init) => {
+                    let local_vtag: u32 = random_u32_nonzero()
+                    let local_tsn: u32 = random_u32_nonzero()
+                    sess.sctp.local_port = hdr.dst_port
+                    sess.sctp.peer_port = hdr.src_port
+                    sess.sctp.local_vtag = local_vtag
+                    sess.sctp.peer_vtag = init.init_tag
+                    sess.sctp.next_tsn = local_tsn
+                    sess.sctp.peer_cum_tsn = sub_u32_wrap(init.init_tsn, 1)
+                    sess.sctp.has_peer_tsn = false
+
+                    let cb: SctpCookieBody = SctpCookieBody {
+                        magic: SCTP_COOKIE_MAGIC,
+                        local_vtag: local_vtag,
+                        peer_vtag: init.init_tag,
+                        local_init_tsn: local_tsn,
+                        peer_init_tsn: init.init_tsn,
+                        peer_rwnd: init.a_rwnd,
+                        timestamp_ms: std.perf.now_ns() / 1000000,
+                    }
+                    let cookie_body: std.bytes.Bytes = encode_cookie_body(cb)
+                    let mac: [u8; 16] = sctp_cookie_mac(sess.sctp.cookie_secret, cookie_body.view_of())
+                    let cookie: std.bytes.Bytes = std.bytes.Bytes.with_capacity(SCTP_COOKIE_SIZE)
+                    cookie.push_bytes(cookie_body.view_of())
+                    cookie.push_bytes(mac)
+
+                    let ack_init: SctpInit = SctpInit {
+                        init_tag: local_vtag,
+                        a_rwnd: SCTP_DEFAULT_RWND,
+                        out_streams: SCTP_MAX_STREAMS,
+                        in_streams: SCTP_MAX_STREAMS,
+                        init_tsn: local_tsn,
+                    }
+                    let chunk: std.bytes.Bytes = encode_init_ack(ack_init, cookie, true)
+                    let _ = sctp_send_encrypted(mut sess, reply_addr, hdr.dst_port, hdr.src_port, init.init_tag, chunk)
+                }
+                .None => {}
+            }
+        } else if span.chunk_type == SCTP_CHUNK_COOKIE_ECHO {
+            if span.body_len >= SCTP_COOKIE_SIZE {
+                let c_body: [u8] = pkt.view_of()[span.body_offset..span.body_offset + SCTP_COOKIE_BODY_SIZE]
+                let c_mac: [u8] = pkt.view_of()[span.body_offset + SCTP_COOKIE_BODY_SIZE..span.body_offset + SCTP_COOKIE_SIZE]
+                let expected_mac: [u8; 16] = sctp_cookie_mac(sess.sctp.cookie_secret, c_body)
+                if sctp_ct_eq_16(c_mac, expected_mac) {
+                    match decode_cookie_body(pkt, span.body_offset, SCTP_COOKIE_BODY_SIZE) {
+                        .Some(cb) => {
+                            if cb.magic == SCTP_COOKIE_MAGIC {
+                                sess.sctp.established = true
+                                sess.sctp.local_port = hdr.dst_port
+                                sess.sctp.peer_port = hdr.src_port
+                                sess.sctp.local_vtag = cb.local_vtag
+                                sess.sctp.peer_vtag = cb.peer_vtag
+                                sess.sctp.next_tsn = cb.local_init_tsn
+                                sess.sctp.peer_cum_tsn = sub_u32_wrap(cb.peer_init_tsn, 1)
+                                sess.sctp.has_peer_tsn = false
+                                let ack_chunk: std.bytes.Bytes = encode_cookie_ack()
+                                let _ = sctp_send_encrypted(mut sess, reply_addr, hdr.dst_port, hdr.src_port, cb.peer_vtag, ack_chunk)
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            }
+        } else if span.chunk_type == SCTP_CHUNK_HEARTBEAT {
+            match encode_heartbeat_ack(pkt, span.body_offset, span.body_len) {
+                .Some(hb_ack) => {
+                    let _ = sctp_send_encrypted(mut sess, reply_addr, hdr.dst_port, hdr.src_port, sess.sctp.peer_vtag, hb_ack)
+                }
+                .None => {}
+            }
+        } else if span.chunk_type == SCTP_CHUNK_DATA {
+            match decode_data_header(span.flags, pkt, span.body_offset, span.body_len) {
+                .Some(dh) => {
+                    if !sess.sctp.has_peer_tsn {
+                        sess.sctp.has_peer_tsn = true
+                        sess.sctp.peer_cum_tsn = dh.tsn
+                    } else if dh.tsn == add_u32_wrap(sess.sctp.peer_cum_tsn, 1) || tsn_gt(dh.tsn, sess.sctp.peer_cum_tsn) {
+                        sess.sctp.peer_cum_tsn = dh.tsn
+                    }
+                    need_sack = true
+
+                    let pay_off: u64 = span.body_offset + SCTP_DATA_HEADER_LEN
+                    let pay_len: u64 = span.body_len - SCTP_DATA_HEADER_LEN
+                    if (dh.flags & SCTP_DATA_FLAG_B) != 0 {
+                        sess.sctp.reasm_buf.clear()
+                        sess.sctp.reasm_active = true
+                        sess.sctp.reasm_ppid = dh.ppid
+                        sess.sctp.reasm_stream_id = dh.stream_id
+                    }
+                    if sess.sctp.reasm_active && (sess.sctp.reasm_buf.len() + pay_len) <= DATACHANNEL_MAX_MESSAGE_SIZE {
+                        sess.sctp.reasm_buf.push_bytes(pkt.view_of()[pay_off..pay_off + pay_len])
+                    } else if sess.sctp.reasm_active {
+                        sess.sctp.reasm_active = false
+                        sess.sctp.reasm_buf.clear()
+                    }
+
+                    if (dh.flags & SCTP_DATA_FLAG_E) != 0 && sess.sctp.reasm_active {
+                        sess.sctp.reasm_active = false
+                        let msg_len: u64 = sess.sctp.reasm_buf.len()
+                        let msg_vec: Vec<u8> = Vec.filled(msg_len, 0u8)
+                        if msg_len > 0 {
+                            let dst_slice: [u8] = msg_vec.items.slice_mut(0, msg_len)
+                            let src_slice: [u8] = sess.sctp.reasm_buf.view_of()
+                            let mi: u64 = 0
+                            while mi < msg_len {
+                                dst_slice[mi] = src_slice[mi]
+                                mi = mi + 1
+                            }
+                        }
+                        let ppid: u32 = sess.sctp.reasm_ppid
+                        let sid: u16 = sess.sctp.reasm_stream_id
+                        sess.sctp.reasm_buf.clear()
+
+                        if ppid == SCTP_PPID_DCEP {
+                            let msg_bytes: std.bytes.Bytes = std.bytes.Bytes.from_vec(move msg_vec)
+                            match decode_dcep_open_header(msg_bytes, 0, msg_bytes.len()) {
+                                .Some(open_hdr) => {
+                                    let l_off: u64 = 12
+                                    let l_len: u64 = open_hdr.label_len.to_u64()
+                                    let label: str = if l_off + l_len <= msg_bytes.len() {
+                                        match (try std.text.from_utf8_slice(msg_bytes.view_of()[l_off..l_off + l_len])) {
+                                            .Ok(s) => s,
+                                            .Err(_) => "",
+                                        }
+                                    } else {
+                                        ""
+                                    }
+                                    if label == "input" || (!sess.sctp.dc_input_open && label != "mouse") {
+                                        sess.sctp.dc_stream_id = sid
+                                        sess.sctp.dc_stream_seq = 0
+                                        sess.sctp.dc_input_open = true
+                                    }
+                                    let ack_payload: std.bytes.Bytes = encode_dcep_ack()
+                                    let tsn: u32 = sess.sctp.next_tsn
+                                    sess.sctp.next_tsn = add_u32_wrap(tsn, 1)
+                                    let ack_hdr: SctpDataHeader = SctpDataHeader {
+                                        flags: SCTP_DATA_FLAG_B | SCTP_DATA_FLAG_E | SCTP_DATA_FLAG_U,
+                                        tsn: tsn,
+                                        stream_id: sid,
+                                        stream_seq: 0,
+                                        ppid: SCTP_PPID_DCEP,
+                                    }
+                                    let dchunk: std.bytes.Bytes = encode_data_chunk(ack_hdr, ack_payload)
+                                    let _ = sctp_send_encrypted(mut sess, reply_addr, hdr.dst_port, hdr.src_port, sess.sctp.peer_vtag, dchunk)
+                                }
+                                .None => {}
+                            }
+                        } else if ppid == SCTP_PPID_BINARY || ppid == SCTP_PPID_STRING || is_empty_dc_ppid(ppid) {
+                            sess.sctp.messages_recv = sess.sctp.messages_recv + 1
+                            out_payloads.push(msg_vec)
+                        }
+                    }
+                }
+                .None => {}
+            }
+        } else if span.chunk_type == SCTP_CHUNK_SHUTDOWN {
+            sess.sctp.established = false
+            let sack_or_ack: std.bytes.Bytes = encode_shutdown_ack()
+            let _ = sctp_send_encrypted(mut sess, reply_addr, hdr.dst_port, hdr.src_port, sess.sctp.peer_vtag, sack_or_ack)
+        } else if span.chunk_type == SCTP_CHUNK_ABORT || span.chunk_type == SCTP_CHUNK_SHUTDOWN_COMPLETE {
+            sess.sctp.established = false
+        }
+
+        if span.next_offset <= offset {
+            break
+        }
+        offset = span.next_offset
+    }
+
+    if need_sack && sess.sctp.has_peer_tsn {
+        let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+        let sack: std.bytes.Bytes = encode_sack_chunk(sess.sctp.peer_cum_tsn, SCTP_DEFAULT_RWND, empty, empty)
+        let _ = sctp_send_encrypted(mut sess, reply_addr, hdr.dst_port, hdr.src_port, sess.sctp.peer_vtag, sack)
+    }
+}
+
+// ---- DTLS & SRTCP handlers ----
+
+priv fn handle_dtls_packet(
+    mut sess: RtcSession,
+    pkt: [u8],
+    src_addr: std.sys.SocketAddr,
+    mut out_payloads: Vec<Vec<u8>>,
+) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
+    let reply_addr: std.sys.SocketAddr = match sess.peer_addr {
+        .Some(pa) => pa,
+        .None => src_addr,
+    }
+    if pkt[0] == DTLS_CT_APPLICATION_DATA && sess.dtls.established {
+        match (try decrypt_app_data(mut sess.dtls, pkt)) {
+            .Ok(plain) => {
+                sctp_handle_packet(mut sess, move plain, reply_addr, mut out_payloads)
+            }
+            .Err(_) => {}
+        }
+        return ()
+    }
+
+    let dgrams: Vec<Vec<u8>> = match (try handle_datagram(mut sess.dtls, pkt)) {
+        .Ok(d) => d,
+        .Err(_) => return (),
+    }
+
+    let i: u64 = 0
+    while i < dgrams.len() {
+        let _ = send_udp(mut sess, reply_addr, dgrams[i].view_of())
+        i = i + 1
+    }
+
+    if sess.dtls.established && sess.srtp_tx.is_none() {
+        match sess.dtls.srtp_keys {
+            .Some(km) => {
+                match (try SrtpContext.new(km.server_key, km.server_salt)) {
+                    .Ok(ctx_tx) => { sess.srtp_tx = .Some(ctx_tx) }
+                    .Err(_) => {}
+                }
+                match (try SrtpContext.new(km.server_key, km.server_salt)) {
+                    .Ok(ctx_audio_tx) => { sess.srtp_audio_tx = .Some(ctx_audio_tx) }
+                    .Err(_) => {}
+                }
+                match (try SrtpContext.new(km.client_key, km.client_salt)) {
+                    .Ok(ctx_rx) => { sess.srtp_rx = .Some(ctx_rx) }
+                    .Err(_) => {}
+                }
+            }
+            .None => {}
+        }
+        sess.stats.dtls_established = sess.dtls.established
+    }
+}
+
+priv fn handle_rtcp_packet(mut sess: RtcSession, pkt: [u8]) needs { std.sys.Net, CryptoSys } {
+    let rx: SrtpContext = match sess.srtp_rx {
+        .Some(ctx) => ctx,
+        .None => return (),
+    }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pkt.len())
+    buf.push_bytes(pkt)
+    let unprotect_ok: bool = match (try unprotect_rtcp(mut rx, mut buf)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    sess.srtp_rx = .Some(rx)
+    if !unprotect_ok {
+        return ()
+    }
+
+    let now_ns: u64 = std.perf.now_ns()
+    let now_us: u64 = now_ns / 1000
+    let ev: RtcpEvents = rtcp_parse_compound(buf.view_of(), sess.video_ssrc, now_us, mut sess.fir_state)
+
+    if ev.got_pli || ev.got_fir {
+        sess.keyframe_requested = true
+    }
+    if ev.rtt_ms > 0.0 {
+        bwe_on_rtt(mut sess.bwe, ev.rtt_ms, now_us.to_i64())
+        sess.stats.target_bitrate_bps = sess.bwe.target_bps
+    }
+    if ev.got_nack {
+        match sess.peer_addr {
+            .Some(pa) => {
+                let ni: u64 = 0
+                while ni < ev.nack_seqs.len() {
+                    let seq: u16 = ev.nack_seqs[ni]
+                    let slot_idx: u64 = seq.to_u64() % RTX_CACHE_CAP
+                    if slot_idx < sess.rtx_cache.len() {
+                        let cached: [u8] = sess.rtx_cache[slot_idx].view_of()
+                        if cached.len() >= RTP_HDR_LEN && rd_be16(cached, 2) == seq {
+                            let _ = send_udp(mut sess, pa, cached)
+                        }
+                    }
+                    ni = ni + 1
+                }
+            }
+            .None => {}
+        }
+    }
+}
+
+// ---- Public Session Engine API ----
+
+pub fn rtc_session_new(bind_ip: str, advertised_ip: str) -> RtcSession needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, DtlsError } {
+    let bind_addr: std.sys.SocketAddr = match (try std.sys.SocketAddr.parse_ip(bind_ip, 0)) {
+        .Ok(a) => a,
+        .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, bind_ip),
+    }
+    let fam: std.sys.IpFamily = std.sys.SocketAddr.family(bind_addr)
+    let fd: std.os.Fd = std.sys.Net.socket(fam, std.sys.SockKind.Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.bind(fd, bind_addr)?
+    let bound_port: u16 = std.sys.Net.local_port(fd)?
+    let dtls: DtlsServer = DtlsServer.new()?
+
+    let ice_ufrag: str = bytes_to_hex_lower(random_bytes(4).view_of())
+    let ice_pwd: str = bytes_to_hex_lower(random_bytes(12).view_of())
+    let video_ssrc: u32 = random_u32_nonzero()
+    let raw_audio_ssrc: u32 = random_u32_nonzero()
+    let audio_ssrc: u32 = if raw_audio_ssrc == video_ssrc {
+        video_ssrc ^ 0x01010101
+    } else {
+        raw_audio_ssrc
+    }
+    let local_ip: str = if advertised_ip.len() > 0 {
+        advertised_ip.clone()
+    } else {
+        bind_ip.clone()
+    }
+
+    let rtx_cache: Vec<Vec<u8>> = Vec.with_capacity(RTX_CACHE_CAP)
+    let i: u64 = 0
+    while i < RTX_CACHE_CAP {
+        rtx_cache.push(Vec.new())
+        i = i + 1
+    }
+
+    let bwe: Bwe = bwe_new(0, 0)
+    let target_bps: u64 = bwe.target_bps
+    let sender: RtpSender = rtp_sender_new(video_ssrc, 96, DEFAULT_MAX_PAYLOAD)
+    let sctp: SctpAssoc = sctp_assoc_new()
+
+    RtcSession {
+        sock: move fd,
+        local_port: bound_port,
+        local_ip: local_ip,
+        ice_ufrag: ice_ufrag,
+        ice_pwd: ice_pwd,
+        remote_ufrag: "",
+        remote_pwd: "",
+        peer_addr: .None,
+        dtls: dtls,
+        srtp_tx: .None,
+        srtp_audio_tx: .None,
+        srtp_rx: .None,
+        sctp: sctp,
+        bwe: bwe,
+        video_ssrc: video_ssrc,
+        video_pt: 96,
+        video_seq: sender.seq,
+        video_codec: RtpVideoCodec.H264,
+        audio_ssrc: audio_ssrc,
+        audio_pt: 111,
+        audio_seq: 1,
+        audio_packets_sent: 0,
+        rtx_cache: rtx_cache,
+        stats: RtcSessionStats {
+            packets_sent: 0,
+            bytes_sent: 0,
+            packets_recv: 0,
+            frames_sent: 0,
+            audio_packets_sent: 0,
+            dtls_established: false,
+            ice_nominated: false,
+            target_bitrate_bps: target_bps,
+        },
+        keyframe_requested: false,
+        rtp_sender: sender,
+        fir_state: rtcp_fir_state_new(),
+        has_sdp_offer: false,
+        sdp_version: 2,
+    }
+}
+
+priv fn apply_sdp_offer(mut sess: RtcSession, offer_sdp: str, is_renegotiation: bool) -> str fails { SdpError } {
+    let offer: SdpOffer = parse_offer(offer_sdp)?
+
+    sess.remote_ufrag = offer.remote_ufrag.clone()
+    sess.remote_pwd = offer.remote_pwd.clone()
+    sess.video_pt = if offer.video_pt > 0 { offer.video_pt } else { offer.h264_pt }
+    sess.video_codec = match offer.video_codec {
+        VideoCodec.H264 => RtpVideoCodec.H264,
+        VideoCodec.H265 => RtpVideoCodec.H265,
+    }
+    if offer.audio_pt > 0 {
+        sess.audio_pt = offer.audio_pt
+    }
+
+    if !is_renegotiation {
+        let sender: RtpSender = rtp_sender_new(sess.video_ssrc, sess.video_pt, DEFAULT_MAX_PAYLOAD)
+        if offer.playout_delay_ext_id >= 1 && offer.playout_delay_ext_id <= 14 {
+            rtp_sender_set_playout_delay(mut sender, offer.playout_delay_ext_id)
+        }
+        if offer.twcc_ext_id >= 1 && offer.twcc_ext_id <= 14 {
+            rtp_sender_set_twcc(mut sender, offer.twcc_ext_id)
+        }
+        sess.rtp_sender = sender
+        sess.video_seq = sender.seq
+        if offer.sctp_port > 0 {
+            sess.sctp.local_port = offer.sctp_port
+        }
+    } else {
+        sess.rtp_sender.ssrc = sess.video_ssrc
+        sess.rtp_sender.pt = sess.video_pt
+        sess.rtp_sender.seq = sess.video_seq
+        rtp_sender_set_playout_delay(mut sess.rtp_sender, offer.playout_delay_ext_id)
+        rtp_sender_set_twcc(mut sess.rtp_sender, offer.twcc_ext_id)
+        if offer.sctp_port > 0 && !sess.sctp.established {
+            sess.sctp.local_port = offer.sctp_port
+        }
+        sess.keyframe_requested = true
+        if sess.has_sdp_offer {
+            sess.sdp_version = sess.sdp_version + 1
+        }
+    }
+    sess.has_sdp_offer = true
+
+    let host_ips: Vec<str> = Vec.new()
+    host_ips.push(sess.local_ip.clone())
+
+    let params: SdpAnswerParams = SdpAnswerParams {
+        offer: offer,
+        local_ufrag: sess.ice_ufrag.clone(),
+        local_pwd: sess.ice_pwd.clone(),
+        local_fingerprint: sess.dtls.fingerprint.clone(),
+        local_is_dtls_server: true,
+        video_ssrc: sess.video_ssrc,
+        rtx_ssrc: 0,
+        audio_ssrc: sess.audio_ssrc,
+        accept_audio: true,
+        accept_application: true,
+        sdp_version: sess.sdp_version,
+        local_port: sess.local_port,
+        host_ips: host_ips,
+    }
+    generate_answer(params)?
+}
+
+pub fn rtc_session_handle_offer(mut sess: RtcSession, offer_sdp: str) -> str fails { SdpError } {
+    apply_sdp_offer(mut sess, offer_sdp, false)?
+}
+
+pub fn rtc_session_renegotiate_offer(mut sess: RtcSession, offer_sdp: str) -> str fails { SdpError } {
+    apply_sdp_offer(mut sess, offer_sdp, true)?
+}
+
+pub fn rtc_session_poll_udp(mut sess: RtcSession, max_packets: u64) -> Vec<Vec<u8>> needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
+    let out_payloads: Vec<Vec<u8>> = Vec.new()
+    let recv_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_RECV_BYTES)
+    let count: u64 = 0
+    while count < max_packets {
+        recv_buf.clear()
+        let info: std.sys.DatagramInfo = match (try std.sys.Net.recv_from(sess.sock, mut recv_buf, MAX_UDP_RECV_BYTES)) {
+            .Ok(di) => di,
+            .Err(_) => break,
+        }
+        sess.stats.packets_recv = sess.stats.packets_recv + 1
+        let pkt: [u8] = recv_buf.view_of()
+        if pkt.len() >= 2 {
+            let kind: PktKind = demux_packet(pkt)
+            match kind {
+                .Stun => {
+                    handle_stun_packet(mut sess, pkt, info.addr)
+                }
+                .Dtls => {
+                    handle_dtls_packet(mut sess, pkt, info.addr, mut out_payloads)
+                }
+                .Rtcp => {
+                    handle_rtcp_packet(mut sess, pkt)
+                }
+                .Rtp => {}
+                .Unknown => {}
+            }
+        }
+        count = count + 1
+    }
+    out_payloads
+}
+
+pub fn rtc_session_send_video_frame(mut sess: RtcSession, annexb_nalus: [u8], rtp_ts: u32, is_keyframe: bool) -> u64 needs { std.sys.Net, CryptoSys } {
+    if annexb_nalus.len() == 0 {
+        return 0
+    }
+    let pa: std.sys.SocketAddr = match sess.peer_addr {
+        .Some(a) => a,
+        .None => return 0,
+    }
+    let tx: SrtpContext = match sess.srtp_tx {
+        .Some(ctx) => ctx,
+        .None => return 0,
+    }
+
+    sess.rtp_sender.ssrc = sess.video_ssrc
+    sess.rtp_sender.pt = sess.video_pt
+    sess.rtp_sender.seq = sess.video_seq
+
+    let empty: [u8; 0] = []
+    let pkts: Vec<std.bytes.Bytes> = match sess.video_codec {
+        RtpVideoCodec.H264 => h264_packetize_frame(
+            mut sess.rtp_sender,
+            annexb_nalus,
+            NalFraming.AnnexB,
+            rtp_ts,
+            is_keyframe,
+            empty,
+            empty,
+        ),
+        RtpVideoCodec.H265 => h265_packetize_frame(
+            mut sess.rtp_sender,
+            annexb_nalus,
+            NalFraming.AnnexB,
+            rtp_ts,
+            is_keyframe,
+            empty,
+            empty,
+            empty,
+        ),
+    }
+    sess.video_seq = sess.rtp_sender.seq
+
+    let sent_pkts: u64 = 0
+    let now_us: i64 = (std.perf.now_ns() / 1000).to_i64()
+    let i: u64 = 0
+    while i < pkts.len() {
+        let pkt: std.bytes.Bytes = pkts[i].clone()
+        let seq: u16 = if pkt.len() >= RTP_HDR_LEN { rd_be16(pkt.view_of(), 2) } else { 0 }
+        let protected: bool = match (try protect_rtp(mut tx, mut pkt)) {
+            .Ok(_) => true,
+            .Err(_) => false,
+        }
+        if protected {
+            let wire_vec: Vec<u8> = std.bytes.Bytes.into_vec(move pkt)
+            let slot_idx: u64 = seq.to_u64() % RTX_CACHE_CAP
+            sess.rtx_cache[slot_idx] = wire_vec.clone()
+            if send_udp(mut sess, pa, wire_vec.view_of()) {
+                sent_pkts = sent_pkts + 1
+                sent_estimator_update(mut sess.bwe, now_us, wire_vec.len())
+            }
+        }
+        i = i + 1
+    }
+
+    sess.srtp_tx = .Some(tx)
+    if sent_pkts > 0 {
+        sess.stats.frames_sent = sess.stats.frames_sent + 1
+        if is_keyframe {
+            sess.keyframe_requested = false
+        }
+    }
+    sess.stats.target_bitrate_bps = sess.bwe.target_bps
+    sent_pkts
+}
+
+pub fn rtc_session_send_audio_packet(mut sess: RtcSession, opus_payload: [u8], rtp_ts_48k: u32) -> bool needs { std.sys.Net, CryptoSys } {
+    if opus_payload.len() == 0 {
+        return false
+    }
+    let pa: std.sys.SocketAddr = match sess.peer_addr {
+        .Some(a) => a,
+        .None => return false,
+    }
+    let tx: SrtpContext = match sess.srtp_audio_tx {
+        .Some(ctx) => ctx,
+        .None => return false,
+    }
+
+    let seq: u16 = sess.audio_seq
+    sess.audio_seq = add_u16_wrap(seq, 1)
+
+    let pkt: std.bytes.Bytes = std.bytes.Bytes.with_capacity(RTP_HDR_LEN + opus_payload.len() + 16)
+    pkt.push_byte(0x80)
+    pkt.push_byte(sess.audio_pt & 0x7F)
+    pkt.push_u16_be(seq)
+    pkt.push_u32_be(rtp_ts_48k)
+    pkt.push_u32_be(sess.audio_ssrc)
+    pkt.push_bytes(opus_payload)
+
+    let protected: bool = match (try protect_rtp(mut tx, mut pkt)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    sess.srtp_audio_tx = .Some(tx)
+    if !protected {
+        return false
+    }
+
+    if send_udp(mut sess, pa, pkt.view_of()) {
+        sess.audio_packets_sent = sess.audio_packets_sent + 1
+        sess.stats.audio_packets_sent = sess.audio_packets_sent
+        true
+    } else {
+        false
+    }
+}
+
+priv fn send_srtcp_sr_with_ctx(
+    mut sess: RtcSession,
+    pa: std.sys.SocketAddr,
+    mut tx: SrtpContext,
+    sender: RtpSender,
+    clock_rate_hz: u32,
+    now_us: u64,
+    now_ms: u64,
+) -> bool needs { std.sys.Net, CryptoSys } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    let built: bool = match (try rtcp_build_sr_clock(sender, clock_rate_hz, now_us, now_ms, mut buf)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !built {
+        return false
+    }
+    let protected: bool = match (try protect_rtcp(mut tx, mut buf)) {
+        .Ok(_) => true,
+        .Err(_) => false,
+    }
+    if !protected {
+        return false
+    }
+    send_udp(mut sess, pa, buf.view_of())
+}
+
+pub fn rtc_session_send_rtcp_sr(mut sess: RtcSession) -> bool needs { std.sys.Net, CryptoSys } {
+    let pa: std.sys.SocketAddr = match sess.peer_addr {
+        .Some(a) => a,
+        .None => return false,
+    }
+    let tx: SrtpContext = match sess.srtp_tx {
+        .Some(ctx) => ctx,
+        .None => return false,
+    }
+    let now_ns: u64 = std.perf.now_ns()
+    let now_us: u64 = now_ns / 1000
+    let now_ms: u64 = now_ns / 1000000
+
+    let video_ok: bool = send_srtcp_sr_with_ctx(
+        mut sess,
+        pa,
+        mut tx,
+        sess.rtp_sender,
+        DEFAULT_CLOCK_RATE_HZ,
+        now_us,
+        now_ms,
+    )
+    sess.srtp_tx = .Some(tx)
+
+    if sess.audio_packets_sent > 0 {
+        match sess.srtp_audio_tx {
+            .Some(ctx) => {
+                let atx: SrtpContext = ctx
+                let audio_sender: RtpSender = rtp_sender_new(sess.audio_ssrc, sess.audio_pt, DEFAULT_MAX_PAYLOAD)
+                audio_sender.packets_sent = sess.audio_packets_sent.to_u32()
+                let _ = send_srtcp_sr_with_ctx(
+                    mut sess,
+                    pa,
+                    mut atx,
+                    audio_sender,
+                    48000,
+                    now_us,
+                    now_ms,
+                )
+                sess.srtp_audio_tx = .Some(atx)
+            }
+            .None => {}
+        }
+    }
+    video_ok
+}
+
+pub fn rtc_session_send_datachannel(mut sess: RtcSession, payload: [u8], is_binary: bool) -> bool needs { std.sys.Net, DtlsCryptoSys } {
+    if !sess.sctp.established || !sess.dtls.established {
+        return false
+    }
+    if payload.len() > DATACHANNEL_MAX_MESSAGE_SIZE {
+        return false
+    }
+    let pa: std.sys.SocketAddr = match sess.peer_addr {
+        .Some(a) => a,
+        .None => return false,
+    }
+
+    let base_ppid: u32 = if is_binary { SCTP_PPID_BINARY } else { SCTP_PPID_STRING }
+    let ppid: u32 = normalize_empty_dc_ppid(base_ppid, payload.len())
+    let payload_bytes: std.bytes.Bytes = std.bytes.Bytes.with_capacity(payload.len())
+    payload_bytes.push_bytes(payload)
+
+    let total_chunks: u64 = chunk_count_for_message(payload.len(), SCTP_MAX_CHUNK_PAYLOAD)
+    let stream_id: u16 = sess.sctp.dc_stream_id
+    let stream_seq: u16 = sess.sctp.dc_stream_seq
+    sess.sctp.dc_stream_seq = add_u16_wrap(stream_seq, 1)
+
+    let idx: u64 = 0
+    while idx < total_chunks {
+        let off: u64 = idx * SCTP_MAX_CHUNK_PAYLOAD
+        let rem: u64 = if payload.len() > off { payload.len() - off } else { 0 }
+        let chunk_len: u64 = if rem > SCTP_MAX_CHUNK_PAYLOAD { SCTP_MAX_CHUNK_PAYLOAD } else { rem }
+        let tsn: u32 = sess.sctp.next_tsn
+        sess.sctp.next_tsn = add_u32_wrap(tsn, 1)
+
+        let hdr: SctpDataHeader = SctpDataHeader {
+            flags: fragment_flags(idx, total_chunks, false),
+            tsn: tsn,
+            stream_id: stream_id,
+            stream_seq: stream_seq,
+            ppid: ppid,
+        }
+        let dchunk: std.bytes.Bytes = encode_data_chunk_slice(hdr, payload_bytes, off, chunk_len)
+        if !sctp_send_encrypted(mut sess, pa, sess.sctp.local_port, sess.sctp.peer_port, sess.sctp.peer_vtag, dchunk) {
+            return false
+        }
+        idx = idx + 1
+    }
+    true
+}
+
+pub fn rtc_session_take_keyframe_request(mut sess: RtcSession) -> bool {
+    let requested: bool = sess.keyframe_requested
+    sess.keyframe_requested = false
+    requested
+}
+
+pub fn rtc_session_set_bitrate_limits(mut sess: RtcSession, min_kbps: u32, max_kbps: u32) {
+    let min_bps: u64 = min_kbps.to_u64() * 1000
+    let max_bps: u64 = max_kbps.to_u64() * 1000
+    bwe_set_limits(mut sess.bwe, min_bps, max_bps)
+    sess.stats.target_bitrate_bps = sess.bwe.target_bps
+}
+
+pub fn rtc_session_target_bitrate_kbps(sess: RtcSession) -> u32 {
+    let kbps: u64 = sess.stats.target_bitrate_bps / 1000
+    if kbps < 1 {
+        1
+    } else if kbps > 1000000 {
+        1000000
+    } else {
+        kbps.to_u32()
+    }
+}
+
+pub fn rtc_session_is_hevc(sess: RtcSession) -> bool {
+    sess.video_codec is .H265
+}
+
+pub fn rtc_session_stats(sess: RtcSession) -> RtcSessionStats {
+    RtcSessionStats {
+        packets_sent: sess.stats.packets_sent,
+        bytes_sent: sess.stats.bytes_sent,
+        packets_recv: sess.stats.packets_recv,
+        frames_sent: sess.stats.frames_sent,
+        audio_packets_sent: sess.audio_packets_sent,
+        dtls_established: sess.dtls.established,
+        ice_nominated: sess.peer_addr.is_some(),
+        target_bitrate_bps: sess.bwe.target_bps,
+    }
+}
+
+pub fn rtc_session_close(move sess: RtcSession) needs { std.sys.Net, DtlsCryptoSys } {
+    let RtcSession { sock, dtls, .. } = move sess
+    dtls.free()
+    std.sys.Net.close_quiet(move sock)
+}

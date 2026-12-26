@@ -1,0 +1,509 @@
+namespace tr_http_server
+
+priv fn make_test_request(path: str, query: str, cookie_hdr: str) -> Request {
+    let raw: str = if query.len() > 0 { "$path?$query" } else { path.clone() }
+    let raw_req: str = if cookie_hdr.len() > 0 {
+        "GET $raw HTTP/1.1\r\nHost: localhost\r\nCookie: $cookie_hdr\r\n\r\n"
+    } else {
+        "GET $raw HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    }
+    match parse_request_head(raw_req, "127.0.0.1", 12345u16) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            Request {
+                method: "GET",
+                raw_target: "/",
+                path: "/",
+                query: "",
+                version: "HTTP/1.1",
+                peer_ip: "127.0.0.1",
+                peer_port: 12345u16,
+                headers: Vec.new<Header>(),
+                content_length: -1,
+                chunked: false,
+                keep_alive: true,
+                is_head: false,
+            }
+        }
+    }
+}
+
+priv fn recv_http_response(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let hdr_end: Option<u64> = .None
+    let content_len: u64 = 0u64
+    loop {
+        let view: [u8] = buf.view_of()
+        if hdr_end is .None {
+            match find_header_end(view) {
+                .Some(pos) => {
+                    hdr_end = .Some(pos)
+                    let head_txt: str = match (try std.text.from_utf8_slice(view[0..pos])) {
+                        .Ok(s) => s,
+                        .Err(_) => "",
+                    }
+                    let lines: [str] = head_txt.lines()
+                    let li: u64 = 0
+                    while li < lines.len() {
+                        let line: str = lines[li]
+                        if line.starts_with("Content-Length: ") {
+                            let val_str: str = str_slice(line, 16, line.len()).trim()
+                            let parsed: Option<u64> = try std.num.parse_u64(val_str)
+                            content_len = parsed ?? 0u64
+                        }
+                        li = li + 1
+                    }
+                }
+                .None => {}
+            }
+        }
+        match hdr_end {
+            .Some(pos) => {
+                if buf.len() >= pos + content_len {
+                    break
+                }
+            }
+            .None => {}
+        }
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if n == 0 {
+            break
+        }
+    }
+    buf.into_str_lossy()
+}
+
+test "mime_type_for_path maps web asset extensions and defaults" {
+    assert mime_type_for_path("index.html") == "text/html; charset=utf-8"
+    assert mime_type_for_path("/assets/app.JS") == "application/javascript; charset=utf-8"
+    assert mime_type_for_path("/assets/style.css") == "text/css; charset=utf-8"
+    assert mime_type_for_path("icon.svg") == "image/svg+xml"
+    assert mime_type_for_path("logo.png") == "image/png"
+    assert mime_type_for_path("preview.webp") == "image/webp"
+    assert mime_type_for_path("data.json") == "application/json; charset=utf-8"
+    assert mime_type_for_path("app.webmanifest") == "application/manifest+json; charset=utf-8"
+    assert mime_type_for_path("archive.bin") == "application/octet-stream"
+    assert mime_type_for_path("/v1.0/noext") == "application/octet-stream"
+}
+
+test "serve_static_asset injects __trInitialStatus and rejects traversal" {
+    provide { std.sys.Host } {
+    let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_http_static")?
+    defer std.r#test.TempDir.close_quiet(move dir)
+    let root: str = dir.path()
+    let index_path: str = dir.join("index.html")?
+    let assets_dir: str = dir.join("assets")?
+    std.sys.Fs.make_dir_all(assets_dir)?
+    let webp_path: str = dir.join("assets/shot.webp")?
+
+    std.sys.write_text(index_path, "<html><head><title>TR</title></head><body>ok</body></html>")?
+    let fake_webp: Vec<u8> = Vec.new<u8>()
+    fake_webp.push(82u8)
+    fake_webp.push(73u8)
+    fake_webp.push(70u8)
+    fake_webp.push(70u8)
+    std.sys.Fs.write(webp_path, fake_webp)?
+
+    let status_json: str = "{\"host\":\"box</script>\"}"
+    let root_resp: HttpResponseData = match serve_static_asset(root, "/", status_json) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            HttpResponseData { status: 0, content_type: "", body: Vec.new<u8>(), extra_headers: "" }
+        }
+    }
+    assert root_resp.status == 200
+    assert root_resp.content_type == "text/html; charset=utf-8"
+    let html_out: str = std.text.from_utf8_slice(root_resp.body.view_of())?
+    assert html_out.contains("<script>window.__trInitialStatus={\"host\":\"box\\u003c/script\\u003e\"}</script></head>")
+
+    let disp_resp: HttpResponseData = match serve_static_asset(root, "/display/main", "{\"ok\":true}") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            HttpResponseData { status: 0, content_type: "", body: Vec.new<u8>(), extra_headers: "" }
+        }
+    }
+    assert disp_resp.status == 200
+    let disp_html: str = std.text.from_utf8_slice(disp_resp.body.view_of())?
+    assert disp_html.contains("window.__trInitialStatus={\"ok\":true}")
+
+    let asset_resp: HttpResponseData = match serve_static_asset(root, "/assets/shot.webp", "") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            HttpResponseData { status: 0, content_type: "", body: Vec.new<u8>(), extra_headers: "" }
+        }
+    }
+    assert asset_resp.status == 200
+    assert asset_resp.content_type == "image/webp"
+    assert asset_resp.body.len() == 4u64
+
+    assert serve_static_asset(root, "/../etc/passwd", "") is .None
+    assert serve_static_asset(root, "/assets/../../etc/passwd", "") is .None
+    assert serve_static_asset(root, "/assets\\shot.webp", "") is .None
+    assert serve_static_asset(root, "/missing.js", "") is .None
+
+    // HTML without </head> injects at the start
+    let no_head_dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_http_nohead")?
+    defer std.r#test.TempDir.close_quiet(move no_head_dir)
+    let nh_index: str = no_head_dir.join("index.html")?
+    std.sys.write_text(nh_index, "<div>hello</div>")?
+    let nh_resp: HttpResponseData = match serve_static_asset(no_head_dir.path(), "/", "{\"x\":1}") {
+        .Some(r) => r,
+        .None => {
+            assert false
+            HttpResponseData { status: 0, content_type: "", body: Vec.new<u8>(), extra_headers: "" }
+        }
+    }
+    let nh_html: str = std.text.from_utf8_slice(nh_resp.body.view_of())?
+    assert nh_html == "<script>window.__trInitialStatus={\"x\":1}</script><div>hello</div>"
+
+    // Symlink pointing outside web_dir is rejected
+    let outside_dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_http_outside")?
+    defer std.r#test.TempDir.close_quiet(move outside_dir)
+    let secret_file: str = outside_dir.join("secret.txt")?
+    std.sys.write_text(secret_file, "top-secret")?
+    let link_path: str = dir.join("leak.txt")?
+    std.sys.Fs.symlink(secret_file, link_path)?
+    assert serve_static_asset(root, "/leak.txt", "") is .None
+    }
+}
+
+test "serve_one_connection handles keep-alive and HttpServerConfig" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live } {
+        let cfg = HttpServerConfig {
+            bind_ip: "127.0.0.1",
+            port: 0u16,
+            web_dir: "",
+            direct_token: "tok",
+            host_name: "box",
+        }
+        let listener: std.os.Fd = bind_listener(cfg.bind_ip, cfg.port)?
+        defer std.sys.Net.close_quiet(move listener)
+        std.sys.Net.set_nonblocking(listener, false)?
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server_task = fork {
+                let acc = try std.sys.Net.accept(listener)
+                match acc {
+                    .Ok(conn) => {
+                        defer std.sys.Net.close_quiet(move conn)
+                        serve_one_connection(conn) { req, _body =>
+                            HttpResponseData {
+                                status: 200,
+                                content_type: "text/plain; charset=utf-8",
+                                body: std.bytes.of_str("pong:${req.path}"),
+                                extra_headers: "",
+                            }
+                        }
+                        true
+                    }
+                    .Err(_) => false,
+                }
+            }
+
+            let client_res = try {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+                let client: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move client)
+
+                std.sys.Net.send(client, std.bytes.of_str("GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").view_of())?
+                let resp: str = recv_http_response(client)?
+                assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+                assert resp.ends_with("\r\n\r\npong:/ping")
+            }
+            if client_res is .Err(_) {
+                std.tasks.Task.cancel(move server_task)
+                client_res?
+            } else {
+                assert std.tasks.Task.join_ok(move server_task)
+            }
+        }
+    }
+}
+
+test "check_direct_auth and handle_direct_bootstrap enforce token and set cookie" {
+    let expected: str = "secret-token-123"
+
+    // Empty expected token allows everything
+    let anon_req = make_test_request("/api/status", "", "")
+    assert check_direct_auth(anon_req, "")
+    assert !check_direct_auth(anon_req, expected)
+
+    // Cookie auth
+    let cookie_req = make_test_request("/api/status", "", "foo=bar; tr_direct=secret-token-123")
+    assert check_direct_auth(cookie_req, expected)
+    let bad_cookie_req = make_test_request("/api/status", "", "tr_direct=wrong")
+    assert !check_direct_auth(bad_cookie_req, expected)
+
+    // Query auth
+    let query_req = make_test_request("/api/status", "token=secret-token-123", "")
+    assert check_direct_auth(query_req, expected)
+    let bad_query_req = make_test_request("/api/status", "token=wrong", "")
+    assert !check_direct_auth(bad_query_req, expected)
+
+    // Bootstrap /T/<token> and /t/<token>
+    let boot_upper = make_test_request("/T/secret-token-123", "", "")
+    let resp_upper = match handle_direct_bootstrap(boot_upper, expected) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            HttpResponseData { status: 0, content_type: "", body: Vec.new<u8>(), extra_headers: "" }
+        }
+    }
+    assert resp_upper.status == 302
+    assert resp_upper.extra_headers.contains("Location: /\r\n")
+    assert resp_upper.extra_headers.contains("Set-Cookie: tr_direct=secret-token-123; Path=/; HttpOnly; SameSite=Lax\r\n")
+
+    let boot_lower = make_test_request("/t/secret-token-123", "", "")
+    assert handle_direct_bootstrap(boot_lower, expected) is .Some(_)
+
+    let boot_wrong = make_test_request("/T/nope", "", "")
+    assert handle_direct_bootstrap(boot_wrong, expected) is .None
+}
+
+test "live loopback TCP server handles GET /api/status and POST /api/offer" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        assert port > 0u16
+
+        scope {
+            let server_task = fork {
+                let res = try run_server_loop(listener, 2u64) { req, body =>
+                    if req.method == "GET" && req.path == "/api/status" {
+                        let json_str: str = "{\"status\":\"ok\",\"host\":\"box\"}"
+                        HttpResponseData {
+                            status: 200,
+                            content_type: "application/json; charset=utf-8",
+                            body: std.bytes.of_str(json_str),
+                            extra_headers: "Cache-Control: no-store\r\n",
+                        }
+                    } else if req.method == "POST" && req.path == "/api/offer" {
+                        let body_txt: str = (try std.text.from_utf8_slice(body)).ok() ?? ""
+                        let reply: str = "{\"accepted\":true,\"len\":${body.len()},\"echo\":$body_txt}"
+                        HttpResponseData {
+                            status: 200,
+                            content_type: "application/json; charset=utf-8",
+                            body: std.bytes.of_str(reply),
+                            extra_headers: "Cache-Control: no-store\r\n",
+                        }
+                    } else {
+                        HttpResponseData {
+                            status: 404,
+                            content_type: "application/json; charset=utf-8",
+                            body: std.bytes.of_str("{\"error\":\"not found\"}"),
+                            extra_headers: "",
+                        }
+                    }
+                }
+                res
+            }
+
+            let client_res = try {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+                let client: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move client)
+
+                let req1: str = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n"
+                std.sys.Net.send(client, std.bytes.of_str(req1).view_of())?
+                let resp1: str = recv_http_response(client)?
+                assert resp1.starts_with("HTTP/1.1 200 OK\r\n")
+                assert resp1.contains("Content-Type: application/json; charset=utf-8\r\n")
+                assert resp1.contains("Cache-Control: no-store\r\n")
+                assert resp1.contains("Connection: keep-alive\r\n")
+                assert resp1.ends_with("\r\n\r\n{\"status\":\"ok\",\"host\":\"box\"}")
+
+                let offer_body: str = "{\"sdp\":\"v=0\"}"
+                let req2: str = "POST /api/offer HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: ${offer_body.len()}\r\nConnection: close\r\n\r\n$offer_body"
+                std.sys.Net.send(client, std.bytes.of_str(req2).view_of())?
+                let resp2: str = recv_http_response(client)?
+                assert resp2.starts_with("HTTP/1.1 200 OK\r\n")
+                assert resp2.contains("Content-Type: application/json; charset=utf-8\r\n")
+                assert resp2.contains("Connection: close\r\n")
+                assert resp2.ends_with("\r\n\r\n{\"accepted\":true,\"len\":${offer_body.len()},\"echo\":{\"sdp\":\"v=0\"}}")
+            }
+            if client_res is .Err(_) {
+                std.tasks.Task.cancel(move server_task)
+                client_res?
+            } else {
+                let srv_res = std.tasks.Task.join_ok(move server_task)
+                assert srv_res is .Ok(_)
+            }
+        }
+    }
+}
+
+test "run_dual_server_loop tags primary vs direct requests" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let primary: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move primary)
+        let primary_port: u16 = std.sys.Net.local_port(primary)?
+        let direct_fd: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        let direct_port_res = try std.sys.Net.local_port(direct_fd)
+        let direct_opt: Option<std.os.Fd> = .Some(move direct_fd)
+        defer {
+            match move direct_opt {
+                .Some(fd) => std.sys.Net.close_quiet(move fd),
+                .None => {},
+            }
+        }
+        let direct_port: u16 = direct_port_res?
+        assert primary_port > 0u16
+        assert direct_port > 0u16
+        assert primary_port != direct_port
+
+        let def: LoopConfig = loop_config_default()
+        assert def.max_requests == 0u64
+        assert def.tick_ms == 8u64
+        assert def.max_body_bytes == 67108864u64
+
+        let cfg = LoopConfig {
+            max_requests: 2u64,
+            tick_ms: 8u64,
+            max_body_bytes: def.max_body_bytes,
+        }
+
+        scope {
+            let server_task = fork {
+                let res = try run_dual_server_loop(
+                    primary,
+                    direct_opt,
+                    cfg,
+                    { req, _body, is_direct =>
+                        let tag: str = if is_direct { "true" } else { "false" }
+                        HttpResponseData {
+                            status: 200,
+                            content_type: "text/plain; charset=utf-8",
+                            body: std.bytes.of_str("${req.path}:$tag"),
+                            extra_headers: "",
+                        }
+                    },
+                    { => true },
+                )
+                res
+            }
+
+            let client_res = try {
+                let p_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: primary_port }
+                let p_client: std.os.Fd = std.sys.Net.connect(p_addr, .None)?
+                defer std.sys.Net.close_quiet(move p_client)
+                std.sys.Net.send(p_client, std.bytes.of_str("GET /primary HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").view_of())?
+                let p_resp: str = recv_http_response(p_client)?
+                assert p_resp.starts_with("HTTP/1.1 200 OK\r\n")
+                assert p_resp.ends_with("\r\n\r\n/primary:false")
+
+                let d_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: direct_port }
+                let d_client: std.os.Fd = std.sys.Net.connect(d_addr, .None)?
+                defer std.sys.Net.close_quiet(move d_client)
+                std.sys.Net.send(d_client, std.bytes.of_str("GET /direct HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").view_of())?
+                let d_resp: str = recv_http_response(d_client)?
+                assert d_resp.starts_with("HTTP/1.1 200 OK\r\n")
+                assert d_resp.ends_with("\r\n\r\n/direct:true")
+            }
+            if client_res is .Err(_) {
+                std.tasks.Task.cancel(move server_task)
+                client_res?
+            } else {
+                let srv_res = std.tasks.Task.join_ok(move server_task)
+                assert srv_res is .Ok(_)
+            }
+        }
+    }
+}
+
+test "run_dual_server_loop fires on_tick and exits cleanly on false" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+
+        let cfg = LoopConfig {
+            max_requests: 0u64,
+            tick_ms: 4u64,
+            max_body_bytes: 67108864u64,
+        }
+        let no_direct: Option<std.os.Fd> = .None
+        defer {
+            match move no_direct {
+                .Some(fd) => std.sys.Net.close_quiet(move fd),
+                .None => {},
+            }
+        }
+        let ticks: u64 = 0u64
+        let res = try run_dual_server_loop(
+            listener,
+            no_direct,
+            cfg,
+            { _req, _body, _is_direct =>
+                HttpResponseData {
+                    status: 200,
+                    content_type: "text/plain; charset=utf-8",
+                    body: Vec.new<u8>(),
+                    extra_headers: "",
+                }
+            },
+            { =>
+                ticks = ticks + 1u64
+                ticks < 3u64
+            },
+        )
+        assert res is .Ok(_)
+        assert ticks == 3u64
+    }
+}
+
+test "large bodies up to max_body_bytes succeed and invalid or oversized reject" {
+    // Frame-level checks for 5 MiB (> 4 MiB TAILHTTP_MAX_BODY_BYTES), oversized 413, negative 400
+    let big_len: u64 = 5242880u64
+    let big_hdr: str = "POST /api/files/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: $big_len\r\n\r\n"
+    let big_buf = std.bytes.Bytes.with_capacity(big_hdr.len() + big_len)
+    big_buf.push_str(big_hdr)
+    let chunk: Vec<u8> = Vec.with_capacity(65536u64)
+    let ci: u64 = 0u64
+    while ci < 65536u64 {
+        chunk.push(65u8)
+        ci = ci + 1u64
+    }
+    let blocks: u64 = 0u64
+    while blocks < 80u64 {
+        big_buf.push_bytes(chunk.view_of())
+        blocks = blocks + 1u64
+    }
+    let def: LoopConfig = loop_config_default()
+    match try_frame_request(big_buf, "127.0.0.1", 1000u16, false, def.max_body_bytes) {
+        .Ready { req, body, .. } => {
+            assert req.path == "/api/files/upload"
+            assert body.len() == big_len
+        }
+        .NeedMore => assert false,
+        .Bad { .. } => assert false,
+    }
+
+    // Oversized body (> max_body_bytes) returns 413
+    let over_buf = std.bytes.Bytes.with_capacity(128u64)
+    over_buf.push_str("POST /api/files/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 32\r\n\r\n")
+    match try_frame_request(over_buf, "127.0.0.1", 1000u16, false, 16u64) {
+        .Bad { status, code, .. } => {
+            assert status == 413
+            assert code == "PAYLOAD_TOO_LARGE"
+        }
+        .NeedMore => assert false,
+        .Ready { .. } => assert false,
+    }
+
+    // Negative Content-Length returns 400
+    let neg_buf = std.bytes.Bytes.with_capacity(128u64)
+    neg_buf.push_str("POST /api/files/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: -5\r\n\r\n")
+    match try_frame_request(neg_buf, "127.0.0.1", 1000u16, false, def.max_body_bytes) {
+        .Bad { status, code, .. } => {
+            assert status == 400
+            assert code == "BAD_REQUEST"
+        }
+        .NeedMore => assert false,
+        .Ready { .. } => assert false,
+    }
+}

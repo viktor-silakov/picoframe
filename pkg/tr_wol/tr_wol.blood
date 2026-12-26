@@ -1,0 +1,411 @@
+/// Pure Wake-on-LAN MAC parser, magic packet builder, and packet/address validation.
+/// Ported from `linux/src/wol/tr_wol.h` and `linux/src/wol/tr_wol.c` without UDP sockets or OS I/O.
+namespace tr_wol
+
+pub const MAGIC_PACKET_LEN: u64 = 102
+pub const WOL_PORT: u16 = 9
+pub const MAX_PEER_LANS: u64 = 4
+pub const WAKE_DEADLINE_MS: i64 = 12000
+
+/// Parsed 6-byte IEEE 802 MAC address (guaranteed non-zero and non-broadcast when built by `parse_mac`).
+@derive(Copy, Eq)
+pub struct Mac {
+    pub b0: u8
+    pub b1: u8
+    pub b2: u8
+    pub b3: u8
+    pub b4: u8
+    pub b5: u8
+}
+
+/// IPv4 subnet in host byte order.
+@derive(Copy, Eq)
+pub struct Subnet {
+    pub network: u32
+    pub broadcast: u32
+    pub mask: u32
+    pub prefix: u8
+}
+
+/// Pure LAN interface record used for broadcast validation.
+pub struct LanIface {
+    pub name: str
+    pub mac: str
+    pub ip: str
+    pub broadcast: str
+    pub subnet: str
+}
+
+priv fn hex_nibble(c: u8) -> Option<u8> {
+    if c >= '0' && c <= '9' {
+        .Some(c - '0')
+    } else if c >= 'a' && c <= 'f' {
+        .Some(c - 'a' + 10)
+    } else if c >= 'A' && c <= 'F' {
+        .Some(c - 'A' + 10)
+    } else {
+        .None
+    }
+}
+
+priv fn hex_upper_digit(n: u8) -> u8 {
+    let masked = n & 0x0F
+    if masked < 10 {
+        '0' + masked
+    } else {
+        'A' + (masked - 10)
+    }
+}
+
+priv fn mac_byte_at(mac: Mac, idx: u64) -> u8 {
+    match idx {
+        0 => mac.b0
+        1 => mac.b1
+        2 => mac.b2
+        3 => mac.b3
+        4 => mac.b4
+        _ => mac.b5
+    }
+}
+
+priv fn is_degenerate_mac(mac: Mac) -> bool {
+    let all_zero = mac.b0 == 0 && mac.b1 == 0 && mac.b2 == 0 && mac.b3 == 0 && mac.b4 == 0 && mac.b5 == 0
+    let all_ff = mac.b0 == 0xFF && mac.b1 == 0xFF && mac.b2 == 0xFF && mac.b3 == 0xFF && mac.b4 == 0xFF && mac.b5 == 0xFF
+    all_zero || all_ff
+}
+
+/// Parses a colon-separated `XX:XX:XX:XX:XX:XX` MAC address.
+/// Rejects malformed strings, wrong separators, `00:00:00:00:00:00`, and `FF:FF:FF:FF:FF:FF`.
+pub fn parse_mac(raw: str) -> Option<Mac> {
+    if raw.len() != 17 {
+        return .None
+    }
+
+    let bytes = std.bytes.Bytes.with_capacity(6)
+    for i in 0..6 {
+        if i > 0 {
+            if raw.byte(i * 3 - 1) != ':' {
+                return .None
+            }
+        }
+        let .Some(hi) = hex_nibble(raw.byte(i * 3)) else {
+            return .None
+        }
+        let .Some(lo) = hex_nibble(raw.byte(i * 3 + 1)) else {
+            return .None
+        }
+        let b: u8 = (hi << 4) | lo
+        bytes.push_byte(b)
+    }
+
+    let mac = Mac {
+        b0: bytes.byte(0)
+        b1: bytes.byte(1)
+        b2: bytes.byte(2)
+        b3: bytes.byte(3)
+        b4: bytes.byte(4)
+        b5: bytes.byte(5)
+    }
+    if is_degenerate_mac(mac) {
+        return .None
+    }
+    .Some(mac)
+}
+
+/// Formats a parsed `Mac` as uppercase `XX:XX:XX:XX:XX:XX`.
+pub fn format_mac(mac: Mac) -> str {
+    let out = std.bytes.Bytes.with_capacity(17)
+    for i in 0..6 {
+        if i > 0 {
+            out.push_byte(':')
+        }
+        let b = mac_byte_at(mac, i)
+        out.push_byte(hex_upper_digit(b >> 4))
+        out.push_byte(hex_upper_digit(b & 0x0F))
+    }
+    out.into_str_lossy()
+}
+
+/// Validates and normalizes a MAC address string to uppercase `XX:XX:XX:XX:XX:XX`.
+pub fn normalize_mac(raw: str) -> Option<str> {
+    let .Some(mac) = parse_mac(raw) else {
+        return .None
+    }
+    .Some(format_mac(mac))
+}
+
+/// Builds a 102-byte Wake-on-LAN magic packet from a parsed `Mac`:
+/// 6 bytes of `0xFF` followed by 16 repetitions of the 6-byte MAC address.
+pub fn build_magic_packet_from_mac(mac: Mac) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(MAGIC_PACKET_LEN)
+    for _ in 0..6 {
+        out.push_byte(0xFF)
+    }
+    for _ in 0..16 {
+        out.push_byte(mac.b0)
+        out.push_byte(mac.b1)
+        out.push_byte(mac.b2)
+        out.push_byte(mac.b3)
+        out.push_byte(mac.b4)
+        out.push_byte(mac.b5)
+    }
+    out
+}
+
+/// Parses `mac_str` and builds its 102-byte Wake-on-LAN magic packet.
+/// Returns `.None` if `mac_str` is invalid, all-zero, or all-`FF`.
+pub fn build_magic_packet(mac_str: str) -> Option<std.bytes.Bytes> {
+    let .Some(mac) = parse_mac(mac_str) else {
+        return .None
+    }
+    .Some(build_magic_packet_from_mac(mac))
+}
+
+/// Extracts and validates the target MAC from a 102-byte Wake-on-LAN magic packet.
+pub fn extract_magic_packet_mac(packet: [u8]) -> Option<Mac> {
+    if packet.len() != MAGIC_PACKET_LEN {
+        return .None
+    }
+    for i in 0..6 {
+        if packet[i] != 0xFF {
+            return .None
+        }
+    }
+    let mac = Mac {
+        b0: packet[6]
+        b1: packet[7]
+        b2: packet[8]
+        b3: packet[9]
+        b4: packet[10]
+        b5: packet[11]
+    }
+    if is_degenerate_mac(mac) {
+        return .None
+    }
+    for rep in 1..16 {
+        let base = 6 + rep * 6
+        if packet[base] != mac.b0
+            || packet[base + 1] != mac.b1
+            || packet[base + 2] != mac.b2
+            || packet[base + 3] != mac.b3
+            || packet[base + 4] != mac.b4
+            || packet[base + 5] != mac.b5 {
+            return .None
+        }
+    }
+    .Some(mac)
+}
+
+/// Returns `true` when `packet` is a well-formed 102-byte Wake-on-LAN magic packet
+/// with a valid non-zero, non-broadcast target MAC.
+pub fn is_valid_magic_packet(packet: [u8]) -> bool {
+    extract_magic_packet_mac(packet).is_some()
+}
+
+/// Formats a host-order IPv4 address as canonical dotted-decimal text.
+pub fn format_ipv4(ip_host_order: u32) -> str {
+    let out = std.bytes.Bytes.with_capacity(15)
+    out.push_u64(((ip_host_order >> 24) & 0xFF).to_u64())
+    out.push_byte('.')
+    out.push_u64(((ip_host_order >> 16) & 0xFF).to_u64())
+    out.push_byte('.')
+    out.push_u64(((ip_host_order >> 8) & 0xFF).to_u64())
+    out.push_byte('.')
+    out.push_u64((ip_host_order & 0xFF).to_u64())
+    out.into_str_lossy()
+}
+
+/// Strictly parses a canonical dotted-decimal IPv4 address into host byte order.
+/// Rejects leading zeros, whitespace, non-digits, out-of-range octets, and wrong octet counts.
+pub fn parse_ipv4(ip: str) -> Option<u32> {
+    let n = ip.len()
+    if n < 7 || n > 15 {
+        return .None
+    }
+
+    let idx: u64 = 0
+    let result: u32 = 0
+    for octet in 0..4 {
+        if octet > 0 {
+            if idx >= n || ip.byte(idx) != '.' {
+                return .None
+            }
+            idx += 1
+        }
+        if idx >= n {
+            return .None
+        }
+        let val: u32 = 0
+        let digits: u64 = 0
+        while idx < n {
+            let c = ip.byte(idx)
+            if c == '.' {
+                break
+            }
+            if c < '0' || c > '9' {
+                return .None
+            }
+            if digits == 1 && val == 0 {
+                return .None
+            }
+            if digits >= 3 {
+                return .None
+            }
+            let d: u32 = (c - '0').to_u32()
+            val = val * 10 + d
+            if val > 255 {
+                return .None
+            }
+            digits += 1
+            idx += 1
+        }
+        if digits == 0 {
+            return .None
+        }
+        result = (result << 8) | val
+    }
+
+    if idx != n {
+        return .None
+    }
+    .Some(result)
+}
+
+priv fn popcount_u32(v: u32) -> u8 {
+    let m = v
+    let count: u8 = 0
+    while m != 0 {
+        m = m & (m - 1)
+        count += 1
+    }
+    count
+}
+
+/// Computes network, broadcast, and prefix length for an IPv4 address and contiguous mask.
+/// Accepts prefix lengths `1..=30` only, matching `tr_wol_compute_subnet`.
+pub fn compute_subnet(ip: u32, mask: u32) -> Option<Subnet> {
+    let prefix = popcount_u32(mask)
+    if prefix < 1 || prefix > 30 {
+        return .None
+    }
+    let shift: u32 = (32 - prefix).to_u32()
+    let expected_mask = std.u32.MAX << shift
+    if mask != expected_mask {
+        return .None
+    }
+    let network = ip & mask
+    let broadcast = network | (mask ^ std.u32.MAX)
+    .Some(Subnet {
+        network: network
+        broadcast: broadcast
+        mask: mask
+        prefix: prefix
+    })
+}
+
+/// Formats a `Subnet` as canonical `A.B.C.D/P` CIDR notation.
+pub fn format_subnet_cidr(sub: Subnet) -> str {
+    let out = std.bytes.Bytes.with_capacity(18)
+    out.push_str(format_ipv4(sub.network))
+    out.push_byte('/')
+    out.push_u64(sub.prefix.to_u64())
+    out.into_str_lossy()
+}
+
+/// Strictly parses an IPv4 CIDR string (`A.B.C.D/P` with `1 <= P <= 30`).
+pub fn parse_cidr(cidr: str) -> Option<Subnet> {
+    let n = cidr.len()
+    if n == 0 {
+        return .None
+    }
+    let slash: u64 = n
+    for i in 0..n {
+        if cidr.byte(i) == '/' {
+            if slash != n {
+                return .None
+            }
+            slash = i
+        }
+    }
+    if slash == n || slash == 0 || slash + 1 >= n || slash >= 16 {
+        return .None
+    }
+
+    let ip_bytes = std.bytes.Bytes.with_capacity(slash)
+    for i in 0..slash {
+        ip_bytes.push_byte(cidr.byte(i))
+    }
+    let ip_str = ip_bytes.into_str_lossy()
+    let .Some(ip) = parse_ipv4(ip_str) else {
+        return .None
+    }
+
+    let prefix: u32 = 0
+    for i in (slash + 1)..n {
+        let c = cidr.byte(i)
+        if c < '0' || c > '9' || prefix > 30 {
+            return .None
+        }
+        prefix = prefix * 10 + (c - '0').to_u32()
+    }
+    if prefix < 1 || prefix > 30 {
+        return .None
+    }
+
+    let shift: u32 = 32 - prefix
+    let mask = std.u32.MAX << shift
+    let network = ip & mask
+    let broadcast = network | (mask ^ std.u32.MAX)
+    .Some(Subnet {
+        network: network
+        broadcast: broadcast
+        mask: mask
+        prefix: prefix.to_u8()
+    })
+}
+
+/// Returns `true` if canonical IPv4 `ip` belongs to CIDR subnet `cidr`.
+pub fn ip_in_subnet(ip: str, cidr: str) -> bool {
+    let .Some(addr) = parse_ipv4(ip) else {
+        return false
+    }
+    let .Some(sub) = parse_cidr(cidr) else {
+        return false
+    }
+    (addr & sub.mask) == sub.network
+}
+
+/// Returns `true` if two CIDR strings normalize to the same network address and prefix length.
+pub fn subnets_match(a: str, b: str) -> bool {
+    let .Some(sub_a) = parse_cidr(a) else {
+        return false
+    }
+    let .Some(sub_b) = parse_cidr(b) else {
+        return false
+    }
+    sub_a.network == sub_b.network && sub_a.prefix == sub_b.prefix
+}
+
+/// Returns `true` if `ip` is a canonical non-zero, non-loopback IPv4 broadcast candidate.
+pub fn is_valid_broadcast_ipv4(ip: str) -> bool {
+    let .Some(addr) = parse_ipv4(ip) else {
+        return false
+    }
+    addr != 0 && ((addr >> 24) & 0xFF) != 127
+}
+
+/// Returns `true` if `ip` is `255.255.255.255` or matches a broadcast address in `lans`.
+pub fn is_allowed_local_broadcast(ip: str, lans: [LanIface]) -> bool {
+    if !is_valid_broadcast_ipv4(ip) {
+        return false
+    }
+    if ip == "255.255.255.255" {
+        return true
+    }
+    for iface in lans {
+        if iface.broadcast == ip {
+            return true
+        }
+    }
+    false
+}

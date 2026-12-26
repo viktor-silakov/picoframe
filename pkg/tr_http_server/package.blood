@@ -1,0 +1,11 @@
+Package {
+    name: "tr_http_server"
+    caps: [.Fs, .Net, .Scheduler]
+    test_caps: [.Fs, .Net, .Env, .Scheduler]
+    deps: [
+        Dep { name: "tr_tailhttp", source: .Path { path: "../tr_tailhttp" }, caps: [] }
+        Dep { name: "tr_json", source: .Path { path: "../tr_json" }, caps: [] }
+        Dep { name: "tr_transfer", source: .Path { path: "../tr_transfer" }, caps: [] }
+        Dep { name: "tr_settings", source: .Path { path: "../tr_settings" }, caps: [] }
+    ]
+}

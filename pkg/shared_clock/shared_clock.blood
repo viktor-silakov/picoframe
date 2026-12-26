@@ -1,0 +1,167 @@
+// Port of shared/media_clock.h to Blood v0.0.23.
+
+pub const TR_AUDIO_MAX_DRIFT_SAMPLES: i32 = 2400 // 50 ms at 48 kHz
+pub const TR_AUDIO_MAX_DRIFT_US: i64 = 50000     // 50 ms
+
+@derive(Copy)
+pub struct MediaAudioClock {
+    pub anchor_pts_us: i64,
+    pub frames_since_anchor: u64,
+}
+
+@derive(Copy)
+pub struct MediaAudioRtpClock {
+    pub rtp_ts: u32,
+    pub last_sent_ts: u32,
+    pub anchored: bool,
+    pub has_sent: bool,
+}
+
+pub fn media_audio_clock_new(anchor_pts_us: i64) -> MediaAudioClock {
+    MediaAudioClock {
+        anchor_pts_us: anchor_pts_us,
+        frames_since_anchor: 0,
+    }
+}
+
+pub fn media_audio_rtp_clock_new() -> MediaAudioRtpClock {
+    MediaAudioRtpClock {
+        rtp_ts: 0,
+        last_sent_ts: 0,
+        anchored: false,
+        has_sent: false,
+    }
+}
+
+// Advances the audio clock by `frames` and returns the PTS (in microseconds)
+// for the start of this frame chunk.
+pub fn tr_media_audio_take(
+    mut clock: MediaAudioClock,
+    frames: u64,
+    sample_rate: u32,
+) -> i64 {
+    let pts_us: i64 = clock.anchor_pts_us
+        + (clock.frames_since_anchor * 1000000 / sample_rate.to_u64()).to_i64()
+    clock.frames_since_anchor += frames
+    pts_us
+}
+
+@derive(Copy)
+pub struct AudioClockSyncFlags {
+    pub has_buffer_pts: bool,
+    pub has_sent: bool,
+    pub discontinuity: bool,
+}
+
+@derive(Copy)
+pub struct AudioRtpSyncFlags {
+    pub has_buffer_ts: bool,
+    pub discontinuity: bool,
+}
+
+// Synchronizes the microsecond audio clock against an incoming buffer PTS.
+// Returns true if the clock was re-anchored.
+pub fn tr_media_audio_clock_sync(
+    mut clock: MediaAudioClock,
+    buffer_pts_us: i64,
+    last_sent_pts_us: i64,
+    sample_rate: u32,
+    frame_samples: u32,
+    mut anchored: bool,
+    flags: AudioClockSyncFlags,
+) -> bool {
+    let min_step_us: i64 = (frame_samples.to_u64() * 1000000 / sample_rate.to_u64()).to_i64()
+    if !anchored || flags.discontinuity {
+        let next_us: i64 = buffer_pts_us
+        if flags.has_sent && next_us < last_sent_pts_us + min_step_us {
+            next_us = last_sent_pts_us + min_step_us
+        }
+        clock.anchor_pts_us = next_us
+        clock.frames_since_anchor = 0
+        anchored = true
+        return true
+    }
+    if flags.has_buffer_pts {
+        let expected_us: i64 = clock.anchor_pts_us
+            + (clock.frames_since_anchor * 1000000 / sample_rate.to_u64()).to_i64()
+        let drift: i64 = buffer_pts_us - expected_us
+        let reanchor: bool = if flags.has_sent {
+            drift > TR_AUDIO_MAX_DRIFT_US
+        } else {
+            drift > TR_AUDIO_MAX_DRIFT_US || drift < -TR_AUDIO_MAX_DRIFT_US
+        }
+        if reanchor {
+            let next_us: i64 = buffer_pts_us
+            if flags.has_sent && next_us < last_sent_pts_us + min_step_us {
+                next_us = last_sent_pts_us + min_step_us
+            }
+            clock.anchor_pts_us = next_us
+            clock.frames_since_anchor = 0
+            return true
+        }
+    }
+    false
+}
+
+// Synchronizes the 32-bit wrapping audio RTP clock against an incoming buffer
+// timestamp. Returns true if the clock was re-anchored.
+@overflow(wrap)
+pub fn tr_media_audio_rtp_sync(
+    mut clock: MediaAudioRtpClock,
+    buffer_ts: u32,
+    accum_frames: u32,
+    frame_samples: u32,
+    flags: AudioRtpSyncFlags,
+) -> bool {
+    if !clock.anchored || flags.discontinuity {
+        let next_ts: u32 = buffer_ts
+        if clock.has_sent && (next_ts - clock.last_sent_ts).to_i32() < frame_samples.to_i32() {
+            next_ts = clock.last_sent_ts + frame_samples
+        }
+        clock.rtp_ts = next_ts
+        clock.anchored = true
+        return true
+    }
+    if flags.has_buffer_ts {
+        let drift: i32 = (buffer_ts - (clock.rtp_ts + accum_frames)).to_i32()
+        let reanchor: bool = if clock.has_sent {
+            drift > TR_AUDIO_MAX_DRIFT_SAMPLES
+        } else {
+            drift > TR_AUDIO_MAX_DRIFT_SAMPLES || drift < -TR_AUDIO_MAX_DRIFT_SAMPLES
+        }
+        if reanchor {
+            let next_ts: u32 = buffer_ts
+            if clock.has_sent && (next_ts - clock.last_sent_ts).to_i32() < frame_samples.to_i32() {
+                next_ts = clock.last_sent_ts + frame_samples
+            }
+            clock.rtp_ts = next_ts
+            return true
+        }
+    }
+    false
+}
+
+// Commits a frame of `frame_samples` on the RTP audio clock and returns the
+// timestamp assigned to the sent packet.
+@overflow(wrap)
+pub fn tr_media_audio_rtp_commit(
+    mut clock: MediaAudioRtpClock,
+    frame_samples: u32,
+) -> u32 {
+    let sent: u32 = clock.rtp_ts
+    clock.last_sent_ts = sent
+    clock.has_sent = true
+    clock.rtp_ts += frame_samples
+    sent
+}
+
+// Enforces strictly increasing 90 kHz video RTP ticks from microsecond PTS.
+pub fn tr_media_video_pts_us(mut last_pts_us: u64, pts_us: u64) -> u64 {
+    let last_tick: u64 = last_pts_us * 9 / 100
+    let result: u64 = pts_us
+    if result * 9 / 100 <= last_tick {
+        result = ((last_tick + 1) * 100 + 8) / 9
+    }
+    last_pts_us = result
+    result
+}

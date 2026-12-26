@@ -1,0 +1,98 @@
+namespace tr_macos
+
+test "list_displays succeeds and reports valid dimensions if present" {
+    provide { MacSys } {
+        let displays = list_displays()?
+        let primary_count: u64 = 0
+        for d in displays {
+            assert d.id != 0
+            assert d.width > 0
+            assert d.height > 0
+            assert d.scale_x100 >= 100
+            assert d.hz > 0
+            if d.is_primary {
+                primary_count = primary_count + 1
+            }
+        }
+        if !displays.is_empty() {
+            assert primary_count == 1
+        }
+    }
+}
+
+test "permission queries return booleans without crashing" {
+    provide { MacSys } {
+        let sr = has_screen_recording()
+        let ax = has_accessibility()
+        assert sr || !sr
+        assert ax || !ax
+    }
+}
+
+test "invalid capture and audio handles fail safely without crashing" {
+    provide { MacSys } {
+        let r0 = try { capture_poll_frame(0)? }
+        assert r0.is_err()
+        let r_neg = try { capture_poll_frame(-42)? }
+        assert r_neg.is_err()
+        let a0 = try { audio_poll_packet(0)? }
+        assert a0.is_err()
+        let a_neg = try { audio_poll_packet(-42)? }
+        assert a_neg.is_err()
+        capture_request_keyframe(0)
+        capture_set_bitrate(0, 4000)
+        capture_stop(0)
+        capture_stop(-42)
+    }
+}
+
+test "virtual display and display mode invalid guards fail safely" {
+    provide { MacSys } {
+        let d0 = try { virtual_display_destroy(0)? }
+        assert d0.is_err()
+        let d_bad = try { virtual_display_destroy(999999999)? }
+        assert d_bad.is_err()
+        let c0 = try { virtual_display_create(0, 1080, 110, 60)? }
+        assert c0.is_err()
+        let m0 = try { display_set_mode(0, 1920, 1080, false, 60)? }
+        assert m0.is_err()
+        let rm0 = try { display_restore_mode(0)? }
+        assert rm0.is_err()
+        let rm_bad = try { display_restore_mode(999999999)? }
+        assert rm_bad.is_err()
+    }
+}
+
+test "power_prevent_sleep(false) is safe and idempotent" {
+    provide { MacSys } {
+        power_prevent_sleep(false)?
+        power_prevent_sleep(false)?
+    }
+}
+
+test "AudioToolbox Opus encodes 440 Hz stereo sine frame" {
+    provide { MacSys } {
+        let pkt = test_opus_encode_sine()?
+        assert pkt.len() > 2 && pkt.len() < 1200
+    }
+}
+
+test "cursor_shape returns valid CSS cursor and capture_set_show_cursor handles invalid handle" {
+    provide { MacSys } {
+        let shape = cursor_shape()
+        assert shape == "default"
+            || shape == "text"
+            || shape == "pointer"
+            || shape == "grab"
+            || shape == "grabbing"
+            || shape == "ew-resize"
+            || shape == "ns-resize"
+            || shape == "crosshair"
+            || shape == "not-allowed"
+            || shape == "none"
+        let shape2 = cursor_shape()
+        assert !shape2.is_empty()
+        capture_set_show_cursor(0, false)
+        capture_set_show_cursor(-42, true)
+    }
+}

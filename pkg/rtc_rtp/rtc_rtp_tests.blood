@@ -1,0 +1,578 @@
+// Round-trip unit tests for rtc_rtp.
+
+test "rtp header round-trip without extensions" {
+    let sender: RtpSender = rtp_sender_new(0x11223344, 96, 1200)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = write_rtp_header(sender, true, 42, 90000, mut buf)
+    assert n == 12
+    assert buf.len() == 12
+    let hdr: RtpHeader = match (try parse_rtp_header(buf.view_of())) {
+        Ok(h) => h
+        Err(_) => {
+            assert false
+            RtpHeader {
+                version: 0,
+                padding: false,
+                has_ext: false,
+                csrc_count: 0,
+                marker: false,
+                pt: 0,
+                seq: 0,
+                timestamp: 0,
+                ssrc: 0,
+                header_len: 0,
+                has_playout_delay: false,
+                playout_delay_ext_id: 0,
+                playout_delay_min_10ms: 0,
+                playout_delay_max_10ms: 0,
+                has_twcc: false,
+                twcc_ext_id: 0,
+                twcc_seq: 0,
+                twcc_offset: 0,
+            }
+        }
+    }
+    assert hdr.version == 2
+    assert !hdr.padding
+    assert !hdr.has_ext
+    assert hdr.csrc_count == 0
+    assert hdr.marker
+    assert hdr.pt == 96
+    assert hdr.seq == 42
+    assert hdr.timestamp == 90000
+    assert hdr.ssrc == 0x11223344
+    assert hdr.header_len == 12
+}
+
+test "rtp header round-trip with playout-delay and twcc extensions" {
+    let sender: RtpSender = rtp_sender_new(0xDEADBEEF, 102, 1180)
+    rtp_sender_set_playout_delay(mut sender, 3)
+    rtp_sender_set_playout_delay_bounds(mut sender, 5, 25)
+    rtp_sender_set_twcc(mut sender, 7)
+
+    assert rtp_ext_len(sender) == 12
+    assert rtp_sender_header_len(sender) == 24
+    assert rtp_sender_twcc_offset(sender) == 21
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let n: u64 = write_rtp_header(sender, false, 65535, 1234567, mut buf)
+    assert n == 24
+    let hdr: RtpHeader = match (try parse_rtp_header(buf.view_of())) {
+        Ok(h) => h
+        Err(_) => {
+            assert false
+            RtpHeader {
+                version: 0,
+                padding: false,
+                has_ext: false,
+                csrc_count: 0,
+                marker: false,
+                pt: 0,
+                seq: 0,
+                timestamp: 0,
+                ssrc: 0,
+                header_len: 0,
+                has_playout_delay: false,
+                playout_delay_ext_id: 0,
+                playout_delay_min_10ms: 0,
+                playout_delay_max_10ms: 0,
+                has_twcc: false,
+                twcc_ext_id: 0,
+                twcc_seq: 0,
+                twcc_offset: 0,
+            }
+        }
+    }
+    assert hdr.has_ext
+    assert hdr.header_len == 24
+    assert hdr.seq == 65535
+    assert hdr.timestamp == 1234567
+    assert hdr.ssrc == 0xDEADBEEF
+    assert hdr.has_playout_delay
+    assert hdr.playout_delay_ext_id == 3
+    assert hdr.playout_delay_min_10ms == 5
+    assert hdr.playout_delay_max_10ms == 25
+    assert hdr.has_twcc
+    assert hdr.twcc_ext_id == 7
+    assert hdr.twcc_offset == 21
+}
+
+test "rtx packet builder preserves payload and stamps twcc" {
+    let sender: RtpSender = rtp_sender_new(0x01020304, 96, 1180)
+    rtp_sender_set_twcc(mut sender, 5)
+    let orig: std.bytes.Bytes = std.bytes.Bytes.new()
+    let hdr_len: u64 = write_rtp_header(sender, true, 100, 45000, mut orig)
+    orig.push_byte(0xAA)
+    orig.push_byte(0xBB)
+    orig.push_byte(0xCC)
+
+    let twcc_off: u8 = rtp_sender_twcc_offset(sender)
+    let rtx: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rtx_len: u64 = match (try rtp_build_rtx_packet(
+        orig.view_of(),
+        hdr_len,
+        3,
+        97,
+        0x09080706,
+        555,
+        twcc_off,
+        777,
+        mut rtx,
+    )) {
+        Ok(v) => v
+        Err(_) => {
+            assert false
+            0
+        }
+    }
+    assert rtx_len == hdr_len + 2 + 3
+    let rtx_hdr: RtpHeader = match (try parse_rtp_header(rtx.view_of())) {
+        Ok(h) => h
+        Err(_) => {
+            assert false
+            RtpHeader {
+                version: 0,
+                padding: false,
+                has_ext: false,
+                csrc_count: 0,
+                marker: false,
+                pt: 0,
+                seq: 0,
+                timestamp: 0,
+                ssrc: 0,
+                header_len: 0,
+                has_playout_delay: false,
+                playout_delay_ext_id: 0,
+                playout_delay_min_10ms: 0,
+                playout_delay_max_10ms: 0,
+                has_twcc: false,
+                twcc_ext_id: 0,
+                twcc_seq: 0,
+                twcc_offset: 0,
+            }
+        }
+    }
+    assert rtx_hdr.marker
+    assert rtx_hdr.pt == 97
+    assert rtx_hdr.seq == 555
+    assert rtx_hdr.ssrc == 0x09080706
+    assert rtx_hdr.twcc_seq == 777
+    assert rd_be16(rtx.view_of(), hdr_len) == 100
+    assert rtx.view_of()[hdr_len + 2] == 0xAA
+    assert rtx.view_of()[hdr_len + 3] == 0xBB
+    assert rtx.view_of()[hdr_len + 4] == 0xCC
+}
+
+test "rtcp sr build and parse round-trip" {
+    let sender: RtpSender = rtp_sender_new(0xCAFEBABE, 96, 1180)
+    sender.packets_sent = 120
+    sender.octets_sent = 54321
+    sender.clock_mono_ms = 1000
+    sender.clock_rtp_ts = 90000
+
+    let sr_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let sr_len: u64 = match (try rtcp_build_sr(sender, 1700000000500000, 1500, mut sr_buf)) {
+        Ok(v) => v
+        Err(_) => {
+            assert false
+            0
+        }
+    }
+    assert sr_len == 28
+
+    let sr: RtcpSr = match (try rtcp_parse_sr(sr_buf.view_of())) {
+        Ok(v) => v
+        Err(_) => {
+            assert false
+            RtcpSr {
+                ssrc: 0,
+                ntp_msw: 0,
+                ntp_lsw: 0,
+                rtp_ts: 0,
+                packets_sent: 0,
+                octets_sent: 0,
+            }
+        }
+    }
+    assert sr.ssrc == 0xCAFEBABE
+    assert sr.ntp_msw == (1700000000 + NTP_UNIX_EPOCH_DELTA).to_u32()
+    assert sr.rtp_ts == 90000 + 45000
+    assert sr.packets_sent == 120
+    assert sr.octets_sent == 54321
+}
+
+test "rtcp compound parse rr pli fir nack twcc" {
+    let local_ssrc: u32 = 0x11112222
+    let remote_ssrc: u32 = 0x33334444
+    let now_us: u64 = 1700000010000000
+    let now_sec: u64 = (now_us / 1000000) + NTP_UNIX_EPOCH_DELTA
+    let lsr: u32 = (((now_sec - 1) & 0xFFFF) << 16).to_u32()
+    let dlsr: u32 = 32768 // 500 ms
+
+    let compound: std.bytes.Bytes = std.bytes.Bytes.new()
+    let rb: RtcpReportBlock = RtcpReportBlock {
+        ssrc: local_ssrc,
+        fraction_lost: 0,
+        cumulative_lost: 0,
+        ext_highest_seq: 100,
+        jitter: 12,
+        lsr: lsr,
+        dlsr: dlsr,
+    }
+    rtcp_build_rr(remote_ssrc, rb, mut compound)
+    rtcp_build_pli(remote_ssrc, local_ssrc, mut compound)
+    rtcp_build_fir(remote_ssrc, local_ssrc, 7, mut compound)
+    rtcp_build_nack_fci(remote_ssrc, local_ssrc, 65534, 0x0007, mut compound)
+    let twcc_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    twcc_body.push_byte(0x20)
+    twcc_body.push_byte(0x01)
+    rtcp_build_twcc(remote_ssrc, local_ssrc, 10, 1, 1000, 3, twcc_body.view_of(), mut compound)
+
+    let fir_state: RtcpFirState = rtcp_fir_state_new()
+    let ev: RtcpEvents = rtcp_parse_compound(compound.view_of(), local_ssrc, now_us, mut fir_state)
+    assert ev.got_rr
+    assert ev.rtt_ms > 490.0 && ev.rtt_ms < 510.0
+    assert ev.got_pli
+    assert ev.got_fir
+    assert ev.got_nack
+    assert ev.nack_seqs.len() == 4
+    assert ev.nack_seqs[0] == 65534
+    assert ev.nack_seqs[1] == 65535
+    assert ev.nack_seqs[2] == 0
+    assert ev.nack_seqs[3] == 1
+    assert ev.got_twcc
+    assert ev.twcc_len == 24
+
+    // Duplicate FIR sequence is suppressed
+    let ev2: RtcpEvents = rtcp_parse_compound(compound.view_of(), local_ssrc, now_us, mut fir_state)
+    assert !ev2.got_fir
+}
+
+test "nal cursor annex-b and avcc" {
+    let annexb: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 4-byte start code + 2-byte NAL
+    annexb.push_byte(0)
+    annexb.push_byte(0)
+    annexb.push_byte(0)
+    annexb.push_byte(1)
+    annexb.push_byte(0x67)
+    annexb.push_byte(0x42)
+    // 3-byte start code + 1-byte NAL
+    annexb.push_byte(0)
+    annexb.push_byte(0)
+    annexb.push_byte(1)
+    annexb.push_byte(0x68)
+
+    let cur_b: NalCursor = nal_cursor_new(annexb.len(), false)
+    let s1: NalSpan = match nal_next(annexb.view_of(), mut cur_b) {
+        .Some(sp) => sp,
+        .None => {
+            assert false
+            NalSpan { start: 0, len: 0 }
+        }
+    }
+    assert s1.start == 4
+    assert s1.len == 2
+    let s2: NalSpan = match nal_next(annexb.view_of(), mut cur_b) {
+        .Some(sp) => sp,
+        .None => {
+            assert false
+            NalSpan { start: 0, len: 0 }
+        }
+    }
+    assert s2.start == 9
+    assert s2.len == 1
+    let s3: Option<NalSpan> = nal_next(annexb.view_of(), mut cur_b)
+    assert match s3 { .Some(_) => false, .None => true }
+
+    let avcc: std.bytes.Bytes = std.bytes.Bytes.new()
+    avcc.push_u32_be(3)
+    avcc.push_byte(0x65)
+    avcc.push_byte(0x01)
+    avcc.push_byte(0x02)
+    let cur_a: NalCursor = nal_cursor_new(avcc.len(), true)
+    let a1: NalSpan = match nal_next(avcc.view_of(), mut cur_a) {
+        .Some(sp) => sp,
+        .None => {
+            assert false
+            NalSpan { start: 0, len: 0 }
+        }
+    }
+    assert a1.start == 4
+    assert a1.len == 3
+}
+
+test "h264 keyframe packetize emits stap-a and single nal" {
+    let sender: RtpSender = rtp_sender_new(0x2222, 96, 1180)
+    let sps: std.bytes.Bytes = std.bytes.Bytes.new()
+    sps.push_byte(0x67)
+    sps.push_byte(0x42)
+    let pps: std.bytes.Bytes = std.bytes.Bytes.new()
+    pps.push_byte(0x68)
+    pps.push_byte(0xCE)
+    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    frame.push_u32_be(4)
+    frame.push_byte(0x65)
+    frame.push_byte(0x88)
+    frame.push_byte(0x84)
+    frame.push_byte(0x00)
+
+    let pkts: Vec<std.bytes.Bytes> = h264_packetize_frame(
+        mut sender,
+        frame.view_of(),
+        NalFraming.Avcc,
+        90000,
+        true,
+        sps.view_of(),
+        pps.view_of(),
+    )
+    assert pkts.len() == 2
+    let p0: RtpHeader = match (try parse_rtp_header(pkts[0].view_of())) {
+        Ok(h) => h
+        Err(_) => {
+            assert false
+            RtpHeader {
+                version: 0,
+                padding: false,
+                has_ext: false,
+                csrc_count: 0,
+                marker: false,
+                pt: 0,
+                seq: 0,
+                timestamp: 0,
+                ssrc: 0,
+                header_len: 0,
+                has_playout_delay: false,
+                playout_delay_ext_id: 0,
+                playout_delay_min_10ms: 0,
+                playout_delay_max_10ms: 0,
+                has_twcc: false,
+                twcc_ext_id: 0,
+                twcc_seq: 0,
+                twcc_offset: 0,
+            }
+        }
+    }
+    assert !p0.marker
+    assert p0.seq == 1
+    assert pkts[0].view_of()[12] == (0x60 | H264_NAL_STAP_A)
+    let p1: RtpHeader = match (try parse_rtp_header(pkts[1].view_of())) {
+        Ok(h) => h
+        Err(_) => {
+            assert false
+            RtpHeader {
+                version: 0,
+                padding: false,
+                has_ext: false,
+                csrc_count: 0,
+                marker: false,
+                pt: 0,
+                seq: 0,
+                timestamp: 0,
+                ssrc: 0,
+                header_len: 0,
+                has_playout_delay: false,
+                playout_delay_ext_id: 0,
+                playout_delay_min_10ms: 0,
+                playout_delay_max_10ms: 0,
+                has_twcc: false,
+                twcc_ext_id: 0,
+                twcc_seq: 0,
+                twcc_offset: 0,
+            }
+        }
+    }
+    assert p1.marker
+    assert p1.seq == 2
+    assert sender.packets_sent == 2
+}
+
+test "h264 fu-a fragmentation sets S and E bits" {
+    let sender: RtpSender = rtp_sender_new(0x3333, 96, 300)
+    let nal: std.bytes.Bytes = std.bytes.Bytes.new()
+    nal.push_byte(0x65)
+    let i: u64 = 0
+    while i < 700 {
+        nal.push_byte((i & 0xFF).to_u8())
+        i = i + 1
+    }
+    let frags: Vec<std.bytes.Bytes> = build_fu_fragments(mut sender, nal.view_of(), 180000, true, RtpVideoCodec.H264)
+    assert frags.len() >= 3
+    // First fragment: S=1, E=0, marker=0
+    assert (frags[0].view_of()[13] & 0xC0) == 0x80
+    let first_marker: bool = match (try parse_rtp_header(frags[0].view_of())) {
+        Ok(h) => h.marker
+        Err(_) => true
+    }
+    assert !first_marker
+    // Last fragment: S=0, E=1, marker=1
+    let last: std.bytes.Bytes = frags[frags.len() - 1].clone()
+    assert (last.view_of()[13] & 0xC0) == 0x40
+    let last_marker: bool = match (try parse_rtp_header(last.view_of())) {
+        Ok(h) => h.marker
+        Err(_) => false
+    }
+    assert last_marker
+}
+
+test "h265 keyframe packetize emits ap and fu" {
+    let sender: RtpSender = rtp_sender_new(0x4444, 98, 300)
+    let vps: std.bytes.Bytes = std.bytes.Bytes.new()
+    vps.push_byte(0x40)
+    vps.push_byte(0x01)
+    let sps: std.bytes.Bytes = std.bytes.Bytes.new()
+    sps.push_byte(0x42)
+    sps.push_byte(0x01)
+    let pps: std.bytes.Bytes = std.bytes.Bytes.new()
+    pps.push_byte(0x44)
+    pps.push_byte(0x01)
+
+    let frame: std.bytes.Bytes = std.bytes.Bytes.new()
+    frame.push_u32_be(600)
+    frame.push_byte(0x26) // IDR_W_RADL (type 19)
+    frame.push_byte(0x01)
+    let i: u64 = 0
+    while i < 598 {
+        frame.push_byte(0x55)
+        i = i + 1
+    }
+
+    let pkts: Vec<std.bytes.Bytes> = h265_packetize_frame(
+        mut sender,
+        frame.view_of(),
+        NalFraming.Avcc,
+        270000,
+        true,
+        vps.view_of(),
+        sps.view_of(),
+        pps.view_of(),
+    )
+    assert pkts.len() >= 3
+    assert (pkts[0].view_of()[12] >> 1) == H265_NAL_AP
+    assert (pkts[1].view_of()[12] >> 1) == H265_NAL_FU
+    assert (pkts[1].view_of()[14] & 0xC0) == 0x80
+    let last: std.bytes.Bytes = pkts[pkts.len() - 1].clone()
+    assert (last.view_of()[14] & 0xC0) == 0x40
+    let last_marker: bool = match (try parse_rtp_header(last.view_of())) {
+        Ok(h) => h.marker
+        Err(_) => false
+    }
+    assert last_marker
+}
+
+test "seq wrap across 65534 -> 65535 -> 0 -> 1 in multi-fragment h264 and h265 frames" {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    // H.264: max_payload=300, fu_hdr=2 => max_frag=298. 905-byte NAL => 4 FU-A fragments.
+    let s264: RtpSender = rtp_sender_new(0x5555, 96, 300)
+    s264.seq = 65534
+    let f264: std.bytes.Bytes = std.bytes.Bytes.new()
+    f264.push_u32_be(905)
+    f264.push_byte(0x65)
+    let i: u64 = 0
+    while i < 904 {
+        f264.push_byte((i & 0xFF).to_u8())
+        i = i + 1
+    }
+    let pkts264: Vec<std.bytes.Bytes> = h264_packetize_frame(
+        mut s264,
+        f264.view_of(),
+        NalFraming.Avcc,
+        90000,
+        false,
+        empty.view_of(),
+        empty.view_of(),
+    )
+    assert pkts264.len() == 4
+    let expected_seqs: [u16; 4] = [65534, 65535, 0, 1]
+    let k: u64 = 0
+    while k < 4 {
+        let hdr: RtpHeader = match (try parse_rtp_header(pkts264[k].view_of())) {
+            Ok(h) => h
+            Err(_) => {
+                assert false
+                RtpHeader {
+                    version: 0,
+                    padding: false,
+                    has_ext: false,
+                    csrc_count: 0,
+                    marker: false,
+                    pt: 0,
+                    seq: 0,
+                    timestamp: 0,
+                    ssrc: 0,
+                    header_len: 0,
+                    has_playout_delay: false,
+                    playout_delay_ext_id: 0,
+                    playout_delay_min_10ms: 0,
+                    playout_delay_max_10ms: 0,
+                    has_twcc: false,
+                    twcc_ext_id: 0,
+                    twcc_seq: 0,
+                    twcc_offset: 0,
+                }
+            }
+        }
+        assert hdr.seq == expected_seqs[k]
+        k = k + 1
+    }
+    assert s264.seq == 2
+    assert s264.packets_sent == 4
+
+    // H.265: max_payload=300, fu_hdr=3 => max_frag=297. 903-byte NAL => 4 FU fragments.
+    let s265: RtpSender = rtp_sender_new(0x6666, 98, 300)
+    s265.seq = 65534
+    let f265: std.bytes.Bytes = std.bytes.Bytes.new()
+    f265.push_u32_be(903)
+    f265.push_byte(0x26)
+    f265.push_byte(0x01)
+    let j: u64 = 0
+    while j < 901 {
+        f265.push_byte((j & 0xFF).to_u8())
+        j = j + 1
+    }
+    let pkts265: Vec<std.bytes.Bytes> = h265_packetize_frame(
+        mut s265,
+        f265.view_of(),
+        NalFraming.Avcc,
+        180000,
+        false,
+        empty.view_of(),
+        empty.view_of(),
+        empty.view_of(),
+    )
+    assert pkts265.len() == 4
+    let m: u64 = 0
+    while m < 4 {
+        let hdr: RtpHeader = match (try parse_rtp_header(pkts265[m].view_of())) {
+            Ok(h) => h
+            Err(_) => {
+                assert false
+                RtpHeader {
+                    version: 0,
+                    padding: false,
+                    has_ext: false,
+                    csrc_count: 0,
+                    marker: false,
+                    pt: 0,
+                    seq: 0,
+                    timestamp: 0,
+                    ssrc: 0,
+                    header_len: 0,
+                    has_playout_delay: false,
+                    playout_delay_ext_id: 0,
+                    playout_delay_min_10ms: 0,
+                    playout_delay_max_10ms: 0,
+                    has_twcc: false,
+                    twcc_ext_id: 0,
+                    twcc_seq: 0,
+                    twcc_offset: 0,
+                }
+            }
+        }
+        assert hdr.seq == expected_seqs[m]
+        m = m + 1
+    }
+    assert s265.seq == 2
+    assert s265.packets_sent == 4
+}

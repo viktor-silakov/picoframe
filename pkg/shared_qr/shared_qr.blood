@@ -1,0 +1,861 @@
+// Port of shared/MiniQr.h and shared/MiniQr.c to Blood v0.0.23.
+// QR Code encoder: Alphanumeric + Byte mode, Versions 1..10,
+// automatic ECC boost within the selected version, automatic mask selection.
+
+pub const VERSION_MAX: u64 = 10
+pub const MAX_DATA_LEN: u64 = 271
+pub const MAX_ALNUM_LEN: u64 = 395
+pub const MAX_SIZE: u64 = 57
+pub const BUF_LEN: u64 = 408
+const NUM_ECL: u64 = 4
+
+fn ecc_per_block(ecl: u64, ver: u64) -> u64 {
+    match ecl {
+        0 => match ver {
+            1 => 7,
+            2 => 10,
+            3 => 15,
+            4 => 20,
+            5 => 26,
+            6 => 18,
+            7 => 20,
+            8 => 24,
+            9 => 30,
+            _ => 18,
+        },
+        1 => match ver {
+            1 => 10,
+            2 => 16,
+            3 => 26,
+            4 => 18,
+            5 => 24,
+            6 => 16,
+            7 => 18,
+            8 => 22,
+            9 => 22,
+            _ => 26,
+        },
+        2 => match ver {
+            1 => 13,
+            2 => 22,
+            3 => 18,
+            4 => 26,
+            5 => 18,
+            6 => 24,
+            7 => 18,
+            8 => 22,
+            9 => 20,
+            _ => 24,
+        },
+        _ => match ver {
+            1 => 17,
+            2 => 28,
+            3 => 22,
+            4 => 16,
+            5 => 22,
+            6 => 28,
+            7 => 26,
+            8 => 26,
+            9 => 24,
+            _ => 28,
+        },
+    }
+}
+
+fn num_blocks(ecl: u64, ver: u64) -> u64 {
+    match ecl {
+        0 => match ver {
+            1 => 1,
+            2 => 1,
+            3 => 1,
+            4 => 1,
+            5 => 1,
+            6 => 2,
+            7 => 2,
+            8 => 2,
+            9 => 2,
+            _ => 4,
+        },
+        1 => match ver {
+            1 => 1,
+            2 => 1,
+            3 => 1,
+            4 => 2,
+            5 => 2,
+            6 => 4,
+            7 => 4,
+            8 => 4,
+            9 => 5,
+            _ => 5,
+        },
+        2 => match ver {
+            1 => 1,
+            2 => 1,
+            3 => 2,
+            4 => 2,
+            5 => 4,
+            6 => 4,
+            7 => 6,
+            8 => 6,
+            9 => 8,
+            _ => 8,
+        },
+        _ => match ver {
+            1 => 1,
+            2 => 1,
+            3 => 2,
+            4 => 4,
+            5 => 4,
+            6 => 4,
+            7 => 5,
+            8 => 6,
+            9 => 8,
+            _ => 8,
+        },
+    }
+}
+
+fn ecl_format_bits(ecl: u64) -> u64 {
+    match ecl {
+        0 => 1,
+        1 => 0,
+        2 => 3,
+        _ => 2,
+    }
+}
+
+fn raw_codewords(ver: u64) -> u64 {
+    let base: u64 = (16 * ver + 128) * ver + 64
+    let bits: u64 = if ver >= 2 {
+        let na: u64 = ver / 7 + 2
+        let after_align: u64 = base - ((25 * na - 10) * na - 55)
+        if ver >= 7 {
+            after_align - 36
+        } else {
+            after_align
+        }
+    } else {
+        base
+    }
+    bits >> 3
+}
+
+fn gf_mul(x: u8, y: u8) -> u8 {
+    let xu: u64 = x.to_u64()
+    let yu: u64 = y.to_u64()
+    loop (i: i64 = 7, z: u64 = 0) {
+        if i < 0 {
+            break z.to_u8()
+        }
+        let hi: u64 = (z >> 7) * 0x1D
+        let z1: u64 = ((z << 1) & 0xFF) ^ hi
+        let bit: u64 = ((yu >> i.to_u64()) & 1) * xu
+        continue(i - 1, z1 ^ bit)
+    }
+}
+
+priv fn new_zeros_u8(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.new()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break v
+        }
+        v.push(0)
+        continue(i + 1)
+    }
+}
+
+priv fn new_zeros_i64(n: u64) -> Vec<i64> {
+    let v: Vec<i64> = Vec.new()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break v
+        }
+        v.push(0)
+        continue(i + 1)
+    }
+}
+
+fn rs_divisor(deg: u64) -> Vec<u8> {
+    let gen: Vec<u8> = new_zeros_u8(deg)
+    gen[deg - 1] = 1
+    loop (i: u64 = 0, root: u8 = 1) {
+        if i >= deg {
+            break gen
+        }
+        loop (j: u64 = 0) {
+            if j >= deg {
+                break
+            }
+            let p: u8 = gf_mul(gen[j], root)
+            let next: u8 = if j + 1 < deg {
+                p ^ gen[j + 1]
+            } else {
+                p
+            }
+            gen[j] = next
+            continue(j + 1)
+        }
+        continue(i + 1, gf_mul(root, 0x02))
+    }
+}
+
+fn rs_remainder(data: Vec<u8>, data_off: u64, data_len: u64, gen: Vec<u8>, deg: u64) -> Vec<u8> {
+    let rem: Vec<u8> = new_zeros_u8(deg)
+    loop (i: u64 = 0) {
+        if i >= data_len {
+            break rem
+        }
+        let factor: u8 = data[data_off + i] ^ rem[0]
+        loop (s: u64 = 0) {
+            if s + 1 >= deg {
+                break
+            }
+            rem[s] = rem[s + 1]
+            continue(s + 1)
+        }
+        rem[deg - 1] = 0
+        loop (j: u64 = 0) {
+            if j >= deg {
+                break
+            }
+            rem[j] = rem[j] ^ gf_mul(gen[j], factor)
+            continue(j + 1)
+        }
+        continue(i + 1)
+    }
+}
+
+fn set_func(mut grid: Vec<u8>, mut is_func: Vec<u8>, size: u64, x: u64, y: u64, dark: bool) {
+    let idx: u64 = y * size + x
+    grid[idx] = if dark { 1 } else { 0 }
+    is_func[idx] = 1
+}
+
+fn draw_format(mut grid: Vec<u8>, mut is_func: Vec<u8>, size: u64, ecl_fmt: u64, mask: u64) {
+    let data: u64 = (ecl_fmt << 3) | mask
+    let rem: u64 = loop (i: u64 = 0, r: u64 = data) {
+        if i >= 10 {
+            break r
+        }
+        continue(i + 1, (r << 1) ^ ((r >> 9) * 0x537))
+    }
+    let bits: u64 = ((data << 10) | rem) ^ 0x5412
+
+    loop (i: u64 = 0) {
+        if i > 5 {
+            break
+        }
+        set_func(mut grid, mut is_func, size, 8, i, ((bits >> i) & 1) != 0)
+        continue(i + 1)
+    }
+    set_func(mut grid, mut is_func, size, 8, 7, ((bits >> 6) & 1) != 0)
+    set_func(mut grid, mut is_func, size, 8, 8, ((bits >> 7) & 1) != 0)
+    set_func(mut grid, mut is_func, size, 7, 8, ((bits >> 8) & 1) != 0)
+    loop (i: u64 = 9) {
+        if i >= 15 {
+            break
+        }
+        set_func(mut grid, mut is_func, size, 14 - i, 8, ((bits >> i) & 1) != 0)
+        continue(i + 1)
+    }
+
+    loop (i: u64 = 0) {
+        if i >= 8 {
+            break
+        }
+        set_func(mut grid, mut is_func, size, size - 1 - i, 8, ((bits >> i) & 1) != 0)
+        continue(i + 1)
+    }
+    loop (i: u64 = 8) {
+        if i >= 15 {
+            break
+        }
+        set_func(mut grid, mut is_func, size, 8, size - 15 + i, ((bits >> i) & 1) != 0)
+        continue(i + 1)
+    }
+    set_func(mut grid, mut is_func, size, 8, size - 8, true)
+}
+
+fn mask_bit(mask: u64, x: u64, y: u64) -> bool {
+    match mask {
+        0 => ((x + y) & 1) == 0,
+        1 => (y & 1) == 0,
+        2 => (x % 3) == 0,
+        3 => ((x + y) % 3) == 0,
+        4 => (((x / 3) + (y / 2)) & 1) == 0,
+        5 => ((x * y) % 2 + (x * y) % 3) == 0,
+        6 => (((x * y) % 2 + (x * y) % 3) & 1) == 0,
+        _ => (((x + y) % 2 + (x * y) % 3) & 1) == 0,
+    }
+}
+
+fn toggle_mask(mut grid: Vec<u8>, is_func: Vec<u8>, size: u64, mask: u64) {
+    loop (y: u64 = 0) {
+        if y >= size {
+            break
+        }
+        loop (x: u64 = 0) {
+            if x >= size {
+                break
+            }
+            let idx: u64 = y * size + x
+            if is_func[idx] == 0 && mask_bit(mask, x, y) {
+                grid[idx] = grid[idx] ^ 1
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+}
+
+fn add_run_history(mut hist: Vec<i64>, len: i64, size: i64) {
+    let adj: i64 = if hist[0] == 0 {
+        len + size
+    } else {
+        len
+    }
+    hist[6] = hist[5]
+    hist[5] = hist[4]
+    hist[4] = hist[3]
+    hist[3] = hist[2]
+    hist[2] = hist[1]
+    hist[1] = hist[0]
+    hist[0] = adj
+}
+
+fn count_finder_pattern(h: Vec<i64>) -> i64 {
+    let n: i64 = h[1]
+    if n <= 0 {
+        return 0
+    }
+    let core: bool = h[2] == n && h[3] == 3 * n && h[4] == n && h[5] == n
+    if !core {
+        return 0
+    }
+    let a: i64 = if h[0] >= 4 * n && h[6] >= n { 1 } else { 0 }
+    let b: i64 = if h[6] >= 4 * n && h[0] >= n { 1 } else { 0 }
+    a + b
+}
+
+fn terminate_run(color: bool, run_len: i64, mut hist: Vec<i64>, size: i64) -> i64 {
+    let next_len: i64 = if color {
+        add_run_history(mut hist, run_len, size)
+        0
+    } else {
+        run_len
+    }
+    add_run_history(mut hist, next_len + size, size)
+    count_finder_pattern(hist)
+}
+
+fn penalty_score(grid: Vec<u8>, size: u64) -> i64 {
+    let size_i: i64 = size.to_i64()
+
+    // N1 + N3 (rows and cols)
+    let (score13, dark): (i64, i64) = loop (pass: u64 = 0, s_outer: i64 = 0, d_outer: i64 = 0) {
+        if pass >= 2 {
+            break (s_outer, d_outer)
+        }
+        let (s_pass, d_pass): (i64, i64) = loop (a: u64 = 0, s_a: i64 = s_outer, d_a: i64 = d_outer) {
+            if a >= size {
+                break (s_a, d_a)
+            }
+            let hist: Vec<i64> = new_zeros_i64(7)
+            let (s_row, d_row, final_color, final_len): (i64, i64, bool, i64) =
+                loop (b: u64 = 0, s_b: i64 = s_a, d_b: i64 = d_a, run_color: bool = false, run_len: i64 = 0) {
+                    if b >= size {
+                        break (s_b, d_b, run_color, run_len)
+                    }
+                    let c: bool = if pass == 0 {
+                        grid[a * size + b] != 0
+                    } else {
+                        grid[b * size + a] != 0
+                    }
+                    let d_next: i64 = if pass == 0 && c { d_b + 1 } else { d_b }
+                    if c == run_color {
+                        let rl: i64 = run_len + 1
+                        let s_add: i64 = if rl == 5 {
+                            3
+                        } else if rl > 5 {
+                            1
+                        } else {
+                            0
+                        }
+                        continue(b + 1, s_b + s_add, d_next, run_color, rl)
+                    } else {
+                        add_run_history(mut hist, run_len, size_i)
+                        let s_add: i64 = if !run_color {
+                            count_finder_pattern(hist) * 40
+                        } else {
+                            0
+                        }
+                        continue(b + 1, s_b + s_add, d_next, c, 1)
+                    }
+                }
+            let s_end: i64 = s_row + terminate_run(final_color, final_len, mut hist, size_i) * 40
+            continue(a + 1, s_end, d_row)
+        }
+        continue(pass + 1, s_pass, d_pass)
+    }
+
+    // N2: 2x2 blocks
+    let score2: i64 = loop (y: u64 = 0, s_y: i64 = score13) {
+        if y + 1 >= size {
+            break s_y
+        }
+        let s_x_final: i64 = loop (x: u64 = 0, s_x: i64 = s_y) {
+            if x + 1 >= size {
+                break s_x
+            }
+            let c: u8 = grid[y * size + x]
+            let s_add: i64 = if c == grid[y * size + x + 1] &&
+                c == grid[(y + 1) * size + x] &&
+                c == grid[(y + 1) * size + x + 1]
+            {
+                3
+            } else {
+                0
+            }
+            continue(x + 1, s_x + s_add)
+        }
+        continue(y + 1, s_x_final)
+    }
+
+    // N4: dark/light balance
+    let total: i64 = size_i * size_i
+    let diff0: i64 = dark * 20 - total * 10
+    let diff: i64 = if diff0 < 0 { 0 - diff0 } else { diff0 }
+    let k: i64 = (diff + total - 1) / total - 1
+    score2 + k * 10
+}
+
+fn alnum_val(c: u8) -> i64 {
+    if c >= 48 && c <= 57 {
+        return (c - 48).to_i64()
+    }
+    if c >= 65 && c <= 90 {
+        return (c - 65 + 10).to_i64()
+    }
+    match c {
+        32 => 36,
+        36 => 37,
+        37 => 38,
+        42 => 39,
+        43 => 40,
+        45 => 41,
+        46 => 42,
+        47 => 43,
+        58 => 44,
+        _ => -1,
+    }
+}
+
+fn payload_bit_count(len: u64, ver: u64, use_alnum: bool) -> u64 {
+    if use_alnum {
+        let hdr: u64 = 4 + if ver <= 9 { 9 } else { 11 }
+        hdr + (len / 2) * 11 + (len & 1) * 6
+    } else {
+        let hdr: u64 = 4 + if ver <= 9 { 8 } else { 16 }
+        hdr + len * 8
+    }
+}
+
+fn append_bits(mut bb: Vec<u8>, bit_pos: u64, val: u64, nbits: u64) -> u64 {
+    loop (b: i64 = nbits.to_i64() - 1, pos: u64 = bit_pos) {
+        if b < 0 {
+            break pos
+        }
+        if ((val >> b.to_u64()) & 1) != 0 {
+            let byte_idx: u64 = pos >> 3
+            let mask: u64 = 1 << (7 - (pos & 7))
+            bb[byte_idx] = (bb[byte_idx].to_u64() | mask).to_u8()
+        }
+        continue(b - 1, pos + 1)
+    }
+}
+
+fn abs_i64(v: i64) -> i64 {
+    if v < 0 { 0 - v } else { v }
+}
+
+// Encodes UTF-8/byte or QR Alphanumeric payload `data` into a packed buffer
+// of length BUF_LEN (408). Returns None if payload exceeds Version 10 ECC-L capacity.
+pub fn encode(data: Vec<u8>) -> Option<Vec<u8>> {
+    let len: u64 = data.len()
+    if len > MAX_ALNUM_LEN {
+        return .None
+    }
+
+    let use_alnum: bool = if len == 0 {
+        false
+    } else {
+        loop (i: u64 = 0) {
+            if i >= len {
+                break true
+            }
+            if alnum_val(data[i]) < 0 {
+                break false
+            }
+            continue(i + 1)
+        }
+    }
+
+    if !use_alnum && len > MAX_DATA_LEN {
+        return .None
+    }
+
+    // Find smallest version 1..10 at ECC-L
+    let ver: u64 = loop (v: u64 = 1) {
+        if v > VERSION_MAX {
+            break 0
+        }
+        let raw: u64 = raw_codewords(v)
+        let data_cap: u64 = raw - ecc_per_block(0, v) * num_blocks(0, v)
+        let needed_bytes: u64 = (payload_bit_count(len, v, use_alnum) + 7) / 8
+        if needed_bytes <= data_cap {
+            break v
+        }
+        continue(v + 1)
+    }
+    if ver == 0 {
+        return .None
+    }
+
+    // Boost ECC level within the same version if payload still fits
+    let raw_cw: u64 = raw_codewords(ver)
+    let need_bytes: u64 = (payload_bit_count(len, ver, use_alnum) + 7) / 8
+    let ecl: u64 = loop (e: u64 = 1, best: u64 = 0) {
+        if e >= NUM_ECL {
+            break best
+        }
+        let cap: u64 = raw_cw - ecc_per_block(e, ver) * num_blocks(e, ver)
+        let next_best: u64 = if need_bytes <= cap { e } else { best }
+        continue(e + 1, next_best)
+    }
+
+    let ecc_len: u64 = ecc_per_block(ecl, ver)
+    let n_blocks: u64 = num_blocks(ecl, ver)
+    let ecl_fmt: u64 = ecl_format_bits(ecl)
+    let data_cap: u64 = raw_cw - ecc_len * n_blocks
+
+    // Build data bit stream into bb[]
+    let bb: Vec<u8> = new_zeros_u8(data_cap)
+    let bit_pos_payload: u64 = if use_alnum {
+        let p0: u64 = append_bits(mut bb, 0, 0x2, 4)
+        let count_bits: u64 = if ver <= 9 { 9 } else { 11 }
+        let p1: u64 = append_bits(mut bb, p0, len, count_bits)
+        let (p2, next_i): (u64, u64) = loop (i: u64 = 0, p: u64 = p1) {
+            if i + 1 >= len {
+                break (p, i)
+            }
+            let pair: u64 = (alnum_val(data[i]) * 45 + alnum_val(data[i + 1])).to_u64()
+            continue(i + 2, append_bits(mut bb, p, pair, 11))
+        }
+        if next_i < len {
+            append_bits(mut bb, p2, alnum_val(data[next_i]).to_u64(), 6)
+        } else {
+            p2
+        }
+    } else {
+        let p0: u64 = append_bits(mut bb, 0, 0x4, 4)
+        let count_bits: u64 = if ver <= 9 { 8 } else { 16 }
+        let p1: u64 = append_bits(mut bb, p0, len, count_bits)
+        loop (i: u64 = 0, p: u64 = p1) {
+            if i >= len {
+                break p
+            }
+            continue(i + 1, append_bits(mut bb, p, data[i].to_u64(), 8))
+        }
+    }
+
+    // Terminator (up to 4 zero bits) + pad to byte boundary
+    let cap_bits: u64 = data_cap * 8
+    let term_raw: u64 = cap_bits - bit_pos_payload
+    let term: u64 = if term_raw > 4 { 4 } else { term_raw }
+    let bit_pos_aligned: u64 = ((bit_pos_payload + term + 7) >> 3) << 3
+
+    // Pad bytes 0xEC, 0x11
+    loop (idx: u64 = bit_pos_aligned >> 3, pad: u8 = 0xEC) {
+        if idx >= data_cap {
+            break
+        }
+        bb[idx] = pad
+        continue(idx + 1, pad ^ (0xEC ^ 0x11))
+    }
+
+    // Reed-Solomon ECC & block interleaving
+    let gen: Vec<u8> = rs_divisor(ecc_len)
+    let all_cw: Vec<u8> = new_zeros_u8(raw_cw)
+
+    let num_short: u64 = n_blocks - (raw_cw % n_blocks)
+    let short_block_len: u64 = raw_cw / n_blocks
+    let short_data_len: u64 = short_block_len - ecc_len
+
+    loop (b: u64 = 0, data_off: u64 = 0) {
+        if b >= n_blocks {
+            break
+        }
+        let b_data_len: u64 = short_data_len + if b >= num_short { 1 } else { 0 }
+        let ecc: Vec<u8> = rs_remainder(bb, data_off, b_data_len, gen, ecc_len)
+        loop (i: u64 = 0) {
+            if i >= b_data_len {
+                break
+            }
+            let dst: u64 = if i < short_data_len {
+                i * n_blocks + b
+            } else {
+                short_data_len * n_blocks + (b - num_short)
+            }
+            all_cw[dst] = bb[data_off + i]
+            continue(i + 1)
+        }
+        loop (i: u64 = 0) {
+            if i >= ecc_len {
+                break
+            }
+            all_cw[data_cap + i * n_blocks + b] = ecc[i]
+            continue(i + 1)
+        }
+        continue(b + 1, data_off + b_data_len)
+    }
+
+    // Draw function patterns
+    let size: u64 = ver * 4 + 17
+    let size_i: i64 = size.to_i64()
+    let grid: Vec<u8> = new_zeros_u8(size * size)
+    let is_func: Vec<u8> = new_zeros_u8(size * size)
+
+    // Timing patterns
+    loop (i: u64 = 0) {
+        if i >= size {
+            break
+        }
+        set_func(mut grid, mut is_func, size, 6, i, (i & 1) == 0)
+        set_func(mut grid, mut is_func, size, i, 6, (i & 1) == 0)
+        continue(i + 1)
+    }
+
+    // 3 Finder patterns + separators
+    loop (f: u64 = 0) {
+        if f >= 3 {
+            break
+        }
+        let fx: i64 = if f == 1 { size_i - 4 } else { 3 }
+        let fy: i64 = if f == 2 { size_i - 4 } else { 3 }
+        loop (dy: i64 = -4) {
+            if dy > 4 {
+                break
+            }
+            loop (dx: i64 = -4) {
+                if dx > 4 {
+                    break
+                }
+                let x: i64 = fx + dx
+                let y: i64 = fy + dy
+                if x >= 0 && x < size_i && y >= 0 && y < size_i {
+                    let adx: i64 = abs_i64(dx)
+                    let ady: i64 = abs_i64(dy)
+                    let d: i64 = if adx > ady { adx } else { ady }
+                    set_func(mut grid, mut is_func, size, x.to_u64(), y.to_u64(), d != 2 && d != 4)
+                }
+                continue(dx + 1)
+            }
+            continue(dy + 1)
+        }
+        continue(f + 1)
+    }
+
+    // Alignment patterns (V2..10)
+    if ver >= 2 {
+        let pos: Vec<u64> = Vec.new()
+        let n_pos: u64 = if ver < 7 {
+            pos.push(6)
+            pos.push(size - 7)
+            2
+        } else {
+            pos.push(6)
+            pos.push((size - 13) / 2 + 6)
+            pos.push(size - 7)
+            3
+        }
+        loop (i: u64 = 0) {
+            if i >= n_pos {
+                break
+            }
+            loop (j: u64 = 0) {
+                if j >= n_pos {
+                    break
+                }
+                let skip: bool = (i == 0 && j == 0) ||
+                    (i == 0 && j == n_pos - 1) ||
+                    (i == n_pos - 1 && j == 0)
+                if !skip {
+                    let cx: i64 = pos[i].to_i64()
+                    let cy: i64 = pos[j].to_i64()
+                    loop (dy: i64 = -2) {
+                        if dy > 2 {
+                            break
+                        }
+                        loop (dx: i64 = -2) {
+                            if dx > 2 {
+                                break
+                            }
+                            let adx: i64 = abs_i64(dx)
+                            let ady: i64 = abs_i64(dy)
+                            let d: i64 = if adx > ady { adx } else { ady }
+                            set_func(
+                                mut grid,
+                                mut is_func,
+                                size,
+                                (cx + dx).to_u64(),
+                                (cy + dy).to_u64(),
+                                d != 1
+                            )
+                            continue(dx + 1)
+                        }
+                        continue(dy + 1)
+                    }
+                }
+                continue(j + 1)
+            }
+            continue(i + 1)
+        }
+    }
+
+    // Reserve format bits (dummy mask 0)
+    draw_format(mut grid, mut is_func, size, ecl_fmt, 0)
+
+    // Version info (V7..10)
+    if ver >= 7 {
+        let rem: u64 = loop (i: u64 = 0, r: u64 = ver) {
+            if i >= 12 {
+                break r
+            }
+            continue(i + 1, (r << 1) ^ ((r >> 11) * 0x1F25))
+        }
+        let bits: u64 = (ver << 12) | rem
+        loop (i: u64 = 0) {
+            if i >= 18 {
+                break
+            }
+            let bit: bool = ((bits >> i) & 1) != 0
+            let a: u64 = size - 11 + (i % 3)
+            let b: u64 = i / 3
+            set_func(mut grid, mut is_func, size, a, b, bit)
+            set_func(mut grid, mut is_func, size, b, a, bit)
+            continue(i + 1)
+        }
+    }
+
+    // Place codewords in zigzag order
+    let total_bits: u64 = raw_cw * 8
+    loop (right_in: i64 = size_i - 1, cw_bit: u64 = 0) {
+        if right_in < 1 {
+            break
+        }
+        let right: i64 = if right_in == 6 { 5 } else { right_in }
+        let cw_after_col: u64 = loop (vert: i64 = 0, bit_idx: u64 = cw_bit) {
+            if vert >= size_i {
+                break bit_idx
+            }
+            let y: u64 = if ((right + 1) & 2) == 0 {
+                (size_i - 1 - vert).to_u64()
+            } else {
+                vert.to_u64()
+            }
+            let bit_after_pair: u64 = loop (j: i64 = 0, bi: u64 = bit_idx) {
+                if j >= 2 {
+                    break bi
+                }
+                let x: u64 = (right - j).to_u64()
+                let idx: u64 = y * size + x
+                if is_func[idx] == 0 {
+                    let bit: bool = if bi < total_bits {
+                        ((all_cw[bi >> 3].to_u64() >> (7 - (bi & 7))) & 1) != 0
+                    } else {
+                        false
+                    }
+                    grid[idx] = if bit { 1 } else { 0 }
+                    continue(j + 1, bi + 1)
+                } else {
+                    continue(j + 1, bi)
+                }
+            }
+            continue(vert + 1, bit_after_pair)
+        }
+        continue(right - 2, cw_after_col)
+    }
+
+    // Evaluate all 8 masks and pick minimum ISO/IEC 18004 penalty
+    let best_mask: u64 = loop (m: u64 = 0, bm: u64 = 0, bp: i64 = 0x7FFFFFFF) {
+        if m >= 8 {
+            break bm
+        }
+        toggle_mask(mut grid, is_func, size, m)
+        draw_format(mut grid, mut is_func, size, ecl_fmt, m)
+        let pen: i64 = penalty_score(grid, size)
+        toggle_mask(mut grid, is_func, size, m)
+        if pen < bp {
+            continue(m + 1, m, pen)
+        } else {
+            continue(m + 1, bm, bp)
+        }
+    }
+
+    // Apply best mask
+    toggle_mask(mut grid, is_func, size, best_mask)
+    draw_format(mut grid, mut is_func, size, ecl_fmt, best_mask)
+
+    // Pack into out_buf: out_buf[0] = size, followed by packed bits
+    let out_buf: Vec<u8> = new_zeros_u8(BUF_LEN)
+    out_buf[0] = size.to_u8()
+    loop (y: u64 = 0) {
+        if y >= size {
+            break
+        }
+        loop (x: u64 = 0) {
+            if x >= size {
+                break
+            }
+            let k: u64 = y * size + x
+            if grid[k] != 0 {
+                let byte_idx: u64 = 1 + (k >> 3)
+                let mask: u64 = 1 << (k & 7)
+                out_buf[byte_idx] = (out_buf[byte_idx].to_u64() | mask).to_u8()
+            }
+            continue(x + 1)
+        }
+        continue(y + 1)
+    }
+
+    .Some(out_buf)
+}
+
+// Returns module dimension (21..57), or 0 if invalid/empty.
+pub fn get_size(buf: Vec<u8>) -> u64 {
+    if buf.len() == 0 {
+        return 0
+    }
+    let size: u64 = buf[0].to_u64()
+    if size >= 21 && size <= MAX_SIZE {
+        size
+    } else {
+        0
+    }
+}
+
+// Returns true if module (x, y) is dark, false if light or out of bounds.
+pub fn get_module(buf: Vec<u8>, x: i64, y: i64) -> bool {
+    let size: u64 = get_size(buf)
+    let size_i: i64 = size.to_i64()
+    if size == 0 || x < 0 || y < 0 || x >= size_i || y >= size_i {
+        return false
+    }
+    let k: u64 = (y * size_i + x).to_u64()
+    let byte_idx: u64 = 1 + (k >> 3)
+    if byte_idx >= buf.len() {
+        return false
+    }
+    ((buf[byte_idx].to_u64() >> (k & 7)) & 1) != 0
+}

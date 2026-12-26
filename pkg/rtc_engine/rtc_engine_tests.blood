@@ -1,0 +1,1016 @@
+// Unit and loopback UDP end-to-end tests for rtc_engine.
+
+priv fn t_assert_bytes_eq(got: [u8], want: [u8]) {
+    assert got.len() == want.len()
+    let i: u64 = 0
+    while i < want.len() {
+        assert got[i] == want[i]
+        i = i + 1
+    }
+}
+
+priv fn t_rd_be16(b: [u8], off: u64) -> u16 {
+    (b[off].to_u16() << 8) | b[off + 1].to_u16()
+}
+
+priv fn t_rd_be32(b: [u8], off: u64) -> u32 {
+    (b[off].to_u32() << 24)
+        | (b[off + 1].to_u32() << 16)
+        | (b[off + 2].to_u32() << 8)
+        | b[off + 3].to_u32()
+}
+
+priv fn t_push_u48_be(mut b: std.bytes.Bytes, v: u64) {
+    b.push_byte(((v >> 40) & 0xFF).to_u8())
+    b.push_byte(((v >> 32) & 0xFF).to_u8())
+    b.push_byte(((v >> 24) & 0xFF).to_u8())
+    b.push_byte(((v >> 16) & 0xFF).to_u8())
+    b.push_byte(((v >> 8) & 0xFF).to_u8())
+    b.push_byte((v & 0xFF).to_u8())
+}
+
+priv fn t_wrap_hs(msg_type: u8, msg_seq: u16, body: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12 + body.len())
+    b.push_byte(msg_type)
+    b.push_u24_be(body.len().to_u32())
+    b.push_u16_be(msg_seq)
+    b.push_u24_be(0)
+    b.push_u24_be(body.len().to_u32())
+    b.push_bytes(body)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_wrap_rec(ct: u8, epoch: u16, seq: u64, payload: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13 + payload.len())
+    b.push_byte(ct)
+    b.push_u16_be(DTLS12_VERSION)
+    b.push_u16_be(epoch)
+    t_push_u48_be(mut b, seq)
+    b.push_u16_be(payload.len().to_u16())
+    b.push_bytes(payload)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_gcm_aad(epoch: u16, seq: u64, ct: u8, ver: u16, plain_len: u64) -> [u8; 13] {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+    b.push_u16_be(epoch)
+    t_push_u48_be(mut b, seq)
+    b.push_byte(ct)
+    b.push_u16_be(ver)
+    b.push_u16_be(plain_len.to_u16())
+    let out: [u8; 13] = [0; 13]
+    let i: u64 = 0
+    while i < 13 {
+        out[i] = b.view_of()[i]
+        i = i + 1
+    }
+    out
+}
+
+priv fn t_client_encrypt_rec(
+    key: [u8],
+    iv4: [u8],
+    ct: u8,
+    epoch: u16,
+    seq: u64,
+    plain: [u8],
+) -> Vec<u8> needs { DtlsCryptoSys } fails { DtlsError } {
+    let exp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8)
+    exp.push_u16_be(epoch)
+    t_push_u48_be(mut exp, seq)
+    let nonce: [u8; 12] = [0; 12]
+    let i: u64 = 0
+    while i < 4 {
+        nonce[i] = iv4[i]
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        nonce[4 + i] = exp.view_of()[i]
+        i = i + 1
+    }
+    let aad: [u8; 13] = t_gcm_aad(epoch, seq, ct, DTLS12_VERSION, plain.len())
+    let sealed: Vec<u8> = aes128_gcm_encrypt(key, nonce, aad, plain)?
+    let payload: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8 + sealed.len())
+    payload.push_bytes(exp.view_of())
+    payload.push_bytes(sealed)
+    t_wrap_rec(ct, epoch, seq, payload.view_of())
+}
+
+priv fn t_client_decrypt_rec(
+    key: [u8],
+    iv4: [u8],
+    rec: [u8],
+) -> Vec<u8> needs { DtlsCryptoSys } fails { DtlsError } {
+    assert rec.len() >= 13 + 8 + 16
+    let ct: u8 = rec[0]
+    let ver: u16 = t_rd_be16(rec, 1)
+    let epoch: u16 = t_rd_be16(rec, 3)
+    let seq: u64 = ((rec[5].to_u64() << 40)
+        | (rec[6].to_u64() << 32)
+        | (rec[7].to_u64() << 24)
+        | (rec[8].to_u64() << 16)
+        | (rec[9].to_u64() << 8)
+        | rec[10].to_u64())
+    let payload: [u8] = rec[13..rec.len()]
+    let nonce: [u8; 12] = [0; 12]
+    let i: u64 = 0
+    while i < 4 {
+        nonce[i] = iv4[i]
+        i = i + 1
+    }
+    i = 0
+    while i < 8 {
+        nonce[4 + i] = payload[i]
+        i = i + 1
+    }
+    let ctag: [u8] = payload[8..payload.len()]
+    let aad: [u8; 13] = t_gcm_aad(epoch, seq, ct, ver, ctag.len() - 16)
+    aes128_gcm_decrypt(key, nonce, aad, ctag)?
+}
+
+priv fn t_build_client_hello_body(random: [u8], cookie: [u8]) -> Vec<u8> {
+    let exts: std.bytes.Bytes = std.bytes.Bytes.new()
+    // use_srtp: SRTP_AES128_CM_HMAC_SHA1_80 (0x0001)
+    exts.push_u16_be(0x000E)
+    exts.push_u16_be(5)
+    exts.push_u16_be(2)
+    exts.push_u16_be(0x0001)
+    exts.push_byte(0)
+    // renegotiation_info
+    exts.push_u16_be(0xFF01)
+    exts.push_u16_be(1)
+    exts.push_byte(0)
+    // extended_master_secret
+    exts.push_u16_be(0x0017)
+    exts.push_u16_be(0)
+
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_u16_be(DTLS12_VERSION)
+    b.push_bytes(random)
+    b.push_byte(0) // session_id_len
+    b.push_byte(cookie.len().to_u8())
+    b.push_bytes(cookie)
+    b.push_u16_be(2) // cipher_suites len
+    b.push_u16_be(DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256)
+    b.push_byte(1) // compression_methods len
+    b.push_byte(0) // null
+    b.push_u16_be(exts.len().to_u16())
+    b.push_bytes(exts.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_chrome_offer_sdp() -> str {
+    let s = ""
+    s.push("v=0\r\n")
+    s.push("o=- 7711223344 2 IN IP4 127.0.0.1\r\n")
+    s.push("s=-\r\n")
+    s.push("t=0 0\r\n")
+    s.push("a=group:BUNDLE 0 1\r\n")
+    s.push("m=video 9 UDP/TLS/RTP/SAVPF 96 102 104 49\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=rtcp:9 IN IP4 0.0.0.0\r\n")
+    s.push("a=ice-ufrag:chromefrag\r\n")
+    s.push("a=ice-pwd:chromepassword1234567890\r\n")
+    s.push("a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n")
+    s.push("a=setup:actpass\r\n")
+    s.push("a=mid:0\r\n")
+    s.push("a=recvonly\r\n")
+    s.push("a=rtcp-mux\r\n")
+    s.push("a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n")
+    s.push("a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+    s.push("a=rtpmap:96 VP8/90000\r\n")
+    s.push("a=rtpmap:102 H264/90000\r\n")
+    s.push("a=fmtp:102 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=42e01f\r\n")
+    s.push("a=rtpmap:104 H264/90000\r\n")
+    s.push("a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n")
+    s.push("a=rtpmap:49 H265/90000\r\n")
+    s.push("a=fmtp:49 profile-id=1;level-id=120\r\n")
+    s.push("a=rtcp-fb:104 nack\r\n")
+    s.push("a=rtcp-fb:104 nack pli\r\n")
+    s.push("a=rtcp-fb:104 ccm fir\r\n")
+    s.push("a=rtcp-fb:104 transport-cc\r\n")
+    s.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=mid:1\r\n")
+    s.push("a=sctp-port:5000\r\n")
+    s.push("a=max-message-size:262144\r\n")
+    s
+}
+
+priv fn t_chrome_offer_with_audio_sdp(audio_pt: u8) -> str {
+    let s = ""
+    s.push("v=0\r\n")
+    s.push("o=- 7711223344 3 IN IP4 127.0.0.1\r\n")
+    s.push("s=-\r\n")
+    s.push("t=0 0\r\n")
+    s.push("a=group:BUNDLE 0 1 2\r\n")
+    s.push("m=video 9 UDP/TLS/RTP/SAVPF 104\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=rtcp:9 IN IP4 0.0.0.0\r\n")
+    s.push("a=ice-ufrag:chromefrag\r\n")
+    s.push("a=ice-pwd:chromepassword1234567890\r\n")
+    s.push("a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n")
+    s.push("a=setup:actpass\r\n")
+    s.push("a=mid:0\r\n")
+    s.push("a=recvonly\r\n")
+    s.push("a=rtcp-mux\r\n")
+    s.push("a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n")
+    s.push("a=extmap:5 http://www.webrtc.org/experiments/rtp-hdrext/playout-delay\r\n")
+    s.push("a=rtpmap:104 H264/90000\r\n")
+    s.push("a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n")
+    s.push("a=rtcp-fb:104 nack\r\n")
+    s.push("a=rtcp-fb:104 nack pli\r\n")
+    s.push("a=rtcp-fb:104 ccm fir\r\n")
+    s.push("m=audio 9 UDP/TLS/RTP/SAVPF $audio_pt\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=rtcp:9 IN IP4 0.0.0.0\r\n")
+    s.push("a=ice-ufrag:chromefrag\r\n")
+    s.push("a=ice-pwd:chromepassword1234567890\r\n")
+    s.push("a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n")
+    s.push("a=setup:actpass\r\n")
+    s.push("a=mid:1\r\n")
+    s.push("a=recvonly\r\n")
+    s.push("a=rtcp-mux\r\n")
+    s.push("a=rtpmap:$audio_pt opus/48000/2\r\n")
+    s.push("a=fmtp:$audio_pt minptime=10;useinbandfec=1\r\n")
+    s.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=mid:2\r\n")
+    s.push("a=sctp-port:5000\r\n")
+    s.push("a=max-message-size:262144\r\n")
+    s
+}
+
+priv fn t_hevc_only_offer_sdp() -> str {
+    let s = ""
+    s.push("v=0\r\n")
+    s.push("o=- 8811223344 2 IN IP4 127.0.0.1\r\n")
+    s.push("s=-\r\n")
+    s.push("t=0 0\r\n")
+    s.push("a=group:BUNDLE 0\r\n")
+    s.push("m=video 9 UDP/TLS/RTP/SAVPF 49\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=ice-ufrag:hevcfrag\r\n")
+    s.push("a=ice-pwd:hevcpassword123456789012\r\n")
+    s.push("a=fingerprint:sha-256 AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99\r\n")
+    s.push("a=setup:actpass\r\n")
+    s.push("a=mid:0\r\n")
+    s.push("a=recvonly\r\n")
+    s.push("a=rtcp-mux\r\n")
+    s.push("a=rtpmap:49 H265/90000\r\n")
+    s.push("a=fmtp:49 profile-id=1;level-id=120\r\n")
+    s
+}
+
+priv fn t_open_loopback_udp() -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(0)
+    let fd: std.os.Fd = std.sys.Net.socket(std.sys.IpFamily.V4, std.sys.SockKind.Datagram)?
+    errdefer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    std.sys.Net.bind(fd, addr)?
+    let port: u16 = std.sys.Net.local_port(fd)?
+    (move fd, port)
+}
+
+priv fn t_recv_dgram(fd: std.os.Fd) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2048)
+    let attempts: u64 = 0
+    while attempts < 500 {
+        buf.clear()
+        match (try std.sys.Net.recv_from(fd, mut buf, 2048)) {
+            .Ok(info) => {
+                if info.len > 0 {
+                    return .Some(std.bytes.Bytes.into_vec(move buf))
+                }
+            }
+            .Err(_) => {}
+        }
+        attempts = attempts + 1
+    }
+    .None
+}
+
+priv fn t_hmac_sha1(key: [u8], data: [u8]) -> [u8; 20] needs { CryptoSys } {
+    let out: [u8; 20] = [0; 20]
+    CryptoSys.cc_hmac(
+        0,
+        key,
+        std.ffi.CSize.from_u64(key.len()),
+        data,
+        std.ffi.CSize.from_u64(data.len()),
+        mut out,
+    )
+    out
+}
+
+priv fn t_build_stun_request(local_ufrag: str, remote_ufrag: str, local_pwd: str, tx_id: [u8]) -> Vec<u8> needs { CryptoSys } fails { StunError } {
+    let lfrag: Vec<u8> = std.bytes.of_str(local_ufrag)
+    let rfrag: Vec<u8> = std.bytes.of_str(remote_ufrag)
+    let pwd: Vec<u8> = std.bytes.of_str(local_pwd)
+    let uname: std.bytes.Bytes = build_username(lfrag.view_of(), rfrag.view_of())?
+    let req_u: std.bytes.Bytes = build_binding_request_unsigned(uname.view_of(), 0x0102030405060708, tx_id)?
+    let mac: [u8; 20] = t_hmac_sha1(pwd.view_of(), req_u.view_of())
+    finalize_mi_and_fingerprint(mut req_u, mac, false)?
+    std.bytes.Bytes.into_vec(move req_u)
+}
+
+priv fn t_poll_until_recv(mut sess: RtcSession, want_min_recv: u64) -> Vec<Vec<u8>> needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
+    let out: Vec<Vec<u8>> = Vec.new()
+    let attempts: u64 = 0
+    while attempts < 1000 {
+        let msgs: Vec<Vec<u8>> = rtc_session_poll_udp(mut sess, 16)
+        let i: u64 = 0
+        while i < msgs.len() {
+            out.push(msgs[i].clone())
+            i = i + 1
+        }
+        if sess.stats.packets_recv >= want_min_recv {
+            return out
+        }
+        attempts = attempts + 1
+    }
+    out
+}
+
+priv fn t_do_stun_nomination(
+    mut sess: RtcSession,
+    cli_fd: std.os.Fd,
+    cli_port: u16,
+    srv_addr: std.sys.SocketAddr,
+) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, StunError } {
+    let tx_id: [u8; 12] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+    let stun_req: Vec<u8> = t_build_stun_request(sess.ice_ufrag, sess.remote_ufrag, sess.ice_pwd, tx_id)?
+    let prev_recv: u64 = sess.stats.packets_recv
+    let sent: u64 = std.sys.Net.send_to(cli_fd, srv_addr, stun_req.view_of())?
+    assert sent == stun_req.len()
+
+    let app_msgs: Vec<Vec<u8>> = t_poll_until_recv(mut sess, prev_recv + 1)
+    assert app_msgs.len() == 0
+    assert sess.stats.ice_nominated
+    assert sess.peer_addr.is_some()
+
+    let .Some(resp_vec) = t_recv_dgram(cli_fd) else {
+        assert false
+        return ()
+    }
+    let parsed_resp: ParsedBindingResponse = parse_binding_response(resp_vec.view_of())?
+    assert !parsed_resp.is_error
+    assert !parsed_resp.mi_is_sha256
+    assert parsed_resp.has_fp && parsed_resp.fp_valid
+
+    let pwd_bytes: Vec<u8> = std.bytes.of_str(sess.ice_pwd)
+    let mi_in: std.bytes.Bytes = prepare_mi_input(resp_vec.view_of(), parsed_resp.mi_attr_off, 24)?
+    let expected_mac: [u8; 20] = t_hmac_sha1(pwd_bytes.view_of(), mi_in.view_of())
+    assert ct_eq(resp_vec.view_of(), parsed_resp.mi_val_off, expected_mac, 0, 20)
+
+    let decoded_addr: PeerAddr = decode_xor_mapped_addr(resp_vec.view_of(), 24, 8, tx_id)?
+    let want_addr: PeerAddr = peer_addr_v4(ipv4_from_octets(127, 0, 0, 1), cli_port)
+    assert peer_addr_eq(decoded_addr, want_addr)
+}
+
+priv struct t_LoopbackPeer {
+    cli_key: Vec<u8>,
+    srv_key: Vec<u8>,
+    cli_iv: Vec<u8>,
+    srv_iv: Vec<u8>,
+    cli_srtp_tx: SrtpContext,
+    cli_srtp_rx: SrtpContext,
+    cli_dtls_seq: u64,
+    srv_sctp_vtag: u32,
+}
+
+priv fn t_vec_from_slice(src: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(src.len())
+    b.push_bytes(src)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_setup_dtls_and_srtp(
+    mut sess: RtcSession,
+    cli_fd: std.os.Fd,
+    cli_port: u16,
+    srv_addr: std.sys.SocketAddr,
+) -> t_LoopbackPeer needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, StunError, DtlsError, SrtpError } {
+    t_do_stun_nomination(mut sess, cli_fd, cli_port, srv_addr)?
+
+    let cli_random: [u8; 32] = [
+        0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
+        0x38, 0x39, 0x3A, 0x3B, 0x3C, 0x3D, 0x3E, 0x3F,
+        0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47,
+        0x48, 0x49, 0x4A, 0x4B, 0x4C, 0x4D, 0x4E, 0x4F,
+    ]
+    let empty_cookie: [u8; 0] = []
+    let ch1_body: Vec<u8> = t_build_client_hello_body(cli_random, empty_cookie)
+    let ch1_dgram: Vec<u8> = t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 0, t_wrap_hs(DTLS_HS_CLIENT_HELLO, 0, ch1_body))
+    let r1: u64 = sess.stats.packets_recv
+    let _ = std.sys.Net.send_to(cli_fd, srv_addr, ch1_dgram.view_of())?
+    let _ = t_poll_until_recv(mut sess, r1 + 1)
+
+    let .Some(hvr_rec) = t_recv_dgram(cli_fd) else {
+        assert false
+        fail DtlsError.InvalidRecord
+    }
+    assert hvr_rec[0] == DTLS_CT_HANDSHAKE
+    assert hvr_rec[13] == DTLS_HS_HELLO_VERIFY_REQUEST
+    let cookie: [u8] = hvr_rec.view_of()[28..60]
+
+    let ch2_body: Vec<u8> = t_build_client_hello_body(cli_random, cookie)
+    let ch2_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CLIENT_HELLO, 1, ch2_body)
+    let ch2_dgram: Vec<u8> = t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 1, ch2_hs)
+    let transcript: std.bytes.Bytes = std.bytes.Bytes.new()
+    transcript.push_bytes(ch2_hs)
+
+    let r2: u64 = sess.stats.packets_recv
+    let _ = std.sys.Net.send_to(cli_fd, srv_addr, ch2_dgram.view_of())?
+    let _ = t_poll_until_recv(mut sess, r2 + 1)
+
+    let .Some(sh_rec) = t_recv_dgram(cli_fd) else { assert false; fail DtlsError.InvalidRecord }
+    let .Some(cert_rec) = t_recv_dgram(cli_fd) else { assert false; fail DtlsError.InvalidRecord }
+    let .Some(ske_rec) = t_recv_dgram(cli_fd) else { assert false; fail DtlsError.InvalidRecord }
+    let .Some(cr_rec) = t_recv_dgram(cli_fd) else { assert false; fail DtlsError.InvalidRecord }
+    let .Some(shd_rec) = t_recv_dgram(cli_fd) else { assert false; fail DtlsError.InvalidRecord }
+
+    let sh_hs: [u8] = sh_rec.view_of()[13..sh_rec.len()]
+    let srv_random: [u8; 32] = [0; 32]
+    let ri: u64 = 0
+    while ri < 32 {
+        srv_random[ri] = sh_hs[14 + ri]
+        ri = ri + 1
+    }
+    let ske_hs: [u8] = ske_rec.view_of()[13..ske_rec.len()]
+    let srv_ecdhe_pub: [u8] = ske_hs[16..81]
+
+    transcript.push_bytes(sh_hs)
+    transcript.push_bytes(cert_rec.view_of()[13..cert_rec.len()])
+    transcript.push_bytes(ske_hs)
+    transcript.push_bytes(cr_rec.view_of()[13..cr_rec.len()])
+    transcript.push_bytes(shd_rec.view_of()[13..shd_rec.len()])
+
+    let cli_pub65: [u8; 65] = [0; 65]
+    let cli_eh: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_pub65)
+    assert cli_eh > 0
+    defer DtlsCryptoSys.tr_p256_keypair_free(cli_eh)
+
+    let pms: [u8; 32] = [0; 32]
+    assert DtlsCryptoSys.tr_p256_ecdh(cli_eh, srv_ecdhe_pub, mut pms) == 32
+
+    let cli_cert_body: [u8; 3] = [0, 0, 0]
+    let cli_cert_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE, 2, cli_cert_body)
+    transcript.push_bytes(cli_cert_hs)
+
+    let cke_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66)
+    cke_body.push_byte(65)
+    cke_body.push_bytes(cli_pub65)
+    let cke_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CLIENT_KEY_EXCHANGE, 3, cke_body.view_of())
+    transcript.push_bytes(cke_hs)
+
+    let sess_hash: [u8; 32] = [0; 32]
+    let _p0: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(
+        transcript.view_of(),
+        transcript.len().to_u32(),
+        mut sess_hash,
+    )
+    let master_vec: Vec<u8> = tls_prf_sha256(pms, "extended master secret", sess_hash, 48)
+
+    let kb_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    kb_seed.push_bytes(srv_random)
+    kb_seed.push_bytes(cli_random)
+    let kb: Vec<u8> = tls_prf_sha256(master_vec, "key expansion", kb_seed.view_of(), 40)
+    let cli_key: [u8] = kb.view_of()[0..16]
+    let srv_key: [u8] = kb.view_of()[16..32]
+    let cli_iv: [u8] = kb.view_of()[32..36]
+    let srv_iv: [u8] = kb.view_of()[36..40]
+
+    let h_cli: [u8; 32] = [0; 32]
+    let _p1: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(
+        transcript.view_of(),
+        transcript.len().to_u32(),
+        mut h_cli,
+    )
+    let cli_verify: Vec<u8> = tls_prf_sha256(master_vec, "client finished", h_cli, 12)
+    let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 4, cli_verify)
+
+    let ccs_val: [u8; 1] = [1]
+    let flight3: std.bytes.Bytes = std.bytes.Bytes.new()
+    flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cli_cert_hs))
+    flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, cke_hs))
+    flight3.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 4, ccs_val))
+    flight3.push_bytes(t_client_encrypt_rec(cli_key, cli_iv, DTLS_CT_HANDSHAKE, 1, 0, cli_fin_hs)?)
+
+    let r3: u64 = sess.stats.packets_recv
+    let _ = std.sys.Net.send_to(cli_fd, srv_addr, flight3.view_of())?
+    let _ = t_poll_until_recv(mut sess, r3 + 1)
+
+    assert sess.dtls.established
+    assert sess.srtp_tx.is_some()
+    assert sess.srtp_audio_tx.is_some()
+    assert sess.srtp_rx.is_some()
+    assert rtc_session_stats(sess).dtls_established
+
+    let .Some(srv_ccs) = t_recv_dgram(cli_fd) else { assert false; fail DtlsError.InvalidRecord }
+    let .Some(srv_fin) = t_recv_dgram(cli_fd) else { assert false; fail DtlsError.InvalidRecord }
+    assert srv_ccs[0] == DTLS_CT_CHANGE_CIPHER_SPEC
+    let srv_fin_plain: Vec<u8> = t_client_decrypt_rec(srv_key, srv_iv, srv_fin)?
+    assert srv_fin_plain[0] == DTLS_HS_FINISHED
+
+    let srtp_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    srtp_seed.push_bytes(cli_random)
+    srtp_seed.push_bytes(srv_random)
+    let cli_srtp_mat: Vec<u8> = tls_prf_sha256(master_vec, "EXTRACTOR-dtls_srtp", srtp_seed.view_of(), 60)
+    let cli_srtp_tx: SrtpContext = SrtpContext.new(cli_srtp_mat.view_of()[0..16], cli_srtp_mat.view_of()[32..46])?
+    let cli_srtp_rx: SrtpContext = SrtpContext.new(cli_srtp_mat.view_of()[16..32], cli_srtp_mat.view_of()[46..60])?
+
+    t_LoopbackPeer {
+        cli_key: t_vec_from_slice(cli_key),
+        srv_key: t_vec_from_slice(srv_key),
+        cli_iv: t_vec_from_slice(cli_iv),
+        srv_iv: t_vec_from_slice(srv_iv),
+        cli_srtp_tx: cli_srtp_tx,
+        cli_srtp_rx: cli_srtp_rx,
+        cli_dtls_seq: 1,
+        srv_sctp_vtag: 0,
+    }
+}
+
+priv fn t_setup_sctp(
+    mut sess: RtcSession,
+    mut peer: t_LoopbackPeer,
+    cli_fd: std.os.Fd,
+    srv_addr: std.sys.SocketAddr,
+) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, DtlsError } {
+    let cli_sctp_init: SctpInit = SctpInit {
+        init_tag: 0x11223344,
+        a_rwnd: SCTP_DEFAULT_RWND,
+        out_streams: SCTP_MAX_STREAMS,
+        in_streams: SCTP_MAX_STREAMS,
+        init_tsn: 500,
+    }
+    let .Some(init_pkt) = encode_packet(5000, 5000, 0, encode_init(cli_sctp_init, true)) else {
+        assert false
+        return ()
+    }
+    let dtls_init: Vec<u8> = t_client_encrypt_rec(peer.cli_key, peer.cli_iv, DTLS_CT_APPLICATION_DATA, 1, peer.cli_dtls_seq, init_pkt.view_of())?
+    peer.cli_dtls_seq = peer.cli_dtls_seq + 1
+    let r5: u64 = sess.stats.packets_recv
+    let _ = std.sys.Net.send_to(cli_fd, srv_addr, dtls_init.view_of())?
+    let _ = t_poll_until_recv(mut sess, r5 + 1)
+
+    let .Some(init_ack_dtls) = t_recv_dgram(cli_fd) else { assert false; return () }
+    let init_ack_plain: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, init_ack_dtls)?
+    let init_ack_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move init_ack_plain)
+    assert verify_packet_crc32c(init_ack_b)
+    let .Some(ia_hdr) = decode_header(init_ack_b) else { assert false; return () }
+    assert ia_hdr.vtag == 0x11223344
+    let .Some(ia_span) = decode_chunk_at(init_ack_b, SCTP_HEADER_LEN) else { assert false; return () }
+    assert ia_span.chunk_type == SCTP_CHUNK_INIT_ACK
+    let .Some(srv_sctp_init) = decode_init(init_ack_b, ia_span.body_offset, ia_span.body_len) else { assert false; return () }
+    let .Some(cookie_b) = find_state_cookie_param(init_ack_b, ia_span.body_offset, ia_span.body_len) else { assert false; return () }
+
+    let .Some(ce_pkt) = encode_packet(5000, 5000, srv_sctp_init.init_tag, encode_cookie_echo(cookie_b)) else {
+        assert false
+        return ()
+    }
+    let dtls_ce: Vec<u8> = t_client_encrypt_rec(peer.cli_key, peer.cli_iv, DTLS_CT_APPLICATION_DATA, 1, peer.cli_dtls_seq, ce_pkt.view_of())?
+    peer.cli_dtls_seq = peer.cli_dtls_seq + 1
+    let r6: u64 = sess.stats.packets_recv
+    let _ = std.sys.Net.send_to(cli_fd, srv_addr, dtls_ce.view_of())?
+    let _ = t_poll_until_recv(mut sess, r6 + 1)
+
+    let .Some(ca_dtls) = t_recv_dgram(cli_fd) else { assert false; return () }
+    let ca_plain: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, ca_dtls)?
+    let ca_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move ca_plain)
+    let .Some(ca_span) = decode_chunk_at(ca_b, SCTP_HEADER_LEN) else { assert false; return () }
+    assert ca_span.chunk_type == SCTP_CHUNK_COOKIE_ACK
+    assert sess.sctp.established
+    peer.srv_sctp_vtag = srv_sctp_init.init_tag
+}
+
+test "rtc_session_new and rtc_session_handle_offer negotiate SDP over bound UDP port" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+
+        assert sess.local_port > 0
+        assert sess.ice_ufrag.len() == 8
+        assert sess.ice_pwd.len() == 24
+        assert sess.dtls.fingerprint.len() == 95
+        assert !sess.stats.ice_nominated
+        assert !sess.stats.dtls_established
+
+        let answer: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+        assert sess.remote_ufrag == "chromefrag"
+        assert sess.remote_pwd == "chromepassword1234567890"
+        assert sess.video_pt == 104
+        assert sess.video_codec is .H264
+
+        assert answer.contains("a=fingerprint:sha-256 ${sess.dtls.fingerprint}\r\n")
+        assert answer.contains("a=ice-ufrag:${sess.ice_ufrag}\r\n")
+        assert answer.contains("a=ice-pwd:${sess.ice_pwd}\r\n")
+        assert answer.contains("a=setup:passive\r\n")
+        assert answer.contains("m=video ${sess.local_port} UDP/TLS/RTP/SAVPF 104\r\n")
+        assert answer.contains("m=application ${sess.local_port} UDP/DTLS/SCTP webrtc-datachannel\r\n")
+
+        // Verify HEVC SDP offer negotiation
+        let sess_hevc: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess_hevc)
+        let hevc_ans: str = rtc_session_handle_offer(mut sess_hevc, t_hevc_only_offer_sdp())?
+        assert sess_hevc.video_codec is .H265
+        assert sess_hevc.video_pt == 49
+        assert hevc_ans.contains("a=rtpmap:49 H265/90000\r\n")
+        assert hevc_ans.contains("m=video ${sess_hevc.local_port} UDP/TLS/RTP/SAVPF 49\r\n")
+    }
+}
+
+test "live loopback UDP STUN Binding Request nominates peer and returns XOR-MAPPED-ADDRESS" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        // First send a STUN request with invalid HMAC and verify it does NOT nominate
+        let bad_tx: [u8; 12] = [9; 12]
+        let bad_req: Vec<u8> = t_build_stun_request(sess.ice_ufrag, sess.remote_ufrag, "wrong_password_12345678", bad_tx)?
+        let _ = std.sys.Net.send_to(cli_fd, srv_addr, bad_req.view_of())?
+        let _ = t_poll_until_recv(mut sess, 1)
+        assert !sess.stats.ice_nominated
+        assert sess.peer_addr.is_none()
+
+        // Now send a valid authenticated STUN Binding Request
+        t_do_stun_nomination(mut sess, cli_fd, cli_port, srv_addr)?
+        let st: RtcSessionStats = rtc_session_stats(sess)
+        assert st.ice_nominated
+        assert st.packets_recv == 2
+        assert st.packets_sent == 1
+    }
+}
+
+test "end-to-end loopback DTLS handshake, SRTP video send, RTCP PLI/NACK, and SCTP DataChannel" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        // 1 & 2 & 3. ICE STUN nomination + DTLS 1.2 handshake + SRTP context derivation
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+
+        // Annex-B SPS + IDR NALU
+        let annexb: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+        ]
+        let pkts_sent: u64 = rtc_session_send_video_frame(mut sess, annexb, 90000, true)
+        assert pkts_sent == 2
+        assert rtc_session_stats(sess).frames_sent == 1
+
+        let .Some(srtp_pkt1) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let .Some(srtp_pkt2) = t_recv_dgram(cli_fd) else { assert false; return () }
+
+        let b1: std.bytes.Bytes = std.bytes.Bytes.from_vec(move srtp_pkt1)
+        unprotect_rtp(mut peer.cli_srtp_rx, mut b1)?
+        let h1: RtpHeader = parse_rtp_header(b1.view_of())?
+        assert h1.ssrc == sess.video_ssrc
+        assert h1.pt == sess.video_pt
+        assert h1.timestamp == 90000
+        assert !h1.marker
+        let want_sps: [u8; 4] = [0x67, 0x42, 0x00, 0x1E]
+        t_assert_bytes_eq(b1.view_of()[h1.header_len..b1.len()], want_sps)
+
+        let b2: std.bytes.Bytes = std.bytes.Bytes.from_vec(move srtp_pkt2)
+        unprotect_rtp(mut peer.cli_srtp_rx, mut b2)?
+        let h2: RtpHeader = parse_rtp_header(b2.view_of())?
+        assert h2.ssrc == sess.video_ssrc
+        assert h2.pt == sess.video_pt
+        assert h2.timestamp == 90000
+        assert h2.marker
+        let want_idr: [u8; 4] = [0x65, 0x88, 0x84, 0x21]
+        t_assert_bytes_eq(b2.view_of()[h2.header_len..b2.len()], want_idr)
+
+        // 4. Send SRTCP compound PLI + NACK for h1.seq -> verify take_keyframe_request & RTX resend
+        let rtcp_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = rtcp_build_pli(0xCAFEBABE, sess.video_ssrc, mut rtcp_b)
+        let _ = rtcp_build_nack_fci(0xCAFEBABE, sess.video_ssrc, h1.seq, 0, mut rtcp_b)
+        protect_rtcp(mut peer.cli_srtp_tx, mut rtcp_b)?
+        let r4: u64 = sess.stats.packets_recv
+        let _ = std.sys.Net.send_to(cli_fd, srv_addr, rtcp_b.view_of())?
+        let _ = t_poll_until_recv(mut sess, r4 + 1)
+        assert rtc_session_take_keyframe_request(mut sess)
+        assert !rtc_session_take_keyframe_request(mut sess)
+
+        let .Some(rtx_pkt) = t_recv_dgram(cli_fd) else { assert false; return () }
+        assert t_rd_be16(rtx_pkt, 2) == h1.seq
+        assert t_rd_be32(rtx_pkt, 8) == sess.video_ssrc
+
+        // 5. SCTP over DTLS DataChannel test
+        t_setup_sctp(mut sess, mut peer, cli_fd, srv_addr)?
+
+        // Send binary DataChannel payload over SCTP DATA
+        let dc_payload: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF]
+        let dc_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        dc_b.push_bytes(dc_payload)
+        let dc_hdr: SctpDataHeader = SctpDataHeader {
+            flags: SCTP_DATA_FLAG_B | SCTP_DATA_FLAG_E,
+            tsn: 500,
+            stream_id: 0,
+            stream_seq: 0,
+            ppid: SCTP_PPID_BINARY,
+        }
+        let .Some(dc_pkt) = encode_packet(5000, 5000, peer.srv_sctp_vtag, encode_data_chunk(dc_hdr, dc_b)) else {
+            assert false
+            return ()
+        }
+        let dtls_dc: Vec<u8> = t_client_encrypt_rec(peer.cli_key, peer.cli_iv, DTLS_CT_APPLICATION_DATA, 1, peer.cli_dtls_seq, dc_pkt.view_of())?
+        let r7: u64 = sess.stats.packets_recv
+        let _ = std.sys.Net.send_to(cli_fd, srv_addr, dtls_dc.view_of())?
+
+        let app_msgs: Vec<Vec<u8>> = t_poll_until_recv(mut sess, r7 + 1)
+        assert app_msgs.len() == 1
+        t_assert_bytes_eq(app_msgs[0], dc_payload)
+    }
+}
+
+test "rtc_session_send_audio_packet sends SRTP Opus RTP over loopback UDP" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        assert sess.audio_pt == 111
+        let ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_with_audio_sdp(109))?
+        assert sess.audio_pt == 109
+        assert ans.contains("m=audio ${sess.local_port} UDP/TLS/RTP/SAVPF 109\r\n")
+        assert ans.contains("a=rtpmap:109 opus/48000/2\r\n")
+        assert ans.contains("a=ssrc:${sess.audio_ssrc} cname:tailrtc\r\n")
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+
+        let opus1: [u8; 6] = [0xFC, 0x11, 0x22, 0x33, 0x44, 0x55]
+        let expected_seq1: u16 = sess.audio_seq
+        assert rtc_session_send_audio_packet(mut sess, opus1, 48000)
+        assert sess.audio_packets_sent == 1
+        assert rtc_session_stats(sess).audio_packets_sent == 1
+        assert sess.audio_seq == expected_seq1 + 1
+
+        let .Some(pkt1) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let b1: std.bytes.Bytes = std.bytes.Bytes.from_vec(move pkt1)
+        unprotect_rtp(mut peer.cli_srtp_rx, mut b1)?
+        let h1: RtpHeader = parse_rtp_header(b1.view_of())?
+        assert h1.version == 2
+        assert h1.pt == 109
+        assert h1.seq == expected_seq1
+        assert h1.timestamp == 48000
+        assert h1.ssrc == sess.audio_ssrc
+        t_assert_bytes_eq(b1.view_of()[h1.header_len..b1.len()], opus1)
+
+        let opus2: [u8; 4] = [0xF8, 0xAA, 0xBB, 0xCC]
+        assert rtc_session_send_audio_packet(mut sess, opus2, 48960)
+        assert sess.audio_packets_sent == 2
+
+        let .Some(pkt2) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let b2: std.bytes.Bytes = std.bytes.Bytes.from_vec(move pkt2)
+        unprotect_rtp(mut peer.cli_srtp_rx, mut b2)?
+        let h2: RtpHeader = parse_rtp_header(b2.view_of())?
+        assert h2.pt == 109
+        assert h2.seq == expected_seq1 + 1
+        assert h2.timestamp == 48960
+        assert h2.ssrc == sess.audio_ssrc
+        t_assert_bytes_eq(b2.view_of()[h2.header_len..b2.len()], opus2)
+    }
+}
+
+test "rtc_session_send_datachannel sends SCTP DATA over DTLS on loopback UDP" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+        // Before SCTP association is established, send_datachannel must return false
+        let pre_msg: [u8; 2] = [0x01, 0x02]
+        assert !rtc_session_send_datachannel(mut sess, pre_msg, true)
+
+        t_setup_sctp(mut sess, mut peer, cli_fd, srv_addr)?
+
+        // Binary payload (PPID 53)
+        let bin_msg: [u8; 5] = [0xCA, 0xFE, 0xBA, 0xBE, 0x01]
+        assert rtc_session_send_datachannel(mut sess, bin_msg, true)
+        let .Some(dtls_bin) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let plain_bin: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, dtls_bin)?
+        let b_bin: std.bytes.Bytes = std.bytes.Bytes.from_vec(move plain_bin)
+        assert verify_packet_crc32c(b_bin)
+        let .Some(hdr_bin) = decode_header(b_bin) else { assert false; return () }
+        assert hdr_bin.vtag == 0x11223344
+        let .Some(span_bin) = decode_chunk_at(b_bin, SCTP_HEADER_LEN) else { assert false; return () }
+        assert span_bin.chunk_type == SCTP_CHUNK_DATA
+        let .Some(dh_bin) = decode_data_header(span_bin.flags, b_bin, span_bin.body_offset, span_bin.body_len) else {
+            assert false
+            return ()
+        }
+        assert dh_bin.ppid == SCTP_PPID_BINARY
+        let bin_off: u64 = span_bin.body_offset + SCTP_DATA_HEADER_LEN
+        let bin_len: u64 = span_bin.body_len - SCTP_DATA_HEADER_LEN
+        t_assert_bytes_eq(b_bin.view_of()[bin_off..bin_off + bin_len], bin_msg)
+
+        // UTF-8 text payload (PPID 51)
+        let txt_vec: Vec<u8> = std.bytes.of_str("hello-dc")
+        assert rtc_session_send_datachannel(mut sess, txt_vec.view_of(), false)
+        let .Some(dtls_txt) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let plain_txt: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, dtls_txt)?
+        let b_txt: std.bytes.Bytes = std.bytes.Bytes.from_vec(move plain_txt)
+        assert verify_packet_crc32c(b_txt)
+        let .Some(span_txt) = decode_chunk_at(b_txt, SCTP_HEADER_LEN) else { assert false; return () }
+        assert span_txt.chunk_type == SCTP_CHUNK_DATA
+        let .Some(dh_txt) = decode_data_header(span_txt.flags, b_txt, span_txt.body_offset, span_txt.body_len) else {
+            assert false
+            return ()
+        }
+        assert dh_txt.ppid == SCTP_PPID_STRING
+        assert dh_txt.tsn == dh_bin.tsn + 1
+        let txt_off: u64 = span_txt.body_offset + SCTP_DATA_HEADER_LEN
+        let txt_len: u64 = span_txt.body_len - SCTP_DATA_HEADER_LEN
+        t_assert_bytes_eq(b_txt.view_of()[txt_off..txt_off + txt_len], txt_vec.view_of())
+    }
+}
+
+test "rtc_session_renegotiate_offer preserves ICE/DTLS/port and media control helpers work" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _initial: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+        assert !rtc_session_is_hevc(sess)
+        assert sess.audio_pt == 111
+        assert !rtc_session_take_keyframe_request(mut sess)
+
+        let orig_ufrag: str = sess.ice_ufrag.clone()
+        let orig_pwd: str = sess.ice_pwd.clone()
+        let orig_fp: str = sess.dtls.fingerprint.clone()
+        let orig_port: u16 = sess.local_port
+        let orig_vssrc: u32 = sess.video_ssrc
+        let orig_assrc: u32 = sess.audio_ssrc
+
+        // Renegotiate mid-session adding Opus audio on PT 109
+        let reneg_ans: str = rtc_session_renegotiate_offer(mut sess, t_chrome_offer_with_audio_sdp(109))?
+        assert sess.ice_ufrag == orig_ufrag
+        assert sess.ice_pwd == orig_pwd
+        assert sess.dtls.fingerprint == orig_fp
+        assert sess.local_port == orig_port
+        assert sess.video_ssrc == orig_vssrc
+        assert sess.audio_ssrc == orig_assrc
+        assert sess.audio_pt == 109
+        assert rtc_session_take_keyframe_request(mut sess)
+        assert !rtc_session_take_keyframe_request(mut sess)
+
+        assert reneg_ans.contains("a=ice-ufrag:$orig_ufrag\r\n")
+        assert reneg_ans.contains("a=ice-pwd:$orig_pwd\r\n")
+        assert reneg_ans.contains("a=fingerprint:sha-256 $orig_fp\r\n")
+        assert reneg_ans.contains("m=video $orig_port UDP/TLS/RTP/SAVPF 104\r\n")
+        assert reneg_ans.contains("m=audio $orig_port UDP/TLS/RTP/SAVPF 109\r\n")
+        assert reneg_ans.contains("a=rtpmap:109 opus/48000/2\r\n")
+        assert reneg_ans.contains("a=ssrc:$orig_assrc cname:tailrtc\r\n")
+
+        // Bitrate limits & target_bitrate_kbps
+        assert rtc_session_target_bitrate_kbps(sess) == 4000
+        rtc_session_set_bitrate_limits(mut sess, 500, 2000)
+        assert rtc_session_target_bitrate_kbps(sess) == 2000
+        rtc_session_set_bitrate_limits(mut sess, 3000, 8000)
+        assert rtc_session_target_bitrate_kbps(sess) == 3000
+
+        // HEVC check
+        let sess_hevc: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess_hevc)
+        let _hevc_ans: str = rtc_session_handle_offer(mut sess_hevc, t_hevc_only_offer_sdp())?
+        assert rtc_session_is_hevc(sess_hevc)
+    }
+}
+
+test "e2e interleaved video and audio srtp across u16 seq rollover" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_with_audio_sdp(109))?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+        let video_rx: SrtpContext = peer.cli_srtp_rx
+        let audio_rx: SrtpContext = SrtpContext.new(video_rx.master_key, video_rx.master_salt)?
+
+        sess.video_seq = 65520
+        sess.audio_seq = 1
+
+        let i: u64 = 0
+        while i < 40 {
+            let v_annexb: [u8; 8] = [
+                0x00, 0x00, 0x00, 0x01,
+                0x65, 0x88, i.to_u8(), (i ^ 0x5A).to_u8(),
+            ]
+            let v_ts: u32 = 90000 + (i.to_u32() * 3000)
+            let sent_v: u64 = rtc_session_send_video_frame(mut sess, v_annexb, v_ts, (i % 10) == 0)
+            assert sent_v == 1
+
+            let opus_pkt: [u8; 5] = [
+                0xFC, i.to_u8(), (i + 1).to_u8(), (i ^ 0xAA).to_u8(), 0x55,
+            ]
+            let a_ts: u32 = 48000 + (i.to_u32() * 960)
+            assert rtc_session_send_audio_packet(mut sess, opus_pkt, a_ts)
+
+            i = i + 1
+        }
+
+        assert sess.video_seq == 24
+        assert sess.audio_seq == 41
+        assert sess.audio_packets_sent == 40
+        assert rtc_session_stats(sess).frames_sent == 40
+
+        let video_count: u64 = 0
+        let audio_count: u64 = 0
+        let total_rx: u64 = 0
+        while total_rx < 80 {
+            let .Some(dgram) = t_recv_dgram(cli_fd) else {
+                assert false
+                return ()
+            }
+            let b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move dgram)
+            assert b.len() >= RTP_HDR_LEN
+            let ssrc: u32 = t_rd_be32(b.view_of(), 8)
+            if ssrc == sess.video_ssrc {
+                unprotect_rtp(mut video_rx, mut b)?
+                let hdr: RtpHeader = parse_rtp_header(b.view_of())?
+                assert hdr.ssrc == sess.video_ssrc
+                assert hdr.pt == sess.video_pt
+                let want_seq: u16 = ((65520 + video_count) & 0xFFFF).to_u16()
+                assert hdr.seq == want_seq
+                assert hdr.timestamp == 90000 + (video_count.to_u32() * 3000)
+                let want_nal: [u8; 4] = [0x65, 0x88, video_count.to_u8(), (video_count ^ 0x5A).to_u8()]
+                t_assert_bytes_eq(b.view_of()[hdr.header_len..b.len()], want_nal)
+                video_count = video_count + 1
+            } else if ssrc == sess.audio_ssrc {
+                unprotect_rtp(mut audio_rx, mut b)?
+                let hdr: RtpHeader = parse_rtp_header(b.view_of())?
+                assert hdr.ssrc == sess.audio_ssrc
+                assert hdr.pt == 109
+                let want_seq: u16 = (1 + audio_count).to_u16()
+                assert hdr.seq == want_seq
+                assert hdr.timestamp == 48000 + (audio_count.to_u32() * 960)
+                let want_opus: [u8; 5] = [0xFC, audio_count.to_u8(), (audio_count + 1).to_u8(), (audio_count ^ 0xAA).to_u8(), 0x55]
+                t_assert_bytes_eq(b.view_of()[hdr.header_len..b.len()], want_opus)
+                audio_count = audio_count + 1
+            } else {
+                assert false
+            }
+            total_rx = total_rx + 1
+        }
+
+        assert video_count == 40
+        assert audio_count == 40
+        assert video_rx.roc == 1
+        assert audio_rx.roc == 0
+
+        // Also verify RTCP Sender Reports protect cleanly on both per-SSRC TX contexts
+        assert rtc_session_send_rtcp_sr(mut sess)
+        let sr_v_seen: bool = false
+        let sr_a_seen: bool = false
+        let sr_rx: u64 = 0
+        while sr_rx < 2 {
+            let .Some(sr_dgram) = t_recv_dgram(cli_fd) else {
+                assert false
+                return ()
+            }
+            let sb: std.bytes.Bytes = std.bytes.Bytes.from_vec(move sr_dgram)
+            let sr_ssrc: u32 = t_rd_be32(sb.view_of(), 4)
+            if sr_ssrc == sess.video_ssrc {
+                unprotect_rtcp(mut video_rx, mut sb)?
+                let sr: RtcpSr = rtcp_parse_sr(sb.view_of())?
+                assert sr.ssrc == sess.video_ssrc
+                assert sr.packets_sent == 40
+                sr_v_seen = true
+            } else if sr_ssrc == sess.audio_ssrc {
+                unprotect_rtcp(mut audio_rx, mut sb)?
+                let sr: RtcpSr = rtcp_parse_sr(sb.view_of())?
+                assert sr.ssrc == sess.audio_ssrc
+                assert sr.packets_sent == 40
+                sr_a_seen = true
+            } else {
+                assert false
+            }
+            sr_rx = sr_rx + 1
+        }
+        assert sr_v_seen && sr_a_seen
+    }
+}

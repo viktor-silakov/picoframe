@@ -1,0 +1,21 @@
+Package {
+    name: "picoframe_host"
+    entry: "picoframe_host.main"
+    caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    test_caps: [.Fs, .Net, .Process, .Env, .Stdio, .Clock, .Random, .Scheduler]
+    deps: [
+        Dep { name: "tr_macos", source: .Path { path: "../tr_macos" }, caps: [], allow_ffi: true }
+        Dep { name: "tr_http_server", source: .Path { path: "../tr_http_server" }, caps: [.Fs, .Net, .Scheduler] }
+        Dep { name: "tr_tailhttp", source: .Path { path: "../tr_tailhttp" }, caps: [] }
+        Dep { name: "tr_tailscale", source: .Path { path: "../tr_tailscale" }, caps: [.Fs, .Net, .Process, .Env, .Random], allow_ffi: true }
+        Dep { name: "tr_transfer", source: .Path { path: "../tr_transfer" }, caps: [] }
+        Dep { name: "tr_settings", source: .Path { path: "../tr_settings" }, caps: [] }
+        Dep { name: "tr_json", source: .Path { path: "../tr_json" }, caps: [] }
+        Dep { name: "tr_wol", source: .Path { path: "../tr_wol" }, caps: [] }
+        Dep { name: "shared_qr", source: .Path { path: "../shared_qr" }, caps: [] }
+        Dep { name: "rtc_engine", source: .Path { path: "../rtc_engine" }, caps: [.Net, .Clock, .Random], allow_ffi: true }
+        Dep { name: "rtc_dtls", source: .Path { path: "../rtc_dtls" }, caps: [], allow_ffi: true }
+        Dep { name: "rtc_srtp", source: .Path { path: "../rtc_srtp" }, caps: [], allow_ffi: true }
+        Dep { name: "rtc_sdp", source: .Path { path: "../rtc_sdp" }, caps: [] }
+    ]
+}

@@ -1,0 +1,153 @@
+// Unit tests for rtc_bwe package.
+
+test "bwe_new initializes defaults and clamps limits" {
+    let b = bwe_new(0, 0)
+    assert b.min_bps == 300000
+    assert b.max_bps == 25000000
+    assert b.target_bps == 4000000
+    assert b.delay_target_bps == 4000000
+    assert b.loss_target_bps == 25000000
+    assert b.threshold_ms == 12.5
+    assert b.bw_state == BW_NORMAL
+    assert b.rate_state == RATE_INCREASE
+    assert b.loss_win_id == 1
+
+    let b_narrow = bwe_new(5000000, 1000000)
+    assert b_narrow.min_bps == 5000000
+    assert b_narrow.max_bps == 5000000
+    assert b_narrow.target_bps == 5000000
+}
+
+test "bwe_set_limits clamps targets" {
+    let b = bwe_new(300000, 25000000)
+    bwe_set_limits(mut b, 1000000, 2000000)
+    assert b.min_bps == 1000000
+    assert b.max_bps == 2000000
+    assert b.delay_target_bps == 2000000
+    assert b.loss_target_bps == 2000000
+    assert b.target_bps == 2000000
+}
+
+test "bwe_on_rtt tracks windowed min RTT and WAN factor" {
+    let b = bwe_new(300000, 25000000)
+    bwe_on_rtt(mut b, 50.0, 1000000)
+    assert b.rtt_ms == 50.0
+    assert b.min_rtt_ms == 50.0
+    assert bwe_wan_factor(b) == 0.5
+
+    bwe_on_rtt(mut b, 15.0, 2000000)
+    assert b.min_rtt_ms == 15.0
+    assert bwe_wan_factor(b) == 0.0
+
+    bwe_on_rtt(mut b, 90.0, 12000000)
+    assert b.rtt_ms == 90.0
+    assert b.min_rtt_ms == 90.0
+    assert bwe_wan_factor(b) == 1.0
+}
+
+test "bwe_on_initial_rtt boosts low RTT start bitrate" {
+    let b0 = bwe_new(300000, 25000000)
+    let r_low = bwe_on_initial_rtt(move b0, 10.0)
+    assert r_low.updated_target_bps == .Some(12000000)
+    assert r_low.bwe.target_bps == 12000000
+
+    let b0_hi = bwe_new(300000, 25000000)
+    let r_hi = bwe_on_initial_rtt(move b0_hi, 35.0)
+    assert r_hi.updated_target_bps == .None
+    assert r_hi.bwe.target_bps == 4000000
+}
+
+test "ack and sent rate estimators compute throughput" {
+    let b = bwe_new(300000, 25000000)
+    sent_estimator_update(mut b, 100000, 5000)
+    sent_estimator_update(mut b, 200000, 5000)
+    // 5000 bytes over 100 ms = 400000 bps
+    assert b.sent_bps > 390000.0
+    assert b.sent_bps < 410000.0
+
+    ack_estimator_update(mut b, 100000, 5000)
+    ack_estimator_update(mut b, 200000, 5000)
+    assert b.acked_bps > 390000.0
+    assert b.acked_bps < 410000.0
+    assert b.fast_acked_bps > 390000.0
+    assert bwe_is_idle_alr(b)
+}
+
+test "trendline detects sustained overuse and underuse" {
+    let b = bwe_new(300000, 25000000)
+    loop (i: u64 = 0) {
+        if i >= 20 {
+            break
+        }
+        let t_ms: f64 = i.to_f64() * 20.0
+        trendline_update(mut b, t_ms, 8.0)
+        continue(i + 1)
+    }
+    assert b.bw_state == BW_OVERUSE
+
+    trendline_reset_bursts(mut b)
+    assert b.bw_state == BW_NORMAL
+    assert b.trend_count == 0
+
+    loop (i: u64 = 0) {
+        if i >= 20 {
+            break
+        }
+        let t_ms: f64 = i.to_f64() * 20.0
+        trendline_update(mut b, t_ms, -8.0)
+        continue(i + 1)
+    }
+    assert b.bw_state == BW_UNDERUSE
+}
+
+test "burst_add_packet groups 5ms packets and feeds trendline" {
+    let b = bwe_new(300000, 25000000)
+    burst_add_packet(mut b, 0, 0)
+    burst_add_packet(mut b, 2000, 2000)
+    assert b.cur_burst.valid
+    assert b.cur_burst.last_send_us == 2000
+    assert !b.prev_burst.valid
+
+    burst_add_packet(mut b, 20000, 25000)
+    assert b.prev_burst.valid
+    burst_add_packet(mut b, 40000, 55000)
+    assert b.num_deltas == 1
+}
+
+test "owd_update tracks queuing delay and baseline drop" {
+    let b = bwe_new(300000, 25000000)
+    owd_update(mut b, 1000000, 100000, 100000, false)
+    assert b.has_owd
+    assert b.qdelay_ms == 0.0
+
+    owd_update(mut b, 1100000, 120000, 160000, false)
+    assert b.qdelay_ms > 59.0
+    assert b.qdelay_ms < 61.0
+    assert b.last_min_q_ms > 19.0
+    assert b.last_min_q_ms < 21.0
+
+    owd_update(mut b, 1200000, 60000, 60000, false)
+    assert b.owd_base_dropped
+    assert b.qdelay_ms == 0.0
+}
+
+test "loss_controller decreases on high loss and recovers on low loss" {
+    let b = bwe_new(300000, 25000000)
+    sent_estimator_update(mut b, 100000, 50000)
+    sent_estimator_update(mut b, 200000, 50000)
+    // 50000 bytes over 100ms = 4 Mbps so not idle_alr
+    ack_estimator_update(mut b, 100000, 45000)
+    ack_estimator_update(mut b, 200000, 45000)
+
+    loss_controller_update(mut b, 500000, 80, 20)
+    assert b.rate_state == RATE_DECREASE
+    assert b.loss_target_bps < 4000000
+    assert b.had_overuse
+    assert b.loss_win_id == 2
+
+    loss_controller_update(mut b, 900000, 100, 0)
+    assert b.loss_target_bps == 25000000
+    assert b.rate_state == RATE_INCREASE
+    assert !b.had_overuse
+    assert b.loss_win_id == 3
+}

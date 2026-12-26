@@ -1,0 +1,10 @@
+Package {
+    name: "tr_tailscale"
+    caps: [.Fs, .Net, .Process, .Env, .Random]
+    test_caps: [.Fs, .Net, .Process, .Env, .Random]
+    deps: [
+        Dep { name: "tr_json", source: .Path { path: "../tr_json" }, caps: [] }
+        Dep { name: "tr_mdns", source: .Path { path: "../tr_mdns" }, caps: [] }
+        Dep { name: "rtc_srtp", source: .Path { path: "../rtc_srtp" }, caps: [], allow_ffi: true }
+    ]
+}

@@ -1,0 +1,632 @@
+// Pure file-transfer filename sanitization, path safety checks, and export manifest helpers.
+// Ported from linux/src/transfer/tr_transfer.h, tr_transfer_internal.h, tr_transfer_export.c,
+// and pure helpers from tr_transfer.c. No filesystem I/O.
+
+// Limits and protocol constants matching the C implementation
+pub const MAX_PROBED_FOLDERS: u64 = 64
+pub const PROBED_TTL_MS: u64 = 900000
+pub const MAX_SEGMENTS: u64 = 32
+pub const MAX_DOWNLOADS: u64 = 64
+pub const MAX_EXPORT_FILES: u64 = 16
+pub const MAX_SCAN_URIS: u64 = 64
+pub const MAX_NAME_LEN: u64 = 255
+pub const MAX_PATH_LEN: u64 = 4096
+pub const MAX_REL_PATH_LEN: u64 = 1024
+pub const MAX_TRANSFER_ID_LEN: u64 = 64
+pub const TOKEN_HEX_LEN: u64 = 64
+pub const MAX_CLIP_TEXT_LEN: u64 = 65536
+pub const MAX_CLIP_FRAME_SIZE: u64 = 65542
+
+// Clipboard wire frame type tags
+pub const FRAME_CLIP_TEXT: u64 = 18
+pub const FRAME_CLIP_FILES: u64 = 19
+pub const FRAME_CLIP_EMPTY: u64 = 21
+
+// Errors returned by pure validation and manifest helpers
+@derive(Copy)
+pub enum TransferError {
+    EmptyInput
+    InvalidPath
+    PathTraversal
+    ControlChar
+    TooLong
+    InvalidToken
+    InvalidName
+    TooManySegments
+    TooManyFiles
+}
+
+// Validated file export entry (mirrors tr_download_t metadata without fd/dev/ino)
+pub struct ExportEntry {
+    pub size: u64
+    pub token: str
+    pub name: str
+}
+
+// Dynamic drag-drop folder lease record (mirrors probed_folder_t)
+pub struct ProbedFolder {
+    pub in_use: bool
+    pub key: str
+    pub active_count: u64
+    pub expires_at_ms: u64
+}
+
+// Result of splitting and validating a relative upload path
+pub struct SplitRelPath {
+    pub dir_path: str
+    pub leaf_name: str
+    pub segment_count: u64
+}
+
+// Helper: slices a str by byte range [start, end)
+fn tr_str_slice(s: str, start: u64, end: u64) -> str {
+    if end <= start {
+        return ""
+    }
+    s[start..end].clone()
+}
+
+// Returns true if byte is an ASCII control character (< 0x20, incl. NUL) or DEL (0x7F)
+pub fn is_control_byte(b: u64) -> bool {
+    b < 32 || b == 127
+}
+
+// Returns true if string contains any ASCII control character (< 0x20, incl. NUL) or DEL (0x7F)
+pub fn has_control_chars(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u64 = s.byte(i).to_u64()
+        if is_control_byte(b) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Returns length (2 or 3 bytes) of a UTF-8 Unicode bidi control sequence at index i, or 0
+pub fn bidi_utf8_len_at(s: str, i: u64) -> u64 {
+    let rem: u64 = s.len() - i
+    if rem < 2 {
+        return 0
+    }
+    let b0: u64 = s.byte(i).to_u64()
+    let b1: u64 = s.byte(i + 1).to_u64()
+    // U+061C Arabic Letter Mark: 0xD8 0x9C
+    if b0 == 216 && b1 == 156 {
+        return 2
+    }
+    if rem < 3 {
+        return 0
+    }
+    let b2: u64 = s.byte(i + 2).to_u64()
+    // U+200E..200F (LRM, RLM) and U+202A..202E (LRE, RLE, PDF, LRO, RLO): 0xE2 0x80 ...
+    if b0 == 226 && b1 == 128 {
+        if b2 == 142 || b2 == 143 || (b2 >= 170 && b2 <= 174) {
+            return 3
+        }
+    }
+    // U+2066..2069 (LRI, RLI, FSI, PDI): 0xE2 0x81 0xA6..0xA9
+    if b0 == 226 && b1 == 129 && b2 >= 166 && b2 <= 169 {
+        return 3
+    }
+    0
+}
+
+// Returns true if string contains any UTF-8 bidi override/isolate control sequence
+pub fn has_bidi_override(s: str) -> bool {
+    let i: u64 = 0
+    while i < s.len() {
+        let skip: u64 = bidi_utf8_len_at(s, i)
+        if skip > 0 {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+// Strips UTF-8 bidi override/isolate control sequences from a string
+pub fn strip_bidi_utf8(s: str) -> str {
+    let out: str = ""
+    let run_start: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let skip: u64 = bidi_utf8_len_at(s, i)
+        if skip > 0 {
+            if i > run_start {
+                out.push(s[run_start..i])
+            }
+            i = i + skip
+            run_start = i
+        } else {
+            i = i + 1
+        }
+    }
+    if run_start == 0 {
+        return s.clone()
+    }
+    if i > run_start {
+        out.push(s[run_start..i])
+    }
+    out
+}
+
+// Returns true if byte is a lowercase hex digit ('0'-'9' or 'a'-'f')
+pub fn is_hex_lower(b: u64) -> bool {
+    (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+}
+
+// Validates a download token: exact length 64, lowercase hexadecimal only
+pub fn is_valid_transfer_token(token: str) -> bool {
+    if token.len() != TOKEN_HEX_LEN {
+        return false
+    }
+    let i: u64 = 0
+    while i < token.len() {
+        if !is_hex_lower(token.byte(i).to_u64()) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Returns true if byte is ASCII alphanumeric, '-', or '_'
+pub fn is_alnum_dash_underscore(b: u64) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 95
+}
+
+// Validates and returns a clipboard transfer ID: non-empty, <= 64 bytes, [A-Za-z0-9_-]
+pub fn sanitize_transfer_id(raw: str) -> str fails { TransferError } {
+    if raw.len() == 0 {
+        fail TransferError.EmptyInput
+    }
+    if raw.len() > MAX_TRANSFER_ID_LEN {
+        fail TransferError.TooLong
+    }
+    let i: u64 = 0
+    while i < raw.len() {
+        if !is_alnum_dash_underscore(raw.byte(i).to_u64()) {
+            fail TransferError.InvalidName
+        }
+        i = i + 1
+    }
+    raw.clone()
+}
+
+// Returns true if byte is RFC 5987 unreserved: [A-Za-z0-9-_.~]
+pub fn is_rfc5987_unreserved(b: u64) -> bool {
+    (b >= 97 && b <= 122) ||
+    (b >= 65 && b <= 90) ||
+    (b >= 48 && b <= 57) ||
+    b == 45 || b == 95 || b == 46 || b == 126
+}
+
+// Returns a single uppercase hex digit string for n in 0..15
+pub fn hex_upper_digit(n: u64) -> str {
+    match n {
+        0 => "0"
+        1 => "1"
+        2 => "2"
+        3 => "3"
+        4 => "4"
+        5 => "5"
+        6 => "6"
+        7 => "7"
+        8 => "8"
+        9 => "9"
+        10 => "A"
+        11 => "B"
+        12 => "C"
+        13 => "D"
+        14 => "E"
+        _ => "F"
+    }
+}
+
+// Returns the byte at little-endian index idx (0..7) of v as u64 (0..255)
+pub fn le_byte_at(v: u64, idx: u64) -> u64 {
+    let shift: u64 = idx * 8
+    (v >> shift) & 255
+}
+
+// Validates a filename for export manifest inclusion
+pub fn is_valid_export_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME_LEN {
+        return false
+    }
+    if name == "." || name == ".." {
+        return false
+    }
+    let i: u64 = 0
+    while i < name.len() {
+        let b: u64 = name.byte(i).to_u64()
+        if is_control_byte(b) || b == 47 || b == 92 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Validates an absolute POSIX path: starts with '/', < PATH_MAX, no control chars, no '.' or '..'
+pub fn is_safe_absolute_path(path: str) -> bool {
+    if path.len() == 0 || path.len() >= MAX_PATH_LEN {
+        return false
+    }
+    if path.byte(0).to_u64() != 47 {
+        return false
+    }
+    if has_control_chars(path) {
+        return false
+    }
+    let i: u64 = 1
+    let seg_start: u64 = 1
+    while i <= path.len() {
+        let at_end: bool = i == path.len()
+        let is_sep: bool = !at_end && path.byte(i).to_u64() == 47
+        if at_end || is_sep {
+            if i > seg_start {
+                let seg: str = tr_str_slice(path, seg_start, i)
+                if seg == "." || seg == ".." {
+                    return false
+                }
+            }
+            seg_start = i + 1
+        }
+        i = i + 1
+    }
+    true
+}
+
+// Trims leading and trailing ASCII spaces (0x20) and tabs (0x09)
+pub fn trim_spaces_tabs(s: str) -> str {
+    let start: u64 = 0
+    while start < s.len() {
+        let b: u64 = s.byte(start).to_u64()
+        if b == 32 || b == 9 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    let end: u64 = s.len()
+    while end > start {
+        let b: u64 = s.byte(end - 1).to_u64()
+        if b == 32 || b == 9 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    tr_str_slice(s, start, end)
+}
+
+// Sanitizes a leaf filename (pure equivalent of sanitize_leaf in tr_transfer.c)
+pub fn sanitize_leaf(raw: str, fallback: str) -> str {
+    let safe_fallback: str = if fallback.len() > 0 { fallback.clone() } else { "file" }
+    if raw.len() == 0 {
+        return safe_fallback
+    }
+    // Take last component after '/' (47) or '\' (92)
+    let base: u64 = 0
+    let i: u64 = 0
+    while i < raw.len() {
+        let b: u64 = raw.byte(i).to_u64()
+        if b == 47 || b == 92 {
+            base = i + 1
+        }
+        i = i + 1
+    }
+    // Trim leading/trailing spaces and tabs before control-char replacement
+    let start: u64 = base
+    while start < raw.len() {
+        let b: u64 = raw.byte(start).to_u64()
+        if b == 32 || b == 9 {
+            start = start + 1
+        } else {
+            break
+        }
+    }
+    let end: u64 = raw.len()
+    while end > start {
+        let b: u64 = raw.byte(end - 1).to_u64()
+        if b == 32 || b == 9 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    let out: str = ""
+    let run_start: u64 = start
+    let j: u64 = start
+    while j < end {
+        let skip: u64 = bidi_utf8_len_at(raw, j)
+        if skip > 0 {
+            if j > run_start {
+                out.push(raw[run_start..j])
+            }
+            j = j + skip
+            run_start = j
+        } else {
+            let b: u64 = raw.byte(j).to_u64()
+            if is_control_byte(b) || b == 47 || b == 92 {
+                if j > run_start {
+                    out.push(raw[run_start..j])
+                }
+                if out.len() >= MAX_NAME_LEN {
+                    run_start = j
+                    break
+                }
+                out.push("_")
+                j = j + 1
+                run_start = j
+            } else {
+                let next_j: u64 = j + 1
+                while next_j < end && !raw.is_char_boundary(next_j) {
+                    next_j = next_j + 1
+                }
+                let char_len: u64 = next_j - j
+                if out.len() + (j - run_start) + char_len > MAX_NAME_LEN {
+                    break
+                }
+                j = next_j
+            }
+        }
+    }
+    if j > run_start {
+        out.push(raw[run_start..j])
+    }
+    let trimmed: str = trim_spaces_tabs(out)
+    if trimmed.len() == 0 || trimmed == "." || trimmed == ".." {
+        return safe_fallback
+    }
+    trimmed
+}
+
+// Sanitizes filename for Content-Disposition quoted ASCII fallback (matches tr_transfer_download)
+pub fn sanitize_ascii_filename(name: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < name.len() && out.len() < MAX_NAME_LEN {
+        let b: u64 = name.byte(i).to_u64()
+        // Keep printable ASCII except '"' (34) and '\' (92)
+        if b >= 32 && b < 127 && b != 34 && b != 92 {
+            out.push(tr_str_slice(name, i, i + 1))
+        } else {
+            out.push("_")
+        }
+        i = i + 1
+    }
+    out
+}
+
+// Percent-encodes filename per RFC 5987 for Content-Disposition filename*=UTF-8''...
+pub fn percent_encode_rfc5987(name: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < name.len() && i < MAX_NAME_LEN {
+        let b: u64 = name.byte(i).to_u64()
+        if is_rfc5987_unreserved(b) {
+            out.push(tr_str_slice(name, i, i + 1))
+        } else {
+            let hi: str = hex_upper_digit((b >> 4) & 15)
+            let lo: str = hex_upper_digit(b & 15)
+            out.push("%$hi$lo")
+        }
+        i = i + 1
+    }
+    out
+}
+
+// Builds X-Frame-Options and Content-Disposition download headers
+pub fn build_content_disposition_headers(name: str) -> str {
+    let ascii: str = sanitize_ascii_filename(name)
+    let encoded: str = percent_encode_rfc5987(name)
+    "X-Frame-Options: DENY\r\nContent-Disposition: attachment; filename=\"$ascii\"; filename*=UTF-8''$encoded\r\n"
+}
+
+// Validates a relative upload path (rejects control chars, leading slash, '.', '..', > MAX_SEGMENTS)
+pub fn validate_rel_path(raw_rel_path: str) -> bool {
+    if raw_rel_path.len() == 0 {
+        return true
+    }
+    if raw_rel_path.len() >= MAX_REL_PATH_LEN {
+        return false
+    }
+    if has_control_chars(raw_rel_path) {
+        return false
+    }
+    let first: u64 = raw_rel_path.byte(0).to_u64()
+    if first == 47 || first == 92 {
+        return false
+    }
+    let seg_count: u64 = 0
+    let i: u64 = 0
+    while i < raw_rel_path.len() {
+        while i < raw_rel_path.len() && (raw_rel_path.byte(i).to_u64() == 47 || raw_rel_path.byte(i).to_u64() == 92) {
+            i = i + 1
+        }
+        if i >= raw_rel_path.len() {
+            break
+        }
+        let start: u64 = i
+        while i < raw_rel_path.len() && raw_rel_path.byte(i).to_u64() != 47 && raw_rel_path.byte(i).to_u64() != 92 {
+            i = i + 1
+        }
+        let seg: str = strip_bidi_utf8(tr_str_slice(raw_rel_path, start, i))
+        if seg.len() == 0 || seg == "." || seg == ".." {
+            return false
+        }
+        seg_count = seg_count + 1
+        if seg_count > MAX_SEGMENTS {
+            return false
+        }
+    }
+    true
+}
+
+// Splits and validates a relative path against a safe root directory (pure ensure_safe_subdirs)
+pub fn split_rel_path(root_dir: str, raw_rel_path: str, include_last_as_dir: bool) -> SplitRelPath fails { TransferError } {
+    if !is_safe_absolute_path(root_dir) {
+        fail TransferError.InvalidPath
+    }
+    if raw_rel_path.len() == 0 {
+        return SplitRelPath {
+            dir_path: root_dir.clone()
+            leaf_name: ""
+            segment_count: 0
+        }
+    }
+    if raw_rel_path.len() >= MAX_REL_PATH_LEN {
+        fail TransferError.TooLong
+    }
+    if has_control_chars(raw_rel_path) {
+        fail TransferError.ControlChar
+    }
+    let first: u64 = raw_rel_path.byte(0).to_u64()
+    if first == 47 || first == 92 {
+        fail TransferError.PathTraversal
+    }
+
+    // First pass: validate all segments and count them
+    let total: u64 = 0
+    let i: u64 = 0
+    while i < raw_rel_path.len() {
+        while i < raw_rel_path.len() && (raw_rel_path.byte(i).to_u64() == 47 || raw_rel_path.byte(i).to_u64() == 92) {
+            i = i + 1
+        }
+        if i >= raw_rel_path.len() {
+            break
+        }
+        let start: u64 = i
+        while i < raw_rel_path.len() && raw_rel_path.byte(i).to_u64() != 47 && raw_rel_path.byte(i).to_u64() != 92 {
+            i = i + 1
+        }
+        let seg: str = strip_bidi_utf8(tr_str_slice(raw_rel_path, start, i))
+        if seg.len() == 0 || seg == "." || seg == ".." {
+            fail TransferError.PathTraversal
+        }
+        total = total + 1
+        if total > MAX_SEGMENTS {
+            fail TransferError.TooManySegments
+        }
+    }
+
+    if total == 0 {
+        return SplitRelPath {
+            dir_path: root_dir.clone()
+            leaf_name: ""
+            segment_count: 0
+        }
+    }
+
+    // Second pass: assemble directory path and optional sanitized leaf
+    let dir_count: u64 = if include_last_as_dir { total } else { total - 1 }
+    let out_dir: str = root_dir.clone()
+    let out_leaf: str = ""
+    let idx: u64 = 0
+    let j: u64 = 0
+    while j < raw_rel_path.len() {
+        while j < raw_rel_path.len() && (raw_rel_path.byte(j).to_u64() == 47 || raw_rel_path.byte(j).to_u64() == 92) {
+            j = j + 1
+        }
+        if j >= raw_rel_path.len() {
+            break
+        }
+        let start: u64 = j
+        while j < raw_rel_path.len() && raw_rel_path.byte(j).to_u64() != 47 && raw_rel_path.byte(j).to_u64() != 92 {
+            j = j + 1
+        }
+        let seg: str = strip_bidi_utf8(tr_str_slice(raw_rel_path, start, j))
+        if idx < dir_count {
+            let next: str = "$out_dir/$seg"
+            if next.len() >= MAX_PATH_LEN {
+                fail TransferError.TooLong
+            }
+            out_dir = next
+        } else {
+            out_leaf = sanitize_leaf(seg, "file")
+        }
+        idx = idx + 1
+    }
+
+    SplitRelPath {
+        dir_path: out_dir
+        leaf_name: out_leaf
+        segment_count: total
+    }
+}
+
+// Returns true if uri starts with "file:///"
+pub fn is_file_uri(uri: str) -> bool {
+    uri.starts_with("file:///")
+}
+
+// Extracts the absolute path from a file:/// URI
+pub fn extract_file_uri_path(uri: str) -> str fails { TransferError } {
+    if !is_file_uri(uri) {
+        fail TransferError.InvalidPath
+    }
+    let path: str = tr_str_slice(uri, 7, uri.len())
+    if has_control_chars(path) {
+        fail TransferError.ControlChar
+    }
+    if path.len() >= MAX_PATH_LEN {
+        fail TransferError.TooLong
+    }
+    path
+}
+
+// Builds a validated export manifest entry
+pub fn build_export_entry(size: u64, token: str, name: str) -> ExportEntry fails { TransferError } {
+    if size == 0 {
+        fail TransferError.EmptyInput
+    }
+    if !is_valid_transfer_token(token) {
+        fail TransferError.InvalidToken
+    }
+    if !is_valid_export_name(name) {
+        fail TransferError.InvalidName
+    }
+    ExportEntry {
+        size: size
+        token: token.clone()
+        name: name.clone()
+    }
+}
+
+// Wire size in bytes of a single entry in a 0x13 files clipboard frame:
+// 8 (size LE64) + 2 (token_len LE16) + token.len() + 2 (name_len LE16) + name.len()
+pub fn export_entry_wire_size(entry: ExportEntry) -> u64 {
+    8 + 2 + entry.token.len() + 2 + entry.name.len()
+}
+
+// Wire size in bytes of a 0x12 text clipboard frame (6-byte header + payload or 0 if truncated)
+pub fn clipboard_text_frame_size(text_len: u64) -> u64 {
+    if text_len > MAX_CLIP_TEXT_LEN {
+        return 6
+    }
+    6 + text_len
+}
+
+// Returns true if a text clipboard payload exceeds the 65536-byte wire limit
+pub fn clipboard_text_is_truncated(text_len: u64) -> bool {
+    text_len > MAX_CLIP_TEXT_LEN
+}
+
+// Allocates an empty Bytes buffer placeholder for clipboard frame encoding
+pub fn new_empty_frame_buffer() -> std.bytes.Bytes {
+    std.bytes.Bytes.new()
+}
+
+// Computes the expiration timestamp for a probed folder lease (15-min sliding TTL)
+pub fn probed_folder_expiry(now_ms: u64) -> u64 {
+    now_ms + PROBED_TTL_MS
+}
+
+// Returns true if a probed folder lease slot is still active at now_ms
+pub fn is_probed_folder_active(folder: ProbedFolder, now_ms: u64) -> bool {
+    folder.in_use && (folder.active_count > 0 || folder.expires_at_ms > now_ms)
+}

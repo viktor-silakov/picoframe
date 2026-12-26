@@ -1,0 +1,347 @@
+// Pure Blood port of tailrtc/include/tailrtc.h (types, enums, config/stats, constants)
+// and tailrtc/src/slab.c (pre-allocated RTP slab ring buffer).
+
+// ---- Constants ----
+
+pub const AUDIO_MAX_PAYLOAD: u64 = 1200
+pub const DEFAULT_MIN_BITRATE_BPS: u32 = 300000
+pub const DEFAULT_MTU: u16 = 1200
+pub const DATACHANNEL_MAX_MESSAGE_SIZE: u64 = 262144
+pub const PROFILE_LEVEL_ID_CAP: u64 = 16
+pub const FMTP_CAP: u64 = 128
+
+pub const SLAB_SLOTS: u32 = 2048
+pub const SLAB_MASK: u32 = 2047
+pub const SLAB_SLOT_SIZE: u64 = 1500
+
+// ---- Enums ----
+
+@derive(Copy)
+pub enum RtcVideoCodec {
+    H264,
+    H265,
+}
+
+pub fn video_codec_to_u32(codec: RtcVideoCodec) -> u32 {
+    match codec {
+        RtcVideoCodec.H264 => 0,
+        RtcVideoCodec.H265 => 1,
+    }
+}
+
+pub fn video_codec_from_u32(value: u32) -> RtcVideoCodec {
+    if value == 1 {
+        RtcVideoCodec.H265
+    } else {
+        RtcVideoCodec.H264
+    }
+}
+
+// ---- Config & Frame Types ----
+
+@derive(Copy)
+pub struct Config {
+    pub max_bitrate_bps: u32,
+    pub min_bitrate_bps: u32,
+    pub mtu: u16,
+    pub tailscale_only: bool,
+}
+
+pub fn config_default() -> Config {
+    Config {
+        max_bitrate_bps: 0,
+        min_bitrate_bps: DEFAULT_MIN_BITRATE_BPS,
+        mtu: DEFAULT_MTU,
+        tailscale_only: false,
+    }
+}
+
+pub struct VideoFrame {
+    pub codec: RtcVideoCodec,
+    pub data: Vec<u8>,
+    pub is_avcc: bool,
+    pub rtp_timestamp_90khz: u32,
+    pub is_keyframe: bool,
+    pub vps: Vec<u8>,
+    pub sps: Vec<u8>,
+    pub pps: Vec<u8>,
+}
+
+pub fn video_frame_new(codec: RtcVideoCodec, data: Vec<u8>, is_avcc: bool, rtp_timestamp_90khz: u32, is_keyframe: bool) -> VideoFrame {
+    VideoFrame {
+        codec: codec,
+        data: data.clone(),
+        is_avcc: is_avcc,
+        rtp_timestamp_90khz: rtp_timestamp_90khz,
+        is_keyframe: is_keyframe,
+        vps: Vec.new(),
+        sps: Vec.new(),
+        pps: Vec.new(),
+    }
+}
+
+// ---- Transport Statistics ----
+
+pub struct Stats {
+    pub connected: bool,
+    pub ice_connected: bool,
+    pub dtls_connected: bool,
+    pub packets_sent: u64,
+    pub bytes_sent: u64,
+    pub frames_sent: u64,
+    pub keyframes_sent: u64,
+    pub pli_count: u64,
+    pub fir_count: u64,
+    pub nack_count: u64,
+    pub retransmitted_packets_sent: u64,
+    pub retransmitted_bytes_sent: u64,
+    pub rtcp_sr_sent: u64,
+    pub rtcp_rr_received: u64,
+    pub slab_drops: u64,
+    pub audio_packets_sent: u64,
+    pub audio_bytes_sent: u64,
+    pub rtt_ms: f64,
+    pub available_outgoing_bitrate_bps: u32,
+    pub target_bitrate_bps: u32,
+    pub negotiated_codec: RtcVideoCodec,
+    pub negotiated_video_pt: u8,
+    pub negotiated_rtx_pt: u8,
+    pub negotiated_twcc_ext_id: u8,
+    pub negotiated_audio_pt: u8,
+    pub audio_enabled: bool,
+    pub audio_stereo: bool,
+    pub sctp_connected: bool,
+    pub datachannel_open: bool,
+    pub negotiated_profile_level_id: str,
+    pub negotiated_fmtp: str,
+    pub negotiated_h265_profile_id: i32,
+}
+
+pub fn stats_default() -> Stats {
+    Stats {
+        connected: false,
+        ice_connected: false,
+        dtls_connected: false,
+        packets_sent: 0,
+        bytes_sent: 0,
+        frames_sent: 0,
+        keyframes_sent: 0,
+        pli_count: 0,
+        fir_count: 0,
+        nack_count: 0,
+        retransmitted_packets_sent: 0,
+        retransmitted_bytes_sent: 0,
+        rtcp_sr_sent: 0,
+        rtcp_rr_received: 0,
+        slab_drops: 0,
+        audio_packets_sent: 0,
+        audio_bytes_sent: 0,
+        rtt_ms: 0.0,
+        available_outgoing_bitrate_bps: 0,
+        target_bitrate_bps: 0,
+        negotiated_codec: RtcVideoCodec.H264,
+        negotiated_video_pt: 0,
+        negotiated_rtx_pt: 0,
+        negotiated_twcc_ext_id: 0,
+        negotiated_audio_pt: 0,
+        audio_enabled: false,
+        audio_stereo: false,
+        sctp_connected: false,
+        datachannel_open: false,
+        negotiated_profile_level_id: "",
+        negotiated_fmtp: "",
+        negotiated_h265_profile_id: 0,
+    }
+}
+
+// ---- Big-endian byte helpers (from tailrtc_internal.h) ----
+
+pub fn rtc_rd_be16(buf: Vec<u8>, offset: u64) -> u16 {
+    let b0: u16 = buf[offset].to_u16()
+    let b1: u16 = buf[offset + 1].to_u16()
+    (b0 << 8) | b1
+}
+
+pub fn rtc_rd_be32(buf: Vec<u8>, offset: u64) -> u32 {
+    let b0: u32 = buf[offset].to_u32()
+    let b1: u32 = buf[offset + 1].to_u32()
+    let b2: u32 = buf[offset + 2].to_u32()
+    let b3: u32 = buf[offset + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn wr_be16(mut buf: Vec<u8>, offset: u64, v: u16) {
+    buf[offset] = ((v >> 8) & 0xFF).to_u8()
+    buf[offset + 1] = (v & 0xFF).to_u8()
+}
+
+pub fn wr_be32(mut buf: Vec<u8>, offset: u64, v: u32) {
+    buf[offset] = ((v >> 24) & 0xFF).to_u8()
+    buf[offset + 1] = ((v >> 16) & 0xFF).to_u8()
+    buf[offset + 2] = ((v >> 8) & 0xFF).to_u8()
+    buf[offset + 3] = (v & 0xFF).to_u8()
+}
+
+// ---- Slab Ring Buffer (port of tailrtc/src/slab.c) ----
+
+pub struct SlabSlot {
+    pub data: Vec<u8>,
+    pub len: u16,
+    pub hdr_len: u8,
+    pub twcc_offset: u8,
+    pub enqueue_ms: u64,
+}
+
+pub fn slab_slot_empty() -> SlabSlot {
+    SlabSlot {
+        data: Vec.new(),
+        len: 0,
+        hdr_len: 0,
+        twcc_offset: 0,
+        enqueue_ms: 0,
+    }
+}
+
+pub struct Slab {
+    pub slots: Vec<SlabSlot>,
+    pub capacity: u32,
+    pub mask: u32,
+    pub head: u32,
+    pub tail: u32,
+    pub drops: u64,
+}
+
+fn fill_slots(mut slots: Vec<SlabSlot>, remaining: u32) {
+    if remaining > 0 {
+        slots.push(slab_slot_empty())
+        fill_slots(mut slots, remaining - 1)
+    }
+}
+
+pub fn slab_with_capacity(capacity: u32) -> Slab {
+    let cap: u32 = if capacity == 0 { SLAB_SLOTS } else { capacity }
+    let mask: u32 = cap - 1
+    let slots: Vec<SlabSlot> = Vec.new()
+    fill_slots(mut slots, cap)
+    Slab {
+        slots: slots,
+        capacity: cap,
+        mask: mask,
+        head: 0,
+        tail: 0,
+        drops: 0,
+    }
+}
+
+pub fn slab_new() -> Slab {
+    slab_with_capacity(SLAB_SLOTS)
+}
+
+pub fn slab_init(mut slab: Slab) {
+    slab.head = 0
+    slab.tail = 0
+    slab.drops = 0
+}
+
+pub fn slab_used(slab: Slab) -> u32 {
+    slab.head - slab.tail
+}
+
+pub fn slab_is_empty(slab: Slab) -> bool {
+    slab.tail == slab.head
+}
+
+pub fn slab_is_full(slab: Slab) -> bool {
+    (slab.head - slab.tail) >= slab.capacity
+}
+
+pub fn slab_drops(slab: Slab) -> u64 {
+    slab.drops
+}
+
+// Acquires the next write slot index if space is available.
+// Increments drop counter and returns .None when the ring is full.
+pub fn slab_acquire_write(mut slab: Slab) -> Option<u32> {
+    if (slab.head - slab.tail) >= slab.capacity {
+        slab.drops = slab.drops + 1
+        .None
+    } else {
+        .Some(slab.head)
+    }
+}
+
+fn copy_slot_bytes(mut dst: Vec<u8>, src: Vec<u8>, i: u64, limit: u64) {
+    if i < limit {
+        dst.push(src[i])
+        copy_slot_bytes(mut dst, src, i + 1, limit)
+    }
+}
+
+fn slab_slot_clone(src: SlabSlot) -> SlabSlot {
+    let data: Vec<u8> = Vec.new()
+    copy_slot_bytes(mut data, src.data, 0, src.data.len())
+    SlabSlot {
+        data: data,
+        len: src.len,
+        hdr_len: src.hdr_len,
+        twcc_offset: src.twcc_offset,
+        enqueue_ms: src.enqueue_ms,
+    }
+}
+
+// Commits a written packet with extended RTP/TWCC metadata into the slot at idx.
+pub fn slab_commit_write_ex(
+    mut slab: Slab,
+    idx: u32,
+    payload: Vec<u8>,
+    hdr_len: u8,
+    twcc_offset: u8,
+    enqueue_ms: u64,
+) {
+    let raw_len: u64 = payload.len()
+    let clamped_len: u64 = if raw_len > SLAB_SLOT_SIZE { SLAB_SLOT_SIZE } else { raw_len }
+    let data: Vec<u8> = Vec.new()
+    copy_slot_bytes(mut data, payload, 0, clamped_len)
+    let slot_pos: u64 = (idx & slab.mask).to_u64()
+    slab.slots[slot_pos] = SlabSlot {
+        data: data,
+        len: clamped_len.to_u16(),
+        hdr_len: hdr_len,
+        twcc_offset: twcc_offset,
+        enqueue_ms: enqueue_ms,
+    }
+    slab.head = idx + 1
+}
+
+// Commits a written packet with zero hdr_len and twcc_offset.
+pub fn slab_commit_write(mut slab: Slab, idx: u32, payload: Vec<u8>, enqueue_ms: u64) {
+    slab_commit_write_ex(mut slab, idx, payload, 0, 0, enqueue_ms)
+}
+
+pub struct SlabPeekResult {
+    pub idx: Option<u32>,
+    pub slot: Option<SlabSlot>,
+}
+
+// Peeks the oldest unread slot without advancing the tail index.
+pub fn slab_peek_slot(slab: Slab) -> SlabPeekResult {
+    if slab.tail == slab.head {
+        SlabPeekResult {
+            idx: .None,
+            slot: .None,
+        }
+    } else {
+        let idx: u32 = slab.tail
+        let slot_pos: u64 = (idx & slab.mask).to_u64()
+        let slot: SlabSlot = slab_slot_clone(slab.slots[slot_pos])
+        SlabPeekResult {
+            idx: .Some(idx),
+            slot: .Some(slot),
+        }
+    }
+}
+
+// Releases the read slot at idx by advancing the tail index.
+pub fn slab_release_read(mut slab: Slab, idx: u32) {
+    slab.tail = idx + 1
+}

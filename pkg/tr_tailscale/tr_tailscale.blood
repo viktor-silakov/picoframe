@@ -1,0 +1,331 @@
+// Tailscale CLI integration, tailscale serve control, peer listing,
+// LAN IPv4 discovery, Crockford Base32 direct tokens, and mDNS UDP announce.
+namespace tr_tailscale
+
+priv const CMD_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const CROCKFORD_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+pub struct TailscalePeer {
+    pub host_name: str,
+    pub dns_name: str,
+    pub ip: str,
+    pub os: str,
+    pub online: bool,
+}
+
+pub struct TailscaleStatus {
+    pub installed: bool,
+    pub running: bool,
+    pub cli_path: str,
+    pub dns_name: str,
+    pub self_ip: str,
+    pub https_url: str,
+    pub peers: Vec<TailscalePeer>,
+}
+
+priv fn empty_status(installed: bool, cli_path: str) -> TailscaleStatus {
+    TailscaleStatus {
+        installed: installed,
+        running: false,
+        cli_path: cli_path.clone(),
+        dns_name: "",
+        self_ip: "",
+        https_url: "",
+        peers: Vec.new(),
+    }
+}
+
+priv fn trim_trailing_dot(s: str) -> str {
+    let end: u64 = loop (n: u64 = s.len()) {
+        if n == 0u64 || s.byte(n - 1u64) != '.' {
+            break n
+        }
+        continue(n - 1u64)
+    }
+    if end == s.len() {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(end)
+    for i in 0..end {
+        out.push_byte(s.byte(i))
+    }
+    out.into_str_lossy()
+}
+
+priv fn file_exists(path: str) -> bool needs { std.sys.Fs } {
+    match (try std.sys.Fs.exists(path)) {
+        .Ok(exists) => exists,
+        .Err(_) => false,
+    }
+}
+
+pub fn find_tailscale_cli() -> Option<str> needs { std.sys.Fs } {
+    let candidates: [str; 4] = [
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/usr/local/bin/tailscale",
+        "/usr/bin/tailscale",
+    ]
+    for i in 0..4 {
+        let p: str = candidates[i]
+        if file_exists(p) {
+            return .Some(p.clone())
+        }
+    }
+    .None
+}
+
+priv fn json_field_str(obj: view tr_json.JsonValue, key: str) -> str {
+    match obj.get_view(key) {
+        .Some(v) => v.as_str(""),
+        .None => "",
+    }
+}
+
+priv fn json_field_bool(obj: view tr_json.JsonValue, key: str) -> bool {
+    match obj.get_view(key) {
+        .Some(v) => v.as_bool(false),
+        .None => false,
+    }
+}
+
+priv fn json_first_ip(obj: view tr_json.JsonValue) -> str {
+    match obj.get_view("TailscaleIPs") {
+        .Some(ips) => match ips.at_view(0u64) {
+            .Some(first) => first.as_str(""),
+            .None => "",
+        },
+        .None => "",
+    }
+}
+
+priv fn parse_peer_entry(peer_val: view tr_json.JsonValue) -> Option<TailscalePeer> {
+    if !peer_val.is_obj() {
+        return .None
+    }
+    let host_name: str = json_field_str(peer_val, "HostName")
+    let dns_name: str = trim_trailing_dot(json_field_str(peer_val, "DNSName"))
+    let ip: str = json_first_ip(peer_val)
+    let os: str = json_field_str(peer_val, "OS")
+    let online: bool = json_field_bool(peer_val, "Online")
+    .Some(TailscalePeer {
+        host_name: host_name,
+        dns_name: dns_name,
+        ip: ip,
+        os: os,
+        online: online,
+    })
+}
+
+pub fn parse_tailscale_status_json(json_text: str, cli_path: str, https_port: u16) -> TailscaleStatus {
+    let installed: bool = cli_path.len() > 0u64
+    let root: tr_json.JsonValue = match (try tr_json.parse(json_text)) {
+        .Ok(v) => v,
+        .Err(_) => return empty_status(installed, cli_path),
+    }
+    if !root.is_obj() {
+        return empty_status(installed, cli_path)
+    }
+
+    let backend_state: str = json_field_str(root, "BackendState")
+    let running: bool = backend_state == "Running"
+
+    let dns_name: str = ""
+    let self_ip: str = ""
+    match root.get_view("Self") {
+        .Some(self_val) => {
+            if self_val.is_obj() {
+                dns_name = trim_trailing_dot(json_field_str(self_val, "DNSName"))
+                self_ip = json_first_ip(self_val)
+            }
+        }
+        .None => {}
+    }
+
+    let https_url: str = if dns_name.len() > 0u64 && https_port > 0u16 {
+        "https://${dns_name}:${https_port}"
+    } else {
+        ""
+    }
+
+    let peers: Vec<TailscalePeer> = Vec.new()
+    match root.get_view("Peer") {
+        .Some(peers_val) => {
+            match peers_val {
+                .Object(pairs) => {
+                    for pair in pairs {
+                        match parse_peer_entry(pair.val) {
+                            .Some(peer) => peers.push(peer),
+                            .None => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        .None => {}
+    }
+
+    TailscaleStatus {
+        installed: installed,
+        running: running,
+        cli_path: cli_path.clone(),
+        dns_name: dns_name,
+        self_ip: self_ip,
+        https_url: https_url,
+        peers: peers,
+    }
+}
+
+priv fn run_cli_cmd(cli_path: str, move args: Vec<str>, capture_stdout: bool) -> (bool, str) needs { std.sys.Process } {
+    let cmd: std.sys.Command = std.sys.command(cli_path)
+    cmd.args = move args
+    cmd.stdout = if capture_stdout { std.sys.Stream.Capture } else { std.sys.Stream.Null }
+    cmd.stderr = std.sys.Stream.Null
+    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    match (try std.sys.Process.run_status(cmd)) {
+        .Ok(out) => {
+            if out.timed_out {
+                return (false, "")
+            }
+            match out.status {
+                .Code { code } => if code == 0u8 { (true, out.stdout) } else { (false, "") },
+                _ => (false, ""),
+            }
+        }
+        .Err(_) => (false, ""),
+    }
+}
+
+pub fn query_tailscale_status(https_port: u16) -> TailscaleStatus needs { std.sys.Fs, std.sys.Process } {
+    let cli_path: str = match find_tailscale_cli() {
+        .Some(p) => p,
+        .None => return empty_status(false, ""),
+    }
+    let args: Vec<str> = Vec.new()
+    args.push("status")
+    args.push("--json")
+    let res = run_cli_cmd(cli_path, move args, true)
+    if res.0 {
+        parse_tailscale_status_json(res.1, cli_path, https_port)
+    } else {
+        empty_status(true, cli_path)
+    }
+}
+
+pub fn enable_tailscale_serve(https_port: u16, local_port: u16) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cli_path: str = match find_tailscale_cli() {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let args: Vec<str> = Vec.new()
+    args.push("serve")
+    args.push("--bg")
+    args.push("--https=${https_port}")
+    args.push("http://127.0.0.1:${local_port}")
+    run_cli_cmd(cli_path, move args, false).0
+}
+
+pub fn disable_tailscale_serve(https_port: u16) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cli_path: str = match find_tailscale_cli() {
+        .Some(p) => p,
+        .None => return false,
+    }
+    let args: Vec<str> = Vec.new()
+    args.push("serve")
+    args.push("--https=${https_port}")
+    args.push("off")
+    run_cli_cmd(cli_path, move args, false).0
+}
+
+pub fn generate_short_token(len: u64) -> str needs { CryptoSys } {
+    if len == 0u64 {
+        return ""
+    }
+    let raw: Vec<u8> = random_bytes(len)
+    let out = std.bytes.Bytes.with_capacity(len)
+    for i in 0..len {
+        let idx: u64 = (raw[i] & 0x1Fu8).to_u64()
+        out.push_byte(CROCKFORD_ALPHABET.byte(idx))
+    }
+    out.into_str_lossy()
+}
+
+priv fn ipv4_rank(ip: std.sys.Ipv4Addr) -> u8 {
+    let octets: [u8; 4] = ip.octets()
+    let a: u8 = octets[0]
+    let b: u8 = octets[1]
+    // RFC 1918 private LAN ranges: 192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12
+    if (a == 192u8 && b == 168u8) || a == 10u8 || (a == 172u8 && b >= 16u8 && b <= 31u8) {
+        return 1u8
+    }
+    // Loopback 127.0.0.0/8
+    if a == 127u8 {
+        return 5u8
+    }
+    // Unspecified 0.0.0.0/8
+    if a == 0u8 {
+        return 6u8
+    }
+    // Tailscale CGNAT 100.64.0.0/10
+    if a == 100u8 && b >= 64u8 && b <= 127u8 {
+        return 3u8
+    }
+    // Link-local 169.254.0.0/16
+    if a == 169u8 && b == 254u8 {
+        return 4u8
+    }
+    // Other non-loopback, non-CGNAT IPv4
+    2u8
+}
+
+pub fn primary_lan_ipv4() -> str needs { std.sys.Net } {
+    let addrs: Vec<std.sys.Ipv4Addr> = match (try std.sys.Net.local_addrs()) {
+        .Ok(list) => list,
+        .Err(_) => return "127.0.0.1",
+    }
+    let best_rank: u8 = 255u8
+    let best_ip: std.sys.Ipv4Addr = std.sys.Ipv4Addr.LOCALHOST
+    let found: bool = false
+    for addr in addrs {
+        let rank: u8 = ipv4_rank(addr)
+        if !found || rank < best_rank {
+            best_rank = rank
+            best_ip = addr
+            found = true
+        }
+    }
+    if !found {
+        "127.0.0.1"
+    } else {
+        best_ip.text()
+    }
+}
+
+pub fn announce_mdns_once(host_name: str, port: u16, ip_v4: str) -> bool needs { std.sys.Net } {
+    let cfg = tr_mdns.MdnsConfig {
+        display_name: host_name.clone(),
+        host_ip: ip_v4.clone(),
+        port: port,
+        scheme: "http",
+        url: "",
+    }
+    let pkt: std.bytes.Bytes = match tr_mdns.build_announce(cfg, tr_mdns.TR_MDNS_TTL) {
+        .Some(b) => b,
+        .None => return false,
+    }
+    let dst_addr: std.sys.SocketAddr = match (try std.sys.SocketAddr.parse_ip(tr_mdns.TR_MDNS_ADDR, tr_mdns.TR_MDNS_PORT)) {
+        .Ok(a) => a,
+        .Err(_) => return false,
+    }
+    let bind_addr: std.sys.SocketAddr = std.sys.SocketAddr.unspecified(0u16)
+    let sock: std.os.Fd = match (try std.sys.bind_udp(bind_addr)) {
+        .Ok(fd) => fd,
+        .Err(_) => return false,
+    }
+    defer std.sys.Net.close_quiet(move sock)
+    match (try std.sys.Net.send_to(sock, dst_addr, pkt.view_of())) {
+        .Ok(sent) => sent == pkt.len(),
+        .Err(_) => false,
+    }
+}

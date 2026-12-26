@@ -1,0 +1,303 @@
+// Unit and security edge-case tests for tr_transfer pure helpers.
+
+// Helper: builds a valid 64-character lowercase hex token
+fn sample_token() -> str {
+    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+}
+
+// Helper: builds a string of length n filled with chunk
+fn repeat_str(chunk: str, count: u64) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < count {
+        out.push(chunk)
+        i = i + 1
+    }
+    out
+}
+
+test "control chars and null byte detection" {
+    assert !has_control_chars("hello_world.txt")
+    assert !has_control_chars("report-2026 (final).pdf")
+    assert has_control_chars("bad\x00name.txt")
+    assert has_control_chars("bad\nname.txt")
+    assert has_control_chars("bad\rname.txt")
+    assert has_control_chars("bad\tname.txt")
+    assert has_control_chars("bad\x7fname.txt")
+    assert has_control_chars("\x01")
+    assert is_control_byte(0)
+    assert is_control_byte(31)
+    assert !is_control_byte(32)
+    assert !is_control_byte(126)
+    assert is_control_byte(127)
+}
+
+test "bidi utf8 override detection and stripping" {
+    let clean: str = "invoice.pdf"
+    assert !has_bidi_override(clean)
+    assert strip_bidi_utf8(clean) == "invoice.pdf"
+
+    // U+202E RLO (0xE2 0x80 0xAE) trojan filename trick
+    let rlo: str = "invoice\u{202e}fdp.exe"
+    assert has_bidi_override(rlo)
+    assert strip_bidi_utf8(rlo) == "invoicefdp.exe"
+
+    // U+061C ALM (0xD8 0x9C)
+    let alm: str = "a\u{061c}b"
+    assert has_bidi_override(alm)
+    assert strip_bidi_utf8(alm) == "ab"
+
+    // U+2066 LRI (0xE2 0x81 0xA6)
+    let lri: str = "a\u{2066}b"
+    assert has_bidi_override(lri)
+    assert strip_bidi_utf8(lri) == "ab"
+}
+
+test "token validation" {
+    let ok: str = sample_token()
+    assert is_valid_transfer_token(ok)
+    // Too short
+    assert !is_valid_transfer_token("0123456789abcdef")
+    // Too long (65 chars)
+    assert !is_valid_transfer_token("${ok}0")
+    // Uppercase hex rejected
+    let upper: str = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert !is_valid_transfer_token(upper)
+    // Non-hex char rejected
+    let bad: str = "g123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert !is_valid_transfer_token(bad)
+    // Empty rejected
+    assert !is_valid_transfer_token("")
+}
+
+test "transfer id sanitization" {
+    let .Ok(id) = try sanitize_transfer_id("drop_2026-01_A9") else {
+        assert false
+        return
+    }
+    assert id == "drop_2026-01_A9"
+
+    let too_long: str = repeat_str("a", 65)
+    let ok_max: str = repeat_str("a", 64)
+    let .Ok(id_max) = try sanitize_transfer_id(ok_max) else {
+        assert false
+        return
+    }
+    assert id_max.len() == 64
+
+    let rejected_empty: bool = match (try sanitize_transfer_id("")) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert rejected_empty
+
+    let rejected_long: bool = match (try sanitize_transfer_id(too_long)) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert rejected_long
+
+    let rejected_slash: bool = match (try sanitize_transfer_id("../id")) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert rejected_slash
+}
+
+test "export filename validation" {
+    assert is_valid_export_name("photo.png")
+    assert is_valid_export_name(repeat_str("x", 255))
+    assert !is_valid_export_name("")
+    assert !is_valid_export_name(".")
+    assert !is_valid_export_name("..")
+    assert !is_valid_export_name("a/b.txt")
+    assert !is_valid_export_name("a\\b.txt")
+    assert !is_valid_export_name("bad\x00.txt")
+    assert !is_valid_export_name("bad\n.txt")
+    assert !is_valid_export_name(repeat_str("x", 256))
+}
+
+test "safe absolute path checks" {
+    assert is_safe_absolute_path("/home/user/Downloads/file.txt")
+    assert is_safe_absolute_path("/")
+    assert !is_safe_absolute_path("")
+    assert !is_safe_absolute_path("relative/path")
+    assert !is_safe_absolute_path("/home/user/../etc/passwd")
+    assert !is_safe_absolute_path("/home/user/./file")
+    assert !is_safe_absolute_path("/home/user/..")
+    assert !is_safe_absolute_path("/home/user/bad\x00path")
+    assert !is_safe_absolute_path("/home/user/bad\npath")
+    let over_max: str = "/${repeat_str("a", 4096)}"
+    assert !is_safe_absolute_path(over_max)
+}
+
+test "sanitize_leaf traversal, bidi, control chars, and long names" {
+    assert sanitize_leaf("report.pdf", "file") == "report.pdf"
+    assert sanitize_leaf("../../etc/passwd", "file") == "passwd"
+    assert sanitize_leaf("C:\\Users\\evil\\run.exe", "file") == "run.exe"
+    assert sanitize_leaf("  spaced.txt \t ", "file") == "spaced.txt"
+    assert sanitize_leaf("bad\x00\n\x7fname.txt", "file") == "bad___name.txt"
+    assert sanitize_leaf("file\u{202e}fdp.exe", "file") == "filefdp.exe"
+    assert sanitize_leaf(".", "fallback") == "fallback"
+    assert sanitize_leaf("..", "fallback") == "fallback"
+    assert sanitize_leaf("   ", "fallback") == "fallback"
+    assert sanitize_leaf("", "fallback") == "fallback"
+    assert sanitize_leaf("", "") == "file"
+
+    let long_raw: str = repeat_str("z", 300)
+    assert sanitize_leaf(long_raw, "file").len() == 255
+}
+
+test "ascii filename and rfc5987 content disposition encoding" {
+    assert sanitize_ascii_filename("normal_file-1.txt") == "normal_file-1.txt"
+    assert sanitize_ascii_filename("a\"b\\c\nd") == "a_b_c_d"
+    assert sanitize_ascii_filename(repeat_str("a", 300)).len() == 255
+
+    assert percent_encode_rfc5987("A-z_0.9~") == "A-z_0.9~"
+    assert percent_encode_rfc5987("my file.txt") == "my%20file.txt"
+    assert percent_encode_rfc5987("a%b\"c") == "a%25b%22c"
+
+    let hdr: str = build_content_disposition_headers("my \"doc\".pdf")
+    assert hdr.starts_with("X-Frame-Options: DENY\r\n")
+    assert hdr.contains("filename=\"my _doc_.pdf\"")
+    assert hdr.contains("filename*=UTF-8''my%20%22doc%22.pdf")
+}
+
+test "relative path validation and path traversal defense" {
+    assert validate_rel_path("")
+    assert validate_rel_path("dir/sub/file.txt")
+    assert validate_rel_path("dir\\sub\\file.txt")
+    assert !validate_rel_path("/abs/path")
+    assert !validate_rel_path("\\abs\\path")
+    assert !validate_rel_path("../escape.txt")
+    assert !validate_rel_path("dir/../../escape.txt")
+    assert !validate_rel_path("dir/./file.txt")
+    assert !validate_rel_path("dir/\x00file.txt")
+    assert !validate_rel_path("dir/\nfile.txt")
+    assert !validate_rel_path("dir/\u{202e}/file.txt")
+    assert !validate_rel_path(repeat_str("a/", 33))
+    assert !validate_rel_path(repeat_str("a", 1024))
+}
+
+test "split_rel_path happy path and traversal errors" {
+    let .Ok(split) = try split_rel_path("/home/user/Drops", "photos/2026/cat.png", false) else {
+        assert false
+        return
+    }
+    assert split.dir_path == "/home/user/Drops/photos/2026"
+    assert split.leaf_name == "cat.png"
+    assert split.segment_count == 3
+
+    let .Ok(dir_only) = try split_rel_path("/home/user/Drops", "photos/2026", true) else {
+        assert false
+        return
+    }
+    assert dir_only.dir_path == "/home/user/Drops/photos/2026"
+    assert dir_only.leaf_name == ""
+    assert dir_only.segment_count == 2
+
+    let bad_root: bool = match (try split_rel_path("relative", "a.txt", false)) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert bad_root
+
+    let bad_trav: bool = match (try split_rel_path("/home/user/Drops", "a/../b", false)) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert bad_trav
+
+    let bad_null: bool = match (try split_rel_path("/home/user/Drops", "a\x00b", false)) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert bad_null
+}
+
+test "file uri helpers" {
+    assert is_file_uri("file:///home/user/test.txt")
+    assert !is_file_uri("http://example.com/test.txt")
+    assert !is_file_uri("file://relative")
+    let .Ok(extracted) = try extract_file_uri_path("file:///home/user/test.txt") else {
+        assert false
+        return
+    }
+    assert extracted == "/home/user/test.txt"
+
+    let bad_uri: bool = match (try extract_file_uri_path("file:///bad\x00path")) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert bad_uri
+}
+
+test "export manifest entry, wire size, and le bytes" {
+    let tok: str = sample_token()
+    let .Ok(entry) = try build_export_entry(1024, tok, "archive.tar.gz") else {
+        assert false
+        return
+    }
+    assert entry.size == 1024
+    assert entry.token == tok
+    assert entry.name == "archive.tar.gz"
+    // 8 + 2 + 64 + 2 + 14 = 90
+    assert export_entry_wire_size(entry) == 90
+
+    let zero_size: bool = match (try build_export_entry(0, tok, "a.txt")) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert zero_size
+
+    let bad_tok: bool = match (try build_export_entry(10, "short", "a.txt")) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert bad_tok
+
+    let bad_name: bool = match (try build_export_entry(10, tok, "../evil")) {
+        Ok(_) => false
+        Err(_) => true
+    }
+    assert bad_name
+
+    assert le_byte_at(305419896, 0) == 120
+    assert le_byte_at(305419896, 1) == 86
+    assert le_byte_at(305419896, 2) == 52
+    assert le_byte_at(305419896, 3) == 18
+
+    assert clipboard_text_frame_size(100) == 106
+    assert !clipboard_text_is_truncated(65536)
+    assert clipboard_text_is_truncated(65537)
+    assert clipboard_text_frame_size(65537) == 6
+}
+
+test "probed folder lease expiry" {
+    let exp: u64 = probed_folder_expiry(1000)
+    assert exp == 901000
+    let active_time: ProbedFolder = ProbedFolder {
+        in_use: true
+        key: "/home/user/Drops"
+        active_count: 0
+        expires_at_ms: exp
+    }
+    assert is_probed_folder_active(active_time, 900999)
+    assert !is_probed_folder_active(active_time, 901000)
+
+    let active_ref: ProbedFolder = ProbedFolder {
+        in_use: true
+        key: "/home/user/Drops"
+        active_count: 1
+        expires_at_ms: 0
+    }
+    assert is_probed_folder_active(active_ref, 9999999)
+
+    let unused: ProbedFolder = ProbedFolder {
+        in_use: false
+        key: ""
+        active_count: 1
+        expires_at_ms: 9999999
+    }
+    assert !is_probed_folder_active(unused, 0)
+}

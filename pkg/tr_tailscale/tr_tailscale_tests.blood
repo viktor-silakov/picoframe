@@ -1,0 +1,85 @@
+namespace tr_tailscale
+
+priv const TEST_CROCKFORD: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+priv fn is_valid_crockford_char(c: u8) -> bool {
+    for i in 0..TEST_CROCKFORD.len() {
+        if TEST_CROCKFORD.byte(i) == c {
+            return true
+        }
+    }
+    false
+}
+
+test "parse_tailscale_status_json parses self, url, and online/offline peers" {
+    let fixture: str = "{\"BackendState\":\"Running\",\"Self\":{\"HostName\":\"studio-mac\",\"DNSName\":\"studio-mac.tail1234.ts.net.\",\"TailscaleIPs\":[\"100.64.10.5\",\"fd7a:115c:a1e0::5\"],\"OS\":\"macOS\",\"Online\":true},\"Peer\":{\"nodekey:aaa\":{\"HostName\":\"iphone-15\",\"DNSName\":\"iphone-15.tail1234.ts.net.\",\"TailscaleIPs\":[\"100.64.10.12\"],\"OS\":\"iOS\",\"Online\":true},\"nodekey:bbb\":{\"HostName\":\"linux-box\",\"DNSName\":\"linux-box.tail1234.ts.net.\",\"TailscaleIPs\":[\"100.64.10.99\",\"fd7a:115c:a1e0::99\"],\"OS\":\"linux\",\"Online\":false}}}"
+
+    let st: TailscaleStatus = parse_tailscale_status_json(fixture, "/opt/homebrew/bin/tailscale", 8443u16)
+    assert st.installed
+    assert st.running
+    assert st.cli_path == "/opt/homebrew/bin/tailscale"
+    assert st.dns_name == "studio-mac.tail1234.ts.net"
+    assert st.self_ip == "100.64.10.5"
+    assert st.https_url == "https://studio-mac.tail1234.ts.net:8443"
+    assert st.peers.len() == 2u64
+
+    assert st.peers[0].host_name == "iphone-15"
+    assert st.peers[0].dns_name == "iphone-15.tail1234.ts.net"
+    assert st.peers[0].ip == "100.64.10.12"
+    assert st.peers[0].os == "iOS"
+    assert st.peers[0].online
+
+    assert st.peers[1].host_name == "linux-box"
+    assert st.peers[1].dns_name == "linux-box.tail1234.ts.net"
+    assert st.peers[1].ip == "100.64.10.99"
+    assert st.peers[1].os == "linux"
+    assert !st.peers[1].online
+
+    let stopped: TailscaleStatus = parse_tailscale_status_json("{\"BackendState\":\"Stopped\"}", "/usr/bin/tailscale", 8443u16)
+    assert stopped.installed
+    assert !stopped.running
+    assert stopped.https_url == ""
+    assert stopped.peers.len() == 0u64
+
+    let invalid: TailscaleStatus = parse_tailscale_status_json("{not-json", "", 8443u16)
+    assert !invalid.installed
+    assert !invalid.running
+    assert invalid.peers.len() == 0u64
+}
+
+test "generate_short_token(6) produces 6 valid Crockford Base32 chars with randomness" {
+    provide { CryptoSys } {
+        let t1: str = generate_short_token(6u64)
+        let t2: str = generate_short_token(6u64)
+        assert t1.len() == 6u64
+        assert t2.len() == 6u64
+        for i in 0..6u64 {
+            let c1: u8 = t1.byte(i)
+            let c2: u8 = t2.byte(i)
+            assert is_valid_crockford_char(c1)
+            assert is_valid_crockford_char(c2)
+            assert c1 != '0' && c1 != 'O' && c1 != '1' && c1 != 'I'
+            assert c2 != '0' && c2 != 'O' && c2 != '1' && c2 != 'I'
+        }
+        // Check a small batch so two 30-bit tokens don't all collide
+        let t3: str = generate_short_token(6u64)
+        let t4: str = generate_short_token(6u64)
+        assert t1 != t2 || t2 != t3 || t3 != t4
+    }
+}
+
+test "primary_lan_ipv4 returns non-empty valid IPv4 string" {
+    provide { std.sys.Net.Live } {
+        let ip: str = primary_lan_ipv4()
+        assert ip.len() >= 7u64
+        let parsed: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(ip)?
+        assert parsed.text() == ip
+    }
+}
+
+test "announce_mdns_once rejects zero port and generate_short_token(0) is empty" {
+    provide { std.sys.Net.Live, CryptoSys } {
+        assert !announce_mdns_once("test-host", 0u16, "127.0.0.1")
+        assert generate_short_token(0u64) == ""
+    }
+}

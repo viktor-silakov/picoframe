@@ -1,0 +1,300 @@
+test "crc32c standard test vector 123456789" {
+    let data: std.bytes.Bytes = std.bytes.Bytes.new()
+    data.push_byte(0x31)
+    data.push_byte(0x32)
+    data.push_byte(0x33)
+    data.push_byte(0x34)
+    data.push_byte(0x35)
+    data.push_byte(0x36)
+    data.push_byte(0x37)
+    data.push_byte(0x38)
+    data.push_byte(0x39)
+    assert crc32c(data) == 0xE3069283
+}
+
+test "crc32c empty input" {
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert crc32c(empty) == 0x00000000
+}
+
+test "tsn and ssn rfc1982 wraparound arithmetic" {
+    assert tsn_lt(10, 20)
+    assert !tsn_lt(20, 10)
+    assert tsn_lt(0xFFFFFFFF, 0)
+    assert tsn_lt(0xFFFFFFFE, 5)
+    assert tsn_gt(0, 0xFFFFFFFF)
+    assert tsn_le(42, 42)
+    assert tsn_le(0xFFFFFFFF, 0)
+    assert !tsn_gt(42, 42)
+    assert ssn_gt(0, 0xFFFF)
+    assert ssn_gt(5, 4)
+    assert !ssn_gt(4, 5)
+}
+
+test "init chunk and packet round trip with crc32c verification" {
+    let init: SctpInit = SctpInit {
+        init_tag: 0x11223344,
+        a_rwnd: SCTP_DEFAULT_RWND,
+        out_streams: SCTP_MAX_STREAMS,
+        in_streams: SCTP_MAX_STREAMS,
+        init_tsn: 0xAABBCCDD,
+    }
+    let chunk: std.bytes.Bytes = encode_init(init, true)
+    let pkt: std.bytes.Bytes = match encode_packet(SCTP_DEFAULT_PORT, 5001, 0, chunk) {
+        .Some(p) => p,
+        .None => assert false,
+    }
+    assert verify_packet_crc32c(pkt)
+    let hdr: SctpHeader = match decode_header(pkt) {
+        .Some(h) => h,
+        .None => assert false,
+    }
+    assert hdr.src_port == 5000
+    assert hdr.dst_port == 5001
+    assert hdr.vtag == 0
+
+    let span: SctpChunkSpan = match decode_chunk_at(pkt, SCTP_HEADER_LEN) {
+        .Some(s) => s,
+        .None => assert false,
+    }
+    assert span.chunk_type == SCTP_CHUNK_INIT
+    assert span.length == 24
+    let decoded: SctpInit = match decode_init(pkt, span.body_offset, span.body_len) {
+        .Some(v) => v,
+        .None => assert false,
+    }
+    assert decoded.init_tag == 0x11223344
+    assert decoded.a_rwnd == SCTP_DEFAULT_RWND
+    assert decoded.out_streams == SCTP_MAX_STREAMS
+    assert decoded.in_streams == SCTP_MAX_STREAMS
+    assert decoded.init_tsn == 0xAABBCCDD
+
+    // Flip one payload byte and verify checksum rejects corruption
+    pkt.set(SCTP_HEADER_LEN + 4, pkt.view_of()[SCTP_HEADER_LEN + 4] ^ 0x01)
+    assert !verify_packet_crc32c(pkt)
+}
+
+test "init_ack state cookie tlv round trip" {
+    let cookie: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < SCTP_COOKIE_SIZE {
+        cookie.push_byte((i + 7).to_u8())
+        i = i + 1
+    }
+    let init: SctpInit = SctpInit {
+        init_tag: 0x54524301,
+        a_rwnd: 131072,
+        out_streams: 64,
+        in_streams: 64,
+        init_tsn: 1000,
+    }
+    let chunk: std.bytes.Bytes = encode_init_ack(init, cookie, true)
+    let span: SctpChunkSpan = match decode_chunk_at(chunk, 0) {
+        .Some(s) => s,
+        .None => assert false,
+    }
+    assert span.chunk_type == SCTP_CHUNK_INIT_ACK
+    let extracted: std.bytes.Bytes = match find_state_cookie_param(chunk, span.body_offset, span.body_len) {
+        .Some(c) => c,
+        .None => assert false,
+    }
+    assert extracted.len() == SCTP_COOKIE_SIZE
+    assert extracted.view_of()[0] == 7
+    assert extracted.view_of()[47] == 54
+}
+
+test "cookie body round trip" {
+    let orig: SctpCookieBody = SctpCookieBody {
+        magic: SCTP_COOKIE_MAGIC,
+        local_vtag: 0x01020304,
+        peer_vtag: 0x05060708,
+        local_init_tsn: 0x10203040,
+        peer_init_tsn: 0x50607080,
+        peer_rwnd: 262144,
+        timestamp_ms: 0x00000192AABBCCDD,
+    }
+    let raw: std.bytes.Bytes = encode_cookie_body(orig)
+    assert raw.len() == SCTP_COOKIE_BODY_SIZE
+    let dec: SctpCookieBody = match decode_cookie_body(raw, 0, raw.len()) {
+        .Some(v) => v,
+        .None => assert false,
+    }
+    assert dec.magic == orig.magic
+    assert dec.local_vtag == orig.local_vtag
+    assert dec.peer_vtag == orig.peer_vtag
+    assert dec.local_init_tsn == orig.local_init_tsn
+    assert dec.peer_init_tsn == orig.peer_init_tsn
+    assert dec.peer_rwnd == orig.peer_rwnd
+    assert dec.timestamp_ms == orig.timestamp_ms
+}
+
+test "data chunk framing and padding round trip" {
+    let payload: std.bytes.Bytes = std.bytes.Bytes.new()
+    payload.push_byte(0x41)
+    payload.push_byte(0x42)
+    payload.push_byte(0x43)
+    let flags: u8 = fragment_flags(0, 1, false)
+    assert flags == (SCTP_DATA_FLAG_B | SCTP_DATA_FLAG_E)
+
+    let hdr: SctpDataHeader = SctpDataHeader {
+        flags: flags,
+        tsn: 99,
+        stream_id: 2,
+        stream_seq: 7,
+        ppid: SCTP_PPID_STRING,
+    }
+    let chunk: std.bytes.Bytes = encode_data_chunk(hdr, payload)
+    // Header (4) + DATA hdr (12) + 3 bytes payload = 19 -> padded to 20
+    assert chunk.len() == 20
+    let span: SctpChunkSpan = match decode_chunk_at(chunk, 0) {
+        .Some(s) => s,
+        .None => assert false,
+    }
+    assert span.chunk_type == SCTP_CHUNK_DATA
+    assert span.length == 19
+    assert span.next_offset == 20
+    let dh: SctpDataHeader = match decode_data_header(span.flags, chunk, span.body_offset, span.body_len) {
+        .Some(v) => v,
+        .None => assert false,
+    }
+    assert dh.tsn == 99
+    assert dh.stream_id == 2
+    assert dh.stream_seq == 7
+    assert dh.ppid == SCTP_PPID_STRING
+    assert chunk.view_of()[span.body_offset + 12] == 0x41
+    assert chunk.view_of()[span.body_offset + 14] == 0x43
+}
+
+test "sack chunk with gaps and dup tsn round trip" {
+    let gaps: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_sack_gap(mut gaps, SctpGapBlock { start: 2, end: 4 })
+    push_sack_gap(mut gaps, SctpGapBlock { start: 7, end: 7 })
+    let dups: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_be32(mut dups, 50)
+
+    let chunk: std.bytes.Bytes = encode_sack_chunk(100, 196608, gaps, dups)
+    let span: SctpChunkSpan = match decode_chunk_at(chunk, 0) {
+        .Some(s) => s,
+        .None => assert false,
+    }
+    assert span.chunk_type == SCTP_CHUNK_SACK
+    let sh: SctpSackHeader = match decode_sack_header(chunk, span.body_offset, span.body_len) {
+        .Some(v) => v,
+        .None => assert false,
+    }
+    assert sh.cum_tsn == 100
+    assert sh.a_rwnd == 196608
+    assert sh.num_gaps == 2
+    assert sh.num_dups == 1
+
+    let g0: SctpGapBlock = match decode_sack_gap(chunk, span.body_offset, 0) {
+        .Some(g) => g,
+        .None => assert false,
+    }
+    assert g0.start == 2
+    assert g0.end == 4
+
+    let g1: SctpGapBlock = match decode_sack_gap(chunk, span.body_offset, 1) {
+        .Some(g) => g,
+        .None => assert false,
+    }
+    assert g1.start == 7
+    assert g1.end == 7
+
+    let d0: u32 = match decode_sack_dup(chunk, span.body_offset, sh.num_gaps, 0) {
+        .Some(d) => d,
+        .None => assert false,
+    }
+    assert d0 == 50
+}
+
+test "forward tsn round trip" {
+    let streams: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_forward_tsn_stream(mut streams, 1, 12)
+    push_forward_tsn_stream(mut streams, 3, 44)
+    let chunk: std.bytes.Bytes = encode_forward_tsn_chunk(555, streams)
+    let span: SctpChunkSpan = match decode_chunk_at(chunk, 0) {
+        .Some(s) => s,
+        .None => assert false,
+    }
+    assert span.chunk_type == SCTP_CHUNK_FORWARD_TSN
+    let fh: SctpForwardTsnHeader = match decode_forward_tsn_header(chunk, span.body_offset, span.body_len) {
+        .Some(v) => v,
+        .None => assert false,
+    }
+    assert fh.new_cum_tsn == 555
+    assert fh.stream_count == 2
+    let s0: SctpForwardTsnStream = match decode_forward_tsn_stream(chunk, span.body_offset, 0) {
+        .Some(v) => v,
+        .None => assert false,
+    }
+    assert s0.stream_id == 1
+    assert s0.stream_seq == 12
+    let s1: SctpForwardTsnStream = match decode_forward_tsn_stream(chunk, span.body_offset, 1) {
+        .Some(v) => v,
+        .None => assert false,
+    }
+    assert s1.stream_id == 3
+    assert s1.stream_seq == 44
+}
+
+test "dcep open and ack round trip and empty ppid mapping" {
+    let label: std.bytes.Bytes = std.bytes.Bytes.new()
+    // "input"
+    label.push_byte(0x69)
+    label.push_byte(0x6E)
+    label.push_byte(0x70)
+    label.push_byte(0x75)
+    label.push_byte(0x74)
+    let proto: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    let msg: std.bytes.Bytes = encode_dcep_open(0x00, 128, 0, label, proto)
+    let open: DcepOpen = match decode_dcep_open_header(msg, 0, msg.len()) {
+        .Some(v) => v,
+        .None => assert false,
+    }
+    assert open.channel_type == 0x00
+    assert open.priority == 128
+    assert open.reliability_param == 0
+    assert open.label_len == 5
+    assert open.proto_len == 0
+    assert msg.view_of()[12] == 0x69
+    assert msg.view_of()[16] == 0x74
+
+    let ack: std.bytes.Bytes = encode_dcep_ack()
+    assert is_dcep_ack(ack, 0, ack.len())
+    assert !is_dcep_ack(msg, 0, msg.len())
+
+    assert normalize_empty_dc_ppid(SCTP_PPID_STRING, 0) == SCTP_PPID_STRING_EMPTY
+    assert normalize_empty_dc_ppid(SCTP_PPID_BINARY, 0) == SCTP_PPID_BINARY_EMPTY
+    assert normalize_empty_dc_ppid(SCTP_PPID_STRING, 5) == SCTP_PPID_STRING
+    assert is_empty_dc_ppid(SCTP_PPID_STRING_EMPTY)
+    assert is_empty_dc_ppid(SCTP_PPID_BINARY_EMPTY)
+    assert !is_empty_dc_ppid(SCTP_PPID_DCEP)
+    assert chunk_count_for_message(0, SCTP_MAX_CHUNK_PAYLOAD) == 1
+    assert chunk_count_for_message(1024, SCTP_MAX_CHUNK_PAYLOAD) == 1
+    assert chunk_count_for_message(1025, SCTP_MAX_CHUNK_PAYLOAD) == 2
+}
+
+test "heartbeat ack caps oversized probes" {
+    let small: std.bytes.Bytes = std.bytes.Bytes.new()
+    small.push_byte(1)
+    small.push_byte(2)
+    let small_ack: Option<std.bytes.Bytes> = encode_heartbeat_ack(small, 0, small.len())
+    match small_ack {
+        .Some(b) => assert b.len() == 8,
+        .None => assert false,
+    }
+
+    let big: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 1200 {
+        big.push_byte(0xAA)
+        i = i + 1
+    }
+    let big_ack: Option<std.bytes.Bytes> = encode_heartbeat_ack(big, 0, big.len())
+    match big_ack {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}

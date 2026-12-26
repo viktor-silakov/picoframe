@@ -1,0 +1,871 @@
+// Pure SCTP packet/chunk codec, CRC-32C, and WebRTC DataChannel/DCEP framing.
+// Ported from tailrtc/src/sctp_internal.h, sctp.c, and sctp_data.c.
+
+
+// RFC 4960 chunk types
+pub const SCTP_CHUNK_DATA: u8 = 0
+pub const SCTP_CHUNK_INIT: u8 = 1
+pub const SCTP_CHUNK_INIT_ACK: u8 = 2
+pub const SCTP_CHUNK_SACK: u8 = 3
+pub const SCTP_CHUNK_HEARTBEAT: u8 = 4
+pub const SCTP_CHUNK_HEARTBEAT_ACK: u8 = 5
+pub const SCTP_CHUNK_ABORT: u8 = 6
+pub const SCTP_CHUNK_SHUTDOWN: u8 = 7
+pub const SCTP_CHUNK_SHUTDOWN_ACK: u8 = 8
+pub const SCTP_CHUNK_COOKIE_ECHO: u8 = 10
+pub const SCTP_CHUNK_COOKIE_ACK: u8 = 11
+pub const SCTP_CHUNK_SHUTDOWN_COMPLETE: u8 = 14
+pub const SCTP_CHUNK_FORWARD_TSN: u8 = 192
+
+// DATA chunk flags
+pub const SCTP_DATA_FLAG_E: u8 = 0x01
+pub const SCTP_DATA_FLAG_B: u8 = 0x02
+pub const SCTP_DATA_FLAG_U: u8 = 0x04
+
+// ABORT chunk flags (RFC 9260 section 3.3.7)
+pub const SCTP_ABORT_FLAG_T: u8 = 0x01
+
+// WebRTC DataChannel PPIDs (RFC 8831)
+pub const SCTP_PPID_DCEP: u32 = 50
+pub const SCTP_PPID_STRING: u32 = 51
+pub const SCTP_PPID_BINARY: u32 = 53
+pub const SCTP_PPID_STRING_EMPTY: u32 = 56
+pub const SCTP_PPID_BINARY_EMPTY: u32 = 57
+
+// DCEP message types (RFC 8832)
+pub const DCEP_TYPE_ACK: u8 = 0x02
+pub const DCEP_TYPE_OPEN: u8 = 0x03
+
+// Cookie and parameter constants
+pub const SCTP_COOKIE_MAGIC: u32 = 0x54524331
+pub const SCTP_COOKIE_BODY_SIZE: u64 = 32
+pub const SCTP_COOKIE_MAC_SIZE: u64 = 16
+pub const SCTP_COOKIE_SIZE: u64 = 48
+pub const SCTP_PARAM_STATE_COOKIE: u16 = 0x0007
+pub const SCTP_PARAM_FORWARD_TSN_SUPPORTED: u16 = 0xC000
+
+// Framing and protocol sizing constants
+pub const SCTP_HEADER_LEN: u64 = 12
+pub const SCTP_CHUNK_HEADER_LEN: u64 = 4
+pub const SCTP_DATA_HEADER_LEN: u64 = 12
+pub const SCTP_MAX_CHUNK_PAYLOAD: u64 = 1024
+pub const SCTP_MAX_PACKET_LEN: u64 = 1400
+pub const SCTP_MAX_HB_PACKET_LEN: u64 = 1120
+pub const SCTP_MAX_STREAMS: u16 = 64
+pub const SCTP_DEFAULT_RWND: u32 = 262144
+pub const SCTP_DEFAULT_PORT: u16 = 5000
+
+// Castagnoli CRC-32C reflected polynomial
+const CRC32C_POLY: u32 = 0x82F63B78
+
+@derive(Copy)
+pub struct SctpHeader {
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub vtag: u32,
+    pub checksum: u32,
+}
+
+@derive(Copy)
+pub struct SctpChunkSpan {
+    pub chunk_type: u8,
+    pub flags: u8,
+    pub length: u16,
+    pub body_offset: u64,
+    pub body_len: u64,
+    pub next_offset: u64,
+}
+
+@derive(Copy)
+pub struct SctpInit {
+    pub init_tag: u32,
+    pub a_rwnd: u32,
+    pub out_streams: u16,
+    pub in_streams: u16,
+    pub init_tsn: u32,
+}
+
+@derive(Copy)
+pub struct SctpCookieBody {
+    pub magic: u32,
+    pub local_vtag: u32,
+    pub peer_vtag: u32,
+    pub local_init_tsn: u32,
+    pub peer_init_tsn: u32,
+    pub peer_rwnd: u32,
+    pub timestamp_ms: u64,
+}
+
+@derive(Copy)
+pub struct SctpDataHeader {
+    pub flags: u8,
+    pub tsn: u32,
+    pub stream_id: u16,
+    pub stream_seq: u16,
+    pub ppid: u32,
+}
+
+@derive(Copy)
+pub struct SctpGapBlock {
+    pub start: u16,
+    pub end: u16,
+}
+
+@derive(Copy)
+pub struct SctpSackHeader {
+    pub cum_tsn: u32,
+    pub a_rwnd: u32,
+    pub num_gaps: u16,
+    pub num_dups: u16,
+}
+
+@derive(Copy)
+pub struct SctpForwardTsnHeader {
+    pub new_cum_tsn: u32,
+    pub stream_count: u64,
+}
+
+@derive(Copy)
+pub struct SctpForwardTsnStream {
+    pub stream_id: u16,
+    pub stream_seq: u16,
+}
+
+@derive(Copy)
+pub struct DcepOpen {
+    pub channel_type: u8,
+    pub priority: u16,
+    pub reliability_param: u32,
+    pub label_len: u16,
+    pub proto_len: u16,
+}
+
+// ---- Alignment and byte-order helpers ----
+
+pub fn sctp_pad4(len: u64) -> u64 {
+    (len + 3) & ~3
+}
+
+pub fn push_be16(mut out: std.bytes.Bytes, v: u16) {
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+pub fn push_be32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte(((v >> 24) & 0xFF).to_u8())
+    out.push_byte(((v >> 16) & 0xFF).to_u8())
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte((v & 0xFF).to_u8())
+}
+
+pub fn push_le32(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xFF).to_u8())
+    out.push_byte(((v >> 8) & 0xFF).to_u8())
+    out.push_byte(((v >> 16) & 0xFF).to_u8())
+    out.push_byte(((v >> 24) & 0xFF).to_u8())
+}
+
+pub fn set_be16(mut buf: std.bytes.Bytes, off: u64, v: u16) {
+    buf.set(off, ((v >> 8) & 0xFF).to_u8())
+    buf.set(off + 1, (v & 0xFF).to_u8())
+}
+
+pub fn set_le32(mut buf: std.bytes.Bytes, off: u64, v: u32) {
+    buf.set(off, (v & 0xFF).to_u8())
+    buf.set(off + 1, ((v >> 8) & 0xFF).to_u8())
+    buf.set(off + 2, ((v >> 16) & 0xFF).to_u8())
+    buf.set(off + 3, ((v >> 24) & 0xFF).to_u8())
+}
+
+pub fn sctp_rd_be16(buf: std.bytes.Bytes, off: u64) -> Option<u16> {
+    if off + 2 > buf.len() {
+        return .None
+    }
+    let b0: u16 = buf.view_of()[off].to_u16()
+    let b1: u16 = buf.view_of()[off + 1].to_u16()
+    .Some((b0 << 8) | b1)
+}
+
+pub fn sctp_rd_be32(buf: std.bytes.Bytes, off: u64) -> Option<u32> {
+    if off + 4 > buf.len() {
+        return .None
+    }
+    let b0: u32 = buf.view_of()[off].to_u32()
+    let b1: u32 = buf.view_of()[off + 1].to_u32()
+    let b2: u32 = buf.view_of()[off + 2].to_u32()
+    let b3: u32 = buf.view_of()[off + 3].to_u32()
+    .Some((b0 << 24) | (b1 << 16) | (b2 << 8) | b3)
+}
+
+pub fn rd_le32(buf: std.bytes.Bytes, off: u64) -> Option<u32> {
+    if off + 4 > buf.len() {
+        return .None
+    }
+    let b0: u32 = buf.view_of()[off].to_u32()
+    let b1: u32 = buf.view_of()[off + 1].to_u32()
+    let b2: u32 = buf.view_of()[off + 2].to_u32()
+    let b3: u32 = buf.view_of()[off + 3].to_u32()
+    .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+fn sctp_push_slice(mut out: std.bytes.Bytes, src: std.bytes.Bytes, off: u64, len: u64) {
+    let i: u64 = 0
+    while i < len {
+        out.push_byte(src.view_of()[off + i])
+        i = i + 1
+    }
+}
+
+fn push_zeros(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(0)
+        i = i + 1
+    }
+}
+
+// ---- RFC 1982 serial number arithmetic ----
+
+@overflow(wrap)
+pub fn tsn_lt(a: u32, b: u32) -> bool {
+    let d: u32 = a - b
+    d >= 0x80000000
+}
+
+@overflow(wrap)
+pub fn tsn_le(a: u32, b: u32) -> bool {
+    let d: u32 = a - b
+    d == 0 || d >= 0x80000000
+}
+
+@overflow(wrap)
+pub fn tsn_gt(a: u32, b: u32) -> bool {
+    let d: u32 = a - b
+    d > 0 && d < 0x80000000
+}
+
+@overflow(wrap)
+pub fn ssn_gt(a: u16, b: u16) -> bool {
+    let d: u16 = a - b
+    d > 0 && d < 0x8000
+}
+
+// ---- CRC-32C (Castagnoli, reflected polynomial 0x82F63B78) ----
+
+@overflow(wrap)
+pub fn crc32c_step_byte(crc: u32, b: u8) -> u32 {
+    let c: u32 = crc ^ b.to_u32()
+    let j: u64 = 0
+    while j < 8 {
+        if (c & 1) != 0 {
+            c = CRC32C_POLY ^ (c >> 1)
+        } else {
+            c = c >> 1
+        }
+        j = j + 1
+    }
+    c
+}
+
+@overflow(wrap)
+pub fn crc32c_update(crc: u32, data: std.bytes.Bytes, start: u64, len: u64) -> u32 {
+    let c: u32 = crc
+    let i: u64 = 0
+    while i < len {
+        c = crc32c_step_byte(c, data.view_of()[start + i])
+        i = i + 1
+    }
+    c
+}
+
+@overflow(wrap)
+pub fn crc32c(data: std.bytes.Bytes) -> u32 {
+    let c: u32 = crc32c_update(0xFFFFFFFF, data, 0, data.len())
+    ~c
+}
+
+@overflow(wrap)
+pub fn packet_crc32c(pkt: std.bytes.Bytes) -> u32 {
+    let c: u32 = 0xFFFFFFFF
+    let n: u64 = pkt.len()
+    let first_len: u64 = if n < 8 { n } else { 8 }
+    c = crc32c_update(c, pkt, 0, first_len)
+    let z: u64 = 0
+    while z < 4 {
+        c = crc32c_step_byte(c, 0)
+        z = z + 1
+    }
+    if n > 12 {
+        c = crc32c_update(c, pkt, 12, n - 12)
+    }
+    ~c
+}
+
+pub fn verify_packet_crc32c(pkt: std.bytes.Bytes) -> bool {
+    if pkt.len() < SCTP_HEADER_LEN {
+        return false
+    }
+    match rd_le32(pkt, 8) {
+        .Some(rx_crc) => rx_crc == packet_crc32c(pkt),
+        .None => false,
+    }
+}
+
+// ---- Common SCTP packet header codec ----
+
+pub fn decode_header(pkt: std.bytes.Bytes) -> Option<SctpHeader> {
+    if pkt.len() < SCTP_HEADER_LEN {
+        return .None
+    }
+    let src_port: u16 = match sctp_rd_be16(pkt, 0) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let dst_port: u16 = match sctp_rd_be16(pkt, 2) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let vtag: u32 = match sctp_rd_be32(pkt, 4) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let checksum: u32 = match rd_le32(pkt, 8) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(SctpHeader {
+        src_port: src_port,
+        dst_port: dst_port,
+        vtag: vtag,
+        checksum: checksum,
+    })
+}
+
+pub fn encode_packet(src_port: u16, dst_port: u16, vtag: u32, chunks: std.bytes.Bytes) -> Option<std.bytes.Bytes> {
+    if SCTP_HEADER_LEN + chunks.len() > SCTP_MAX_PACKET_LEN {
+        return .None
+    }
+    let pkt: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_be16(mut pkt, src_port)
+    push_be16(mut pkt, dst_port)
+    push_be32(mut pkt, vtag)
+    push_le32(mut pkt, 0)
+    sctp_push_slice(mut pkt, chunks, 0, chunks.len())
+    let crc: u32 = packet_crc32c(pkt)
+    set_le32(mut pkt, 8, crc)
+    .Some(pkt)
+}
+
+// ---- Generic chunk framing ----
+
+pub fn encode_chunk_slice(chunk_type: u8, flags: u8, body: std.bytes.Bytes, body_off: u64, body_len: u64) -> std.bytes.Bytes {
+    let clen: u64 = SCTP_CHUNK_HEADER_LEN + body_len
+    let padded: u64 = sctp_pad4(clen)
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(chunk_type)
+    out.push_byte(flags)
+    push_be16(mut out, clen.to_u16())
+    sctp_push_slice(mut out, body, body_off, body_len)
+    push_zeros(mut out, padded - clen)
+    out
+}
+
+pub fn encode_chunk(chunk_type: u8, flags: u8, body: std.bytes.Bytes) -> std.bytes.Bytes {
+    encode_chunk_slice(chunk_type, flags, body, 0, body.len())
+}
+
+pub fn encode_empty_chunk(chunk_type: u8, flags: u8) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(chunk_type)
+    out.push_byte(flags)
+    push_be16(mut out, 4)
+    out
+}
+
+pub fn decode_chunk_at(pkt: std.bytes.Bytes, offset: u64) -> Option<SctpChunkSpan> {
+    let total: u64 = pkt.len()
+    if offset + SCTP_CHUNK_HEADER_LEN > total {
+        return .None
+    }
+    let ctype: u8 = pkt.view_of()[offset]
+    let cflags: u8 = pkt.view_of()[offset + 1]
+    let clen: u16 = match sctp_rd_be16(pkt, offset + 2) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let clen64: u64 = clen.to_u64()
+    if clen64 < SCTP_CHUNK_HEADER_LEN || offset + clen64 > total {
+        return .None
+    }
+    let padded: u64 = sctp_pad4(clen64)
+    let next_offset: u64 = if padded > total - offset { total } else { offset + padded }
+    .Some(SctpChunkSpan {
+        chunk_type: ctype,
+        flags: cflags,
+        length: clen,
+        body_offset: offset + SCTP_CHUNK_HEADER_LEN,
+        body_len: clen64 - SCTP_CHUNK_HEADER_LEN,
+        next_offset: next_offset,
+    })
+}
+
+// ---- INIT / INIT-ACK / COOKIE codecs ----
+
+pub fn encode_init(init: SctpInit, forward_tsn_supported: bool) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_be32(mut body, init.init_tag)
+    push_be32(mut body, init.a_rwnd)
+    push_be16(mut body, init.out_streams)
+    push_be16(mut body, init.in_streams)
+    push_be32(mut body, init.init_tsn)
+    if forward_tsn_supported {
+        push_be16(mut body, SCTP_PARAM_FORWARD_TSN_SUPPORTED)
+        push_be16(mut body, 4)
+    }
+    encode_chunk(SCTP_CHUNK_INIT, 0, body)
+}
+
+pub fn decode_init(body: std.bytes.Bytes, body_offset: u64, body_len: u64) -> Option<SctpInit> {
+    if body_len < 16 || body_offset + 16 > body.len() {
+        return .None
+    }
+    let init_tag: u32 = match sctp_rd_be32(body, body_offset) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if init_tag == 0 {
+        return .None
+    }
+    let a_rwnd: u32 = match sctp_rd_be32(body, body_offset + 4) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let out_streams: u16 = match sctp_rd_be16(body, body_offset + 8) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let in_streams: u16 = match sctp_rd_be16(body, body_offset + 10) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let init_tsn: u32 = match sctp_rd_be32(body, body_offset + 12) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(SctpInit {
+        init_tag: init_tag,
+        a_rwnd: a_rwnd,
+        out_streams: out_streams,
+        in_streams: in_streams,
+        init_tsn: init_tsn,
+    })
+}
+
+pub fn encode_init_ack(init: SctpInit, cookie: std.bytes.Bytes, forward_tsn_supported: bool) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_be32(mut body, init.init_tag)
+    push_be32(mut body, init.a_rwnd)
+    push_be16(mut body, init.out_streams)
+    push_be16(mut body, init.in_streams)
+    push_be32(mut body, init.init_tsn)
+    // State Cookie TLV
+    let tlv_len: u64 = 4 + cookie.len()
+    let tlv_padded: u64 = sctp_pad4(tlv_len)
+    push_be16(mut body, SCTP_PARAM_STATE_COOKIE)
+    push_be16(mut body, tlv_len.to_u16())
+    sctp_push_slice(mut body, cookie, 0, cookie.len())
+    push_zeros(mut body, tlv_padded - tlv_len)
+    if forward_tsn_supported {
+        push_be16(mut body, SCTP_PARAM_FORWARD_TSN_SUPPORTED)
+        push_be16(mut body, 4)
+    }
+    encode_chunk(SCTP_CHUNK_INIT_ACK, 0, body)
+}
+
+pub fn find_state_cookie_param(body: std.bytes.Bytes, body_offset: u64, body_len: u64) -> Option<std.bytes.Bytes> {
+    if body_len < 16 || body_offset + body_len > body.len() {
+        return .None
+    }
+    let poff: u64 = 16
+    while poff + 4 <= body_len {
+        let ptype: u16 = match sctp_rd_be16(body, body_offset + poff) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let plen: u16 = match sctp_rd_be16(body, body_offset + poff + 2) {
+            .Some(v) => v,
+            .None => return .None,
+        }
+        let plen64: u64 = plen.to_u64()
+        if plen64 < 4 || poff + plen64 > body_len {
+            return .None
+        }
+        if ptype == SCTP_PARAM_STATE_COOKIE {
+            let cookie_len: u64 = plen64 - 4
+            let cookie: std.bytes.Bytes = std.bytes.Bytes.new()
+            sctp_push_slice(mut cookie, body, body_offset + poff + 4, cookie_len)
+            return .Some(cookie)
+        }
+        let step: u64 = sctp_pad4(plen64)
+        if step > body_len - poff {
+            return .None
+        }
+        poff = poff + step
+    }
+    .None
+}
+
+pub fn encode_cookie_body(c: SctpCookieBody) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_be32(mut out, c.magic)
+    push_be32(mut out, c.local_vtag)
+    push_be32(mut out, c.peer_vtag)
+    push_be32(mut out, c.local_init_tsn)
+    push_be32(mut out, c.peer_init_tsn)
+    push_be32(mut out, c.peer_rwnd)
+    push_be32(mut out, (c.timestamp_ms >> 32).to_u32())
+    push_be32(mut out, (c.timestamp_ms & 0xFFFFFFFF).to_u32())
+    out
+}
+
+pub fn decode_cookie_body(buf: std.bytes.Bytes, offset: u64, len: u64) -> Option<SctpCookieBody> {
+    if len < SCTP_COOKIE_BODY_SIZE || offset + SCTP_COOKIE_BODY_SIZE > buf.len() {
+        return .None
+    }
+    let magic: u32 = match sctp_rd_be32(buf, offset) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let local_vtag: u32 = match sctp_rd_be32(buf, offset + 4) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let peer_vtag: u32 = match sctp_rd_be32(buf, offset + 8) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let local_init_tsn: u32 = match sctp_rd_be32(buf, offset + 12) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let peer_init_tsn: u32 = match sctp_rd_be32(buf, offset + 16) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let peer_rwnd: u32 = match sctp_rd_be32(buf, offset + 20) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ts_hi: u32 = match sctp_rd_be32(buf, offset + 24) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ts_lo: u32 = match sctp_rd_be32(buf, offset + 28) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ts_ms: u64 = (ts_hi.to_u64() << 32) | ts_lo.to_u64()
+    .Some(SctpCookieBody {
+        magic: magic,
+        local_vtag: local_vtag,
+        peer_vtag: peer_vtag,
+        local_init_tsn: local_init_tsn,
+        peer_init_tsn: peer_init_tsn,
+        peer_rwnd: peer_rwnd,
+        timestamp_ms: ts_ms,
+    })
+}
+
+pub fn encode_cookie_echo(cookie: std.bytes.Bytes) -> std.bytes.Bytes {
+    encode_chunk(SCTP_CHUNK_COOKIE_ECHO, 0, cookie)
+}
+
+pub fn encode_cookie_ack() -> std.bytes.Bytes {
+    encode_empty_chunk(SCTP_CHUNK_COOKIE_ACK, 0)
+}
+
+pub fn encode_shutdown_ack() -> std.bytes.Bytes {
+    encode_empty_chunk(SCTP_CHUNK_SHUTDOWN_ACK, 0)
+}
+
+pub fn encode_shutdown_complete() -> std.bytes.Bytes {
+    encode_empty_chunk(SCTP_CHUNK_SHUTDOWN_COMPLETE, 0)
+}
+
+pub fn encode_heartbeat_ack(body: std.bytes.Bytes, body_offset: u64, body_len: u64) -> Option<std.bytes.Bytes> {
+    let clen: u64 = SCTP_CHUNK_HEADER_LEN + body_len
+    let padded: u64 = sctp_pad4(clen)
+    if SCTP_HEADER_LEN + padded > SCTP_MAX_HB_PACKET_LEN {
+        return .None
+    }
+    if body_offset + body_len > body.len() {
+        return .None
+    }
+    .Some(encode_chunk_slice(SCTP_CHUNK_HEARTBEAT_ACK, 0, body, body_offset, body_len))
+}
+
+// ---- DATA chunk codec ----
+
+pub fn encode_data_chunk_slice(hdr: SctpDataHeader, payload: std.bytes.Bytes, payload_off: u64, payload_len: u64) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_be32(mut body, hdr.tsn)
+    push_be16(mut body, hdr.stream_id)
+    push_be16(mut body, hdr.stream_seq)
+    push_be32(mut body, hdr.ppid)
+    sctp_push_slice(mut body, payload, payload_off, payload_len)
+    encode_chunk(SCTP_CHUNK_DATA, hdr.flags, body)
+}
+
+pub fn encode_data_chunk(hdr: SctpDataHeader, payload: std.bytes.Bytes) -> std.bytes.Bytes {
+    encode_data_chunk_slice(hdr, payload, 0, payload.len())
+}
+
+pub fn decode_data_header(flags: u8, body: std.bytes.Bytes, body_offset: u64, body_len: u64) -> Option<SctpDataHeader> {
+    if body_len < SCTP_DATA_HEADER_LEN || body_offset + SCTP_DATA_HEADER_LEN > body.len() {
+        return .None
+    }
+    let tsn: u32 = match sctp_rd_be32(body, body_offset) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let stream_id: u16 = match sctp_rd_be16(body, body_offset + 4) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let stream_seq: u16 = match sctp_rd_be16(body, body_offset + 6) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let ppid: u32 = match sctp_rd_be32(body, body_offset + 8) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(SctpDataHeader {
+        flags: flags,
+        tsn: tsn,
+        stream_id: stream_id,
+        stream_seq: stream_seq,
+        ppid: ppid,
+    })
+}
+
+pub fn chunk_count_for_message(msg_len: u64, max_chunk_payload: u64) -> u64 {
+    let eff_len: u64 = if msg_len == 0 { 1 } else { msg_len }
+    (eff_len + max_chunk_payload - 1) / max_chunk_payload
+}
+
+pub fn fragment_flags(index: u64, total_chunks: u64, unordered: bool) -> u8 {
+    let f: u8 = 0
+    if unordered {
+        f = f | SCTP_DATA_FLAG_U
+    }
+    if index == 0 {
+        f = f | SCTP_DATA_FLAG_B
+    }
+    if index + 1 == total_chunks {
+        f = f | SCTP_DATA_FLAG_E
+    }
+    f
+}
+
+// ---- SACK chunk codec ----
+
+pub fn push_sack_gap(mut out: std.bytes.Bytes, gap: SctpGapBlock) {
+    push_be16(mut out, gap.start)
+    push_be16(mut out, gap.end)
+}
+
+pub fn encode_sack_chunk(cum_tsn: u32, a_rwnd: u32, gap_bytes: std.bytes.Bytes, dup_bytes: std.bytes.Bytes) -> std.bytes.Bytes {
+    let num_gaps: u16 = (gap_bytes.len() / 4).to_u16()
+    let num_dups: u16 = (dup_bytes.len() / 4).to_u16()
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_be32(mut body, cum_tsn)
+    push_be32(mut body, a_rwnd)
+    push_be16(mut body, num_gaps)
+    push_be16(mut body, num_dups)
+    sctp_push_slice(mut body, gap_bytes, 0, num_gaps.to_u64() * 4)
+    sctp_push_slice(mut body, dup_bytes, 0, num_dups.to_u64() * 4)
+    encode_chunk(SCTP_CHUNK_SACK, 0, body)
+}
+
+pub fn decode_sack_header(body: std.bytes.Bytes, body_offset: u64, body_len: u64) -> Option<SctpSackHeader> {
+    if body_len < 12 || body_offset + body_len > body.len() {
+        return .None
+    }
+    let cum_tsn: u32 = match sctp_rd_be32(body, body_offset) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let a_rwnd: u32 = match sctp_rd_be32(body, body_offset + 4) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let num_gaps: u16 = match sctp_rd_be16(body, body_offset + 8) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let num_dups: u16 = match sctp_rd_be16(body, body_offset + 10) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let needed: u64 = 12 + num_gaps.to_u64() * 4 + num_dups.to_u64() * 4
+    if needed > body_len {
+        return .None
+    }
+    .Some(SctpSackHeader {
+        cum_tsn: cum_tsn,
+        a_rwnd: a_rwnd,
+        num_gaps: num_gaps,
+        num_dups: num_dups,
+    })
+}
+
+pub fn decode_sack_gap(body: std.bytes.Bytes, body_offset: u64, index: u64) -> Option<SctpGapBlock> {
+    let off: u64 = body_offset + 12 + index * 4
+    let start: u16 = match sctp_rd_be16(body, off) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let end: u16 = match sctp_rd_be16(body, off + 2) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(SctpGapBlock {
+        start: start,
+        end: end,
+    })
+}
+
+pub fn decode_sack_dup(body: std.bytes.Bytes, body_offset: u64, num_gaps: u16, index: u64) -> Option<u32> {
+    let off: u64 = body_offset + 12 + num_gaps.to_u64() * 4 + index * 4
+    sctp_rd_be32(body, off)
+}
+
+// ---- FORWARD-TSN chunk codec (RFC 3758) ----
+
+pub fn push_forward_tsn_stream(mut out: std.bytes.Bytes, stream_id: u16, stream_seq: u16) {
+    push_be16(mut out, stream_id)
+    push_be16(mut out, stream_seq)
+}
+
+pub fn encode_forward_tsn_chunk(new_cum_tsn: u32, streams_bytes: std.bytes.Bytes) -> std.bytes.Bytes {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_be32(mut body, new_cum_tsn)
+    let count_bytes: u64 = (streams_bytes.len() / 4) * 4
+    sctp_push_slice(mut body, streams_bytes, 0, count_bytes)
+    encode_chunk(SCTP_CHUNK_FORWARD_TSN, 0, body)
+}
+
+pub fn decode_forward_tsn_header(body: std.bytes.Bytes, body_offset: u64, body_len: u64) -> Option<SctpForwardTsnHeader> {
+    if body_len < 4 || body_offset + body_len > body.len() {
+        return .None
+    }
+    let new_cum_tsn: u32 = match sctp_rd_be32(body, body_offset) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let stream_count: u64 = (body_len - 4) / 4
+    .Some(SctpForwardTsnHeader {
+        new_cum_tsn: new_cum_tsn,
+        stream_count: stream_count,
+    })
+}
+
+pub fn decode_forward_tsn_stream(body: std.bytes.Bytes, body_offset: u64, index: u64) -> Option<SctpForwardTsnStream> {
+    let off: u64 = body_offset + 4 + index * 4
+    let stream_id: u16 = match sctp_rd_be16(body, off) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let stream_seq: u16 = match sctp_rd_be16(body, off + 2) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    .Some(SctpForwardTsnStream {
+        stream_id: stream_id,
+        stream_seq: stream_seq,
+    })
+}
+
+// ---- WebRTC DataChannel / DCEP framing (RFC 8831 / RFC 8832) ----
+
+pub fn normalize_empty_dc_ppid(ppid: u32, payload_len: u64) -> u32 {
+    if payload_len == 0 {
+        if ppid == SCTP_PPID_STRING {
+            return SCTP_PPID_STRING_EMPTY
+        }
+        if ppid == SCTP_PPID_BINARY {
+            return SCTP_PPID_BINARY_EMPTY
+        }
+    }
+    ppid
+}
+
+pub fn is_empty_dc_ppid(ppid: u32) -> bool {
+    ppid == SCTP_PPID_STRING_EMPTY || ppid == SCTP_PPID_BINARY_EMPTY
+}
+
+pub fn encode_dcep_ack() -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(DCEP_TYPE_ACK)
+    out
+}
+
+pub fn is_dcep_ack(data: std.bytes.Bytes, offset: u64, len: u64) -> bool {
+    len >= 1 && offset < data.len() && data.view_of()[offset] == DCEP_TYPE_ACK
+}
+
+pub fn encode_dcep_open(
+    channel_type: u8,
+    priority: u16,
+    reliability_param: u32,
+    label: std.bytes.Bytes,
+    protocol: std.bytes.Bytes,
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_byte(DCEP_TYPE_OPEN)
+    out.push_byte(channel_type)
+    push_be16(mut out, priority)
+    push_be32(mut out, reliability_param)
+    push_be16(mut out, label.len().to_u16())
+    push_be16(mut out, protocol.len().to_u16())
+    sctp_push_slice(mut out, label, 0, label.len())
+    sctp_push_slice(mut out, protocol, 0, protocol.len())
+    out
+}
+
+pub fn decode_dcep_open_header(data: std.bytes.Bytes, offset: u64, len: u64) -> Option<DcepOpen> {
+    if len < 12 || offset + len > data.len() {
+        return .None
+    }
+    if data.view_of()[offset] != DCEP_TYPE_OPEN {
+        return .None
+    }
+    let channel_type: u8 = data.view_of()[offset + 1]
+    let priority: u16 = match sctp_rd_be16(data, offset + 2) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let reliability_param: u32 = match sctp_rd_be32(data, offset + 4) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let label_len: u16 = match sctp_rd_be16(data, offset + 8) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let proto_len: u16 = match sctp_rd_be16(data, offset + 10) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if 12 + label_len.to_u64() + proto_len.to_u64() > len {
+        return .None
+    }
+    .Some(DcepOpen {
+        channel_type: channel_type,
+        priority: priority,
+        reliability_param: reliability_param,
+        label_len: label_len,
+        proto_len: proto_len,
+    })
+}

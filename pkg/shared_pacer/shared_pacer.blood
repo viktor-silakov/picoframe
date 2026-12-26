@@ -1,0 +1,232 @@
+// Port of shared/transfer_pacer.h
+
+pub const TR_PACER_BITRATE_DROP_PERCENT: i64 = 5
+pub const TR_PACER_INITIAL_BYTES_PER_SEC: u64 = 2048 * 1024
+pub const TR_PACER_MIN_BYTES_PER_SEC: u64 = 512 * 1024
+pub const TR_PACER_MAX_BYTES_PER_SEC: u64 = 32768 * 1024
+pub const TR_PACER_COOLDOWN_NS: u64 = 500000000
+pub const TR_PACER_RECOVERY_DELAY_NS: u64 = 2000000000
+pub const TR_PACER_RECOVERY_STEP_NS: u64 = 1000000000
+pub const TR_PACER_MAX_BURST_NS: u64 = 20000000
+pub const TR_PACER_MIN_WAIT_NS: u64 = 1000000
+pub const TR_PACER_MAX_WAIT_NS: u64 = 250000000
+pub const TR_PACER_ABORT_SLICE_NS: u64 = 50000000
+
+const NS_PER_SEC: u64 = 1000000000
+
+@derive(Copy)
+pub struct PacerClock {
+    pub last_congestion_ns: u64,
+    pub last_adjust_ns: u64,
+    pub next_allowed_ns: u64,
+}
+
+@derive(Copy)
+pub struct PacerAdjustResult {
+    pub clock: PacerClock,
+    pub cap: u64,
+}
+
+@derive(Copy)
+pub struct PacerReserveResult {
+    pub clock: PacerClock,
+    pub cap: u64,
+    pub wait_until_ns: u64,
+}
+
+pub fn pacer_clock_new() -> PacerClock {
+    PacerClock {
+        last_congestion_ns: 0,
+        last_adjust_ns: 0,
+        next_allowed_ns: 0,
+    }
+}
+
+pub fn tr_pacer_bitrate_dropped(previous: i64, current: i64) -> bool {
+    if previous <= 0 {
+        return false
+    }
+    if current <= 0 {
+        return true
+    }
+    let keep: i64 = 100 - TR_PACER_BITRATE_DROP_PERCENT
+    // Exact overflow-free equivalent of: current * 100 <= previous * keep
+    // Since previous = 100 * q + r (0 <= r < 100), floor(previous * keep / 100)
+    // equals q * keep + floor(r * keep / 100).
+    let q: i64 = previous / 100
+    let r: i64 = previous % 100
+    let threshold: i64 = q * keep + (r * keep) / 100
+    current <= threshold
+}
+
+pub fn tr_pacer_congest(clock: PacerClock, cap: u64, now: u64) -> PacerAdjustResult {
+    let next_clock: PacerClock = PacerClock {
+        last_congestion_ns: now,
+        last_adjust_ns: clock.last_adjust_ns,
+        next_allowed_ns: clock.next_allowed_ns,
+    }
+    if cap != 0 && (now < clock.last_adjust_ns || now - clock.last_adjust_ns < TR_PACER_COOLDOWN_NS) {
+        return PacerAdjustResult {
+            clock: next_clock,
+            cap: cap,
+        }
+    }
+    let adjusted_clock: PacerClock = PacerClock {
+        last_congestion_ns: now,
+        last_adjust_ns: now,
+        next_allowed_ns: clock.next_allowed_ns,
+    }
+    if cap == 0 {
+        return PacerAdjustResult {
+            clock: adjusted_clock,
+            cap: TR_PACER_INITIAL_BYTES_PER_SEC,
+        }
+    }
+    let half: u64 = cap / 2
+    let next_cap: u64 = if half < TR_PACER_MIN_BYTES_PER_SEC {
+        TR_PACER_MIN_BYTES_PER_SEC
+    } else {
+        half
+    }
+    PacerAdjustResult {
+        clock: adjusted_clock,
+        cap: next_cap,
+    }
+}
+
+pub fn tr_pacer_recover(clock: PacerClock, cap: u64, now: u64) -> PacerAdjustResult {
+    if clock.last_congestion_ns > std.u64.MAX - TR_PACER_RECOVERY_DELAY_NS {
+        return PacerAdjustResult {
+            clock: clock,
+            cap: cap,
+        }
+    }
+    let start: u64 = clock.last_congestion_ns + TR_PACER_RECOVERY_DELAY_NS
+    if now < start {
+        return PacerAdjustResult {
+            clock: clock,
+            cap: cap,
+        }
+    }
+
+    let initial_base: u64 = start - TR_PACER_RECOVERY_STEP_NS
+    let base: u64 = if clock.last_adjust_ns > initial_base {
+        clock.last_adjust_ns
+    } else {
+        initial_base
+    }
+    if now < base {
+        return PacerAdjustResult {
+            clock: clock,
+            cap: cap,
+        }
+    }
+
+    let steps: u64 = (now - base) / TR_PACER_RECOVERY_STEP_NS
+    if steps == 0 {
+        return PacerAdjustResult {
+            clock: clock,
+            cap: cap,
+        }
+    }
+
+    if cap == 0 {
+        return PacerAdjustResult {
+            clock: PacerClock {
+                last_congestion_ns: clock.last_congestion_ns,
+                last_adjust_ns: base + steps * TR_PACER_RECOVERY_STEP_NS,
+                next_allowed_ns: clock.next_allowed_ns,
+            },
+            cap: 0,
+        }
+    }
+
+    let stepped_cap: u64 = loop (i: u64 = 0, cur: u64 = cap) {
+        if i >= steps {
+            break cur
+        }
+        if cur >= TR_PACER_MAX_BYTES_PER_SEC {
+            break 0
+        }
+        let next_cur: u64 = cur + cur / 2
+        if next_cur >= TR_PACER_MAX_BYTES_PER_SEC {
+            break 0
+        }
+        continue(i + 1, next_cur)
+    }
+    if stepped_cap == 0 {
+        return PacerAdjustResult {
+            clock: clock,
+            cap: 0,
+        }
+    }
+
+    PacerAdjustResult {
+        clock: PacerClock {
+            last_congestion_ns: clock.last_congestion_ns,
+            last_adjust_ns: base + steps * TR_PACER_RECOVERY_STEP_NS,
+            next_allowed_ns: clock.next_allowed_ns,
+        },
+        cap: stepped_cap,
+    }
+}
+
+// Caller holds the transfer lock. Zero cap means unlimited.
+pub fn tr_pacer_reserve(clock: PacerClock, cap: u64, now: u64, bytes: u64) -> PacerReserveResult {
+    if bytes == 0 || cap == 0 {
+        return PacerReserveResult {
+            clock: clock,
+            cap: cap,
+            wait_until_ns: 0,
+        }
+    }
+
+    let rec: PacerAdjustResult = tr_pacer_recover(clock, cap, now)
+    if rec.cap == 0 {
+        return PacerReserveResult {
+            clock: PacerClock {
+                last_congestion_ns: rec.clock.last_congestion_ns,
+                last_adjust_ns: rec.clock.last_adjust_ns,
+                next_allowed_ns: 0,
+            },
+            cap: 0,
+            wait_until_ns: 0,
+        }
+    }
+
+    let slot: u64 = if bytes > std.u64.MAX / NS_PER_SEC {
+        TR_PACER_MAX_WAIT_NS
+    } else {
+        (bytes * NS_PER_SEC) / rec.cap
+    }
+    let floor_ns: u64 = if now > TR_PACER_MAX_BURST_NS {
+        now - TR_PACER_MAX_BURST_NS
+    } else {
+        0
+    }
+    let base: u64 = if rec.clock.next_allowed_ns > floor_ns {
+        rec.clock.next_allowed_ns
+    } else {
+        floor_ns
+    }
+    let next_allowed: u64 = if base > std.u64.MAX - slot {
+        std.u64.MAX
+    } else {
+        base + slot
+    }
+    let wait_until: u64 = if next_allowed > now {
+        next_allowed
+    } else {
+        0
+    }
+
+    PacerReserveResult {
+        clock: PacerClock {
+            last_congestion_ns: rec.clock.last_congestion_ns,
+            last_adjust_ns: rec.clock.last_adjust_ns,
+            next_allowed_ns: next_allowed,
+        },
+        cap: rec.cap,
+        wait_until_ns: wait_until,
+    }
+}

@@ -1,0 +1,8 @@
+dist/
+bin/
+.blood/
+*.tar.gz
+*.dmg
+.DS_Store
+*.log
+.cache/

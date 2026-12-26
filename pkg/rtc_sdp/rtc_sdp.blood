@@ -1,0 +1,1613 @@
+// Port of tailrtc/src/sdp.c and tailrtc/src/sdp_answer.c to Blood v0.0.23.
+// SDP Offer parser and RFC 4566 / RFC 8843 SDP Answer builder.
+
+pub const MAX_CANDIDATES: u64 = 16
+pub const MAX_MSECTIONS: u64 = 8
+pub const SCTP_MAX_MSG_SIZE: u32 = 262144
+pub const SCTP_DEFAULT_MAX_MSG_SIZE: u32 = 65536
+pub const SDP_SCTP_DEFAULT_PORT: u16 = 5000
+pub const PLAYOUT_DELAY_URI: str = "http://www.webrtc.org/experiments/rtp-hdrext/playout-delay"
+pub const TWCC_URI: str = "http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01"
+
+@derive(Copy)
+pub enum SdpError {
+    InvalidInput,
+    ControlChar,
+    InvalidCredentials,
+    MissingVideo,
+    MissingCredentials,
+    MissingFingerprint,
+    NoSupportedCodec,
+    InvalidParams,
+    NoHostIp,
+}
+
+@derive(Copy)
+pub enum VideoCodec {
+    H264,
+    H265,
+}
+
+@derive(Copy)
+pub enum SdpSetup {
+    Actpass,
+    Active,
+    Passive,
+}
+
+@derive(Copy)
+pub enum SdpDir {
+    SendRecv,
+    RecvOnly,
+    SendOnly,
+    Inactive,
+}
+
+pub struct SdpCandidate {
+    pub ip: str,
+    pub port: u16,
+}
+
+pub struct SdpMsection {
+    pub kind: str,
+    pub proto: str,
+    pub first_fmt: str,
+    pub mid: str,
+    pub port: u16,
+    pub bundle_only: bool,
+    pub direction: SdpDir,
+}
+
+pub struct SdpOffer {
+    pub remote_ufrag: str,
+    pub remote_pwd: str,
+    pub remote_fingerprint: str,
+    pub remote_setup: SdpSetup,
+
+    pub has_video: bool,
+    pub video_mid: str,
+    pub video_codec: VideoCodec,
+    pub video_pt: u8,
+    pub h264_pt: u8,
+    pub rtx_pt: u8,
+    pub h264_profile_level_id: str,
+    pub h264_packetization_mode: i32,
+    pub h265_profile_id: i32,
+    pub video_fmtp: str,
+
+    pub rtcp_mux: bool,
+    pub fb_nack: bool,
+    pub fb_nack_pli: bool,
+    pub fb_ccm_fir: bool,
+    pub fb_transport_cc: bool,
+    pub playout_delay_ext_id: u8,
+    pub twcc_ext_id: u8,
+
+    pub has_audio: bool,
+    pub audio_mid: str,
+    pub audio_pt: u8,
+    pub audio_stereo: bool,
+    pub audio_fmtp: str,
+
+    pub has_application: bool,
+    pub app_mid: str,
+    pub sctp_port: u16,
+    pub max_message_size: u32,
+
+    pub video_mline_idx: i32,
+    pub audio_mline_idx: i32,
+    pub app_mline_idx: i32,
+
+    pub msections: Vec<SdpMsection>,
+    pub bundle_mids: Vec<str>,
+    pub candidates: Vec<SdpCandidate>,
+}
+
+pub struct SdpAnswerParams {
+    pub offer: SdpOffer,
+    pub local_ufrag: str,
+    pub local_pwd: str,
+    pub local_fingerprint: str,
+    pub local_is_dtls_server: bool,
+    pub video_ssrc: u32,
+    pub rtx_ssrc: u32,
+    pub audio_ssrc: u32,
+    pub accept_audio: bool,
+    pub accept_application: bool,
+    pub sdp_version: u32,
+    pub local_port: u16,
+    pub host_ips: Vec<str>,
+}
+
+struct PtEntry {
+    is_h264: bool,
+    is_h265: bool,
+    is_rtx: bool,
+    pt: u8,
+    rtx_apt: i32,
+    packetization_mode: i32,
+    h265_profile_id: i32,
+    h265_level_id: i32,
+    h265_max_recv_level_id: i32,
+    profile_level_id: str,
+    raw_fmtp: str,
+    fb_nack: bool,
+    fb_nack_pli: bool,
+    fb_ccm_fir: bool,
+    fb_transport_cc: bool,
+}
+
+fn new_pt_entry() -> PtEntry {
+    PtEntry {
+        is_h264: false,
+        is_h265: false,
+        is_rtx: false,
+        pt: 0,
+        rtx_apt: -1,
+        packetization_mode: 0,
+        h265_profile_id: 0,
+        h265_level_id: 0,
+        h265_max_recv_level_id: 0,
+        profile_level_id: "",
+        raw_fmtp: "",
+        fb_nack: false,
+        fb_nack_pli: false,
+        fb_ccm_fir: false,
+        fb_transport_cc: false,
+    }
+}
+
+fn new_empty_offer() -> SdpOffer {
+    SdpOffer {
+        remote_ufrag: "",
+        remote_pwd: "",
+        remote_fingerprint: "",
+        remote_setup: SdpSetup.Actpass,
+        has_video: false,
+        video_mid: "",
+        video_codec: VideoCodec.H264,
+        video_pt: 0,
+        h264_pt: 0,
+        rtx_pt: 0,
+        h264_profile_level_id: "",
+        h264_packetization_mode: 0,
+        h265_profile_id: 0,
+        video_fmtp: "",
+        rtcp_mux: false,
+        fb_nack: false,
+        fb_nack_pli: false,
+        fb_ccm_fir: false,
+        fb_transport_cc: false,
+        playout_delay_ext_id: 0,
+        twcc_ext_id: 0,
+        has_audio: false,
+        audio_mid: "",
+        audio_pt: 0,
+        audio_stereo: false,
+        audio_fmtp: "",
+        has_application: false,
+        app_mid: "",
+        sctp_port: 0,
+        max_message_size: 0,
+        video_mline_idx: -1,
+        audio_mline_idx: -1,
+        app_mline_idx: -1,
+        msections: Vec.new(),
+        bundle_mids: Vec.new(),
+        candidates: Vec.new(),
+    }
+}
+
+// ASCII case helpers
+
+fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65 && b <= 90 {
+        b + 32
+    } else {
+        b
+    }
+}
+
+fn ascii_upper_byte(b: u8) -> u8 {
+    if b >= 97 && b <= 122 {
+        b - 32
+    } else {
+        b
+    }
+}
+
+fn str_eq_ci(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < a.len() {
+        if ascii_lower_byte(a.byte(i)) != ascii_lower_byte(b.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn str_starts_with_ci(s: str, prefix: str) -> bool {
+    if s.len() < prefix.len() {
+        return false
+    }
+    let i: u64 = 0
+    while i < prefix.len() {
+        if ascii_lower_byte(s.byte(i)) != ascii_lower_byte(prefix.byte(i)) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+fn slice_bytes(s: str, start: u64, end: u64) -> str {
+    let n = s.len()
+    let clamped_end = if end > n { n } else { end }
+    if start >= clamped_end {
+        return ""
+    }
+    if start == 0 && clamped_end == n {
+        return s.clone()
+    }
+    if s.is_char_boundary(start) && s.is_char_boundary(clamped_end) {
+        return s[start..clamped_end].clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(clamped_end - start)
+    let i: u64 = start
+    while i < clamped_end {
+        out.push_byte(s.byte(i))
+        i = i + 1
+    }
+    out.into_str_lossy()
+}
+
+fn fold_ascii_case(s: str, to_upper: bool) -> str {
+    let n = s.len()
+    let i: u64 = 0
+    let needs_change = false
+    while i < n {
+        let c = s.byte(i)
+        let folded = if to_upper { ascii_upper_byte(c) } else { ascii_lower_byte(c) }
+        if folded != c {
+            needs_change = true
+            break
+        }
+        i = i + 1
+    }
+    if !needs_change {
+        return s.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(n)
+    let j: u64 = 0
+    while j < n {
+        let c = s.byte(j)
+        out.push_byte(if to_upper { ascii_upper_byte(c) } else { ascii_lower_byte(c) })
+        j = j + 1
+    }
+    out.into_str_lossy()
+}
+
+fn to_lower_ascii(s: str) -> str {
+    fold_ascii_case(s, false)
+}
+
+fn to_upper_ascii(s: str) -> str {
+    fold_ascii_case(s, true)
+}
+
+fn has_control_char(line: str) -> bool {
+    let n = line.len()
+    let i: u64 = 0
+    while i < n {
+        let c = line.byte(i)
+        if (c < 0x20 && c != 0x09) || c == 0x7F {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn strip_trailing_ws(line: str) -> str {
+    let n = line.len()
+    let end: u64 = n
+    while end > 0 {
+        let c = line.byte(end - 1)
+        if c == 0x20 || c == 0x09 {
+            end = end - 1
+        } else {
+            break
+        }
+    }
+    if end == n {
+        line.clone()
+    } else {
+        slice_bytes(line, 0, end)
+    }
+}
+
+fn trim_ws_ascii(s: str) -> str {
+    let start: u64 = 0
+    let end: u64 = s.len()
+    while start < end && (s.byte(start) == 0x20 || s.byte(start) == 0x09 || s.byte(start) == 0x0D || s.byte(start) == 0x0A) {
+        start = start + 1
+    }
+    while end > start && (s.byte(end - 1) == 0x20 || s.byte(end - 1) == 0x09 || s.byte(end - 1) == 0x0D || s.byte(end - 1) == 0x0A) {
+        end = end - 1
+    }
+    slice_bytes(s, start, end)
+}
+
+fn split_sdp_lines(sdp: str) -> Vec<str> {
+    let lines: Vec<str> = Vec.new()
+    let n = sdp.len()
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        if sdp.byte(i) == 0x0A {
+            let end = i
+            if end > start && sdp.byte(end - 1) == 0x0D {
+                end = end - 1
+            }
+            lines.push(slice_bytes(sdp, start, end))
+            start = i + 1
+        }
+        i = i + 1
+    }
+    if start < n {
+        lines.push(slice_bytes(sdp, start, n))
+    }
+    lines
+}
+
+fn split_ws_tokens(s: str) -> Vec<str> {
+    let tokens: Vec<str> = Vec.new()
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (s.byte(i) == 0x20 || s.byte(i) == 0x09) {
+            i = i + 1
+        }
+        if i >= n {
+            break
+        }
+        let start = i
+        while i < n && s.byte(i) != 0x20 && s.byte(i) != 0x09 {
+            i = i + 1
+        }
+        tokens.push(slice_bytes(s, start, i))
+    }
+    tokens
+}
+
+fn find_char(s: str, ch: u8) -> Option<u64> {
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        if s.byte(i) == ch {
+            return .Some(i)
+        }
+        i = i + 1
+    }
+    .None
+}
+
+// Numeric & IP validation helpers
+
+fn parse_u64_strict(s: str) -> Option<u64> {
+    let t = trim_ws_ascii(s)
+    let n = t.len()
+    if n == 0 {
+        return .None
+    }
+    let val: u64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = t.byte(i)
+        if c < 0x30 || c > 0x39 {
+            return .None
+        }
+        let digit = (c - 0x30).to_u64()
+        if val > (18446744073709551615 - digit) / 10 {
+            return .None
+        }
+        val = val * 10 + digit
+        i = i + 1
+    }
+    .Some(val)
+}
+
+fn parse_bounded_u64(s: str, min_val: u64, max_val: u64) -> Option<u64> {
+    match parse_u64_strict(s) {
+        .Some(v) => {
+            if v >= min_val && v <= max_val {
+                .Some(v)
+            } else {
+                .None
+            }
+        }
+        .None => .None,
+    }
+}
+
+fn parse_positive_u8(s: str) -> i32 {
+    let t = trim_ws_ascii(s)
+    let n = t.len()
+    if n == 0 {
+        return 0
+    }
+    let val: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = t.byte(i)
+        if c < 0x30 || c > 0x39 {
+            return 0
+        }
+        val = val * 10 + (c - 0x30).to_u32()
+        if val > 255 {
+            return 0
+        }
+        i = i + 1
+    }
+    val.to_i32()
+}
+
+fn hex_nibble(c: u8) -> Option<u32> {
+    if c >= 0x30 && c <= 0x39 {
+        .Some((c - 0x30).to_u32())
+    } else if c >= 0x61 && c <= 0x66 {
+        .Some((c - 0x61 + 10).to_u32())
+    } else if c >= 0x41 && c <= 0x46 {
+        .Some((c - 0x41 + 10).to_u32())
+    } else {
+        .None
+    }
+}
+
+fn parse_hex_byte(s: str, offset: u64) -> u32 {
+    if offset + 2 > s.len() {
+        return 0
+    }
+    match hex_nibble(s.byte(offset)) {
+        .Some(hi) => {
+            match hex_nibble(s.byte(offset + 1)) {
+                .Some(lo) => (hi << 4) | lo,
+                .None => 0,
+            }
+        }
+        .None => 0,
+    }
+}
+
+fn is_valid_ipv4(s: str) -> bool {
+    let n = s.len()
+    if n == 0 || n > 15 {
+        return false
+    }
+    let parts: u32 = 0
+    let i: u64 = 0
+    while i < n {
+        if parts >= 4 {
+            return false
+        }
+        let num: u32 = 0
+        let digits: u32 = 0
+        while i < n && s.byte(i) != 0x2E {
+            let c = s.byte(i)
+            if c < 0x30 || c > 0x39 {
+                return false
+            }
+            if digits == 1 && num == 0 {
+                return false
+            }
+            num = num * 10 + (c - 0x30).to_u32()
+            digits = digits + 1
+            if digits > 3 || num > 255 {
+                return false
+            }
+            i = i + 1
+        }
+        if digits == 0 {
+            return false
+        }
+        parts = parts + 1
+        if i < n && s.byte(i) == 0x2E {
+            i = i + 1
+            if i == n {
+                return false
+            }
+        }
+    }
+    parts == 4
+}
+
+fn is_valid_ipv6(s: str) -> bool {
+    let n = s.len()
+    if n < 2 || n > 45 {
+        return false
+    }
+    let has_colon = false
+    let double_colon = false
+    let groups: u32 = 0
+    let i: u64 = 0
+
+    if s.byte(0) == 0x3A {
+        if n < 2 || s.byte(1) != 0x3A {
+            return false
+        }
+        has_colon = true
+        double_colon = true
+        i = 2
+        if i == n {
+            return true
+        }
+    }
+
+    while i < n {
+        let start = i
+        let hex_len: u32 = 0
+        while i < n && s.byte(i) != 0x3A {
+            let c = s.byte(i)
+            if c == 0x2E {
+                // Embedded IPv4 tail
+                let tail = slice_bytes(s, start, n)
+                if !is_valid_ipv4(tail) {
+                    return false
+                }
+                groups = groups + 2
+                i = n
+                hex_len = 0
+                break
+            }
+            match hex_nibble(c) {
+                .Some(_) => {
+                    hex_len = hex_len + 1
+                    if hex_len > 4 {
+                        return false
+                    }
+                }
+                .None => {
+                    return false
+                }
+            }
+            i = i + 1
+        }
+        if hex_len > 0 {
+            groups = groups + 1
+        }
+        if i < n && s.byte(i) == 0x3A {
+            has_colon = true
+            i = i + 1
+            if i < n && s.byte(i) == 0x3A {
+                if double_colon {
+                    return false
+                }
+                double_colon = true
+                i = i + 1
+                if i == n {
+                    break
+                }
+            } else if i == n {
+                return false
+            }
+        }
+    }
+
+    if !has_colon {
+        return false
+    }
+    if double_colon {
+        groups < 8
+    } else {
+        groups == 8
+    }
+}
+
+fn is_valid_ip(s: str) -> bool {
+    is_valid_ipv4(s) || is_valid_ipv6(s)
+}
+
+// Codec scoring helpers
+
+fn score_h264_entry(e: PtEntry) -> i32 {
+    let score: i32 = 0
+    if e.packetization_mode == 1 {
+        score = score + 1000
+    }
+    if str_starts_with_ci(e.profile_level_id, "6400") || str_starts_with_ci(e.profile_level_id, "640c") {
+        score = score + 500
+    } else if str_starts_with_ci(e.profile_level_id, "4d00") || str_starts_with_ci(e.profile_level_id, "4d40") {
+        score = score + 300
+    } else if str_starts_with_ci(e.profile_level_id, "42e0") {
+        score = score + 200
+    } else if e.profile_level_id.len() > 0 {
+        score = score + 100
+    }
+    if e.profile_level_id.len() == 6 {
+        let level = parse_hex_byte(e.profile_level_id, 4)
+        score = score + (level & 0xFF).to_i32()
+    }
+    score
+}
+
+fn score_h265_entry(e: PtEntry, prefer_main10: bool) -> i32 {
+    let score: i32 = 100
+    if prefer_main10 {
+        if e.h265_profile_id == 2 {
+            score = score + 500
+        } else if e.h265_profile_id == 1 {
+            score = score + 200
+        } else if e.h265_profile_id == 0 {
+            score = score + 100
+        }
+    } else {
+        if e.h265_profile_id == 1 {
+            score = score + 500
+        } else if e.h265_profile_id == 0 {
+            score = score + 200
+        }
+    }
+    let level = if e.h265_max_recv_level_id > 0 {
+        e.h265_max_recv_level_id
+    } else {
+        e.h265_level_id
+    }
+    if level > 0 {
+        score = score + level
+    }
+    score
+}
+
+fn parse_fmtp_params(params: str, mut entry: PtEntry) {
+    entry.raw_fmtp = params.clone()
+    let parts = params.split(";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let tok = trim_ws_ascii(parts[i])
+        if tok.len() > 0 {
+            if tok.len() > 19 && str_starts_with_ci(tok, "packetization-mode=") {
+                let val = slice_bytes(tok, 19, tok.len())
+                match parse_bounded_u64(val, 0, 2) {
+                    .Some(pm) => { entry.packetization_mode = pm.to_i32() }
+                    .None => {}
+                }
+            } else if tok.len() > 17 && str_starts_with_ci(tok, "profile-level-id=") {
+                let val = trim_ws_ascii(slice_bytes(tok, 17, tok.len()))
+                entry.profile_level_id = to_lower_ascii(val)
+            } else if tok.len() > 4 && str_starts_with_ci(tok, "apt=") {
+                let val = slice_bytes(tok, 4, tok.len())
+                match parse_bounded_u64(val, 0, 127) {
+                    .Some(apt) => { entry.rtx_apt = apt.to_i32() }
+                    .None => {}
+                }
+            } else if tok.len() > 11 && str_starts_with_ci(tok, "profile-id=") {
+                let val = slice_bytes(tok, 11, tok.len())
+                match parse_bounded_u64(val, 0, 31) {
+                    .Some(pid) => { entry.h265_profile_id = pid.to_i32() }
+                    .None => {}
+                }
+            } else if tok.len() > 9 && str_starts_with_ci(tok, "level-id=") {
+                let val = slice_bytes(tok, 9, tok.len())
+                let lvl = parse_positive_u8(val)
+                if lvl > 0 {
+                    entry.h265_level_id = lvl
+                }
+            } else if tok.len() > 18 && str_starts_with_ci(tok, "max-recv-level-id=") {
+                let val = slice_bytes(tok, 18, tok.len())
+                let lvl = parse_positive_u8(val)
+                if lvl > 0 {
+                    entry.h265_max_recv_level_id = lvl
+                }
+            }
+        }
+        i = i + 1
+    }
+}
+
+fn parse_rtcp_fb(fb: str, mut entry: PtEntry) {
+    let t = trim_ws_ascii(fb)
+    if str_eq_ci(t, "nack") {
+        entry.fb_nack = true
+    } else if str_eq_ci(t, "nack pli") {
+        entry.fb_nack_pli = true
+    } else if str_eq_ci(t, "ccm fir") {
+        entry.fb_ccm_fir = true
+    } else if str_eq_ci(t, "transport-cc") {
+        entry.fb_transport_cc = true
+    }
+}
+
+fn parse_direction_attr(line: str) -> Option<SdpDir> {
+    if line == "a=sendrecv" {
+        .Some(SdpDir.SendRecv)
+    } else if line == "a=recvonly" {
+        .Some(SdpDir.RecvOnly)
+    } else if line == "a=sendonly" {
+        .Some(SdpDir.SendOnly)
+    } else if line == "a=inactive" {
+        .Some(SdpDir.Inactive)
+    } else {
+        .None
+    }
+}
+
+fn mid_in_bundle(mid: str, bundle_mids: Vec<str>) -> bool {
+    if mid.len() == 0 {
+        return false
+    }
+    let i: u64 = 0
+    while i < bundle_mids.len() {
+        if mid == bundle_mids[i] {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+fn parse_candidate_into(val: str, mut candidates: Vec<SdpCandidate>) {
+    if candidates.len() >= MAX_CANDIDATES {
+        return
+    }
+    let toks = split_ws_tokens(val)
+    if toks.len() < 8 {
+        return
+    }
+    // foundation(0) component(1) transport(2) priority(3) ip(4) port(5) typ(6) cand_type(7)
+    let component = match parse_u64_strict(toks[1]) {
+        .Some(v) => v,
+        .None => { return }
+    }
+    if component != 1 || !str_eq_ci(toks[2], "udp") {
+        return
+    }
+    let port = match parse_bounded_u64(toks[5], 1, 65535) {
+        .Some(v) => v.to_u16(),
+        .None => { return }
+    }
+    let ip = toks[4].clone()
+    if !is_valid_ip(ip) {
+        return
+    }
+    let i: u64 = 0
+    while i < candidates.len() {
+        if candidates[i].port == port && candidates[i].ip == ip {
+            return
+        }
+        i = i + 1
+    }
+    candidates.push(SdpCandidate { ip: ip, port: port })
+}
+
+fn parse_extmap_id(tok: str) -> Option<u8> {
+    let id_part = match find_char(tok, 0x2F) {
+        .Some(slash) => slice_bytes(tok, 0, slash),
+        .None => tok.clone(),
+    }
+    match parse_bounded_u64(id_part, 1, 14) {
+        .Some(v) => .Some(v.to_u8()),
+        .None => .None,
+    }
+}
+
+fn parse_mline(line: str) -> Option<(str, u16, str, str)> {
+    let rest = slice_bytes(line, 2, line.len())
+    let toks = split_ws_tokens(rest)
+    if toks.len() < 4 {
+        return .None
+    }
+    let port_u64 = match parse_u64_strict(toks[1]) {
+        .Some(v) => v,
+        .None => { return .None }
+    }
+    let port: u16 = if port_u64 > 65535 { 65535 } else { port_u64.to_u16() }
+    .Some((toks[0].clone(), port, toks[2].clone(), toks[3].clone()))
+}
+
+fn opus_offers_stereo(fmtp: str) -> bool {
+    let parts = fmtp.split(";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let tok = trim_ws_ascii(parts[i])
+        if str_eq_ci(tok, "stereo=1") || str_eq_ci(tok, "sprop-stereo=1") {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
+pub fn parse_offer_ex(sdp: str, preferred_codec: str) -> SdpOffer fails { SdpError } {
+    if sdp.len() == 0 {
+        fail SdpError.InvalidInput
+    }
+
+    let raw_lines = split_sdp_lines(sdp)
+    let lines: Vec<str> = Vec.new()
+    let li: u64 = 0
+    while li < raw_lines.len() {
+        let raw = raw_lines[li]
+        if has_control_char(raw) {
+            fail SdpError.ControlChar
+        }
+        lines.push(strip_trailing_ws(raw))
+        li = li + 1
+    }
+
+    let offer = new_empty_offer()
+
+    // Pass 1: collect BUNDLE group mids, session default direction, and m-section metadata
+    let session_dir = SdpDir.SendRecv
+    let cur_ms_idx: i32 = -1
+    let i: u64 = 0
+    while i < lines.len() {
+        let line = lines[i]
+        if line.starts_with("m=") {
+            if offer.msections.len() < MAX_MSECTIONS {
+                match parse_mline(line) {
+                    .Some(parsed) => {
+                        let (kind, port, proto, first_fmt) = parsed
+                        cur_ms_idx = offer.msections.len().to_i32()
+                        offer.msections.push(SdpMsection {
+                            kind: kind,
+                            proto: proto,
+                            first_fmt: first_fmt,
+                            mid: "",
+                            port: port,
+                            bundle_only: false,
+                            direction: session_dir,
+                        })
+                    }
+                    .None => {
+                        cur_ms_idx = -1
+                    }
+                }
+            } else {
+                cur_ms_idx = -1
+            }
+        } else if cur_ms_idx < 0 {
+            if line.starts_with("a=group:BUNDLE ") {
+                let toks = split_ws_tokens(slice_bytes(line, 15, line.len()))
+                let ti: u64 = 0
+                while ti < toks.len() && offer.bundle_mids.len() < MAX_MSECTIONS {
+                    offer.bundle_mids.push(toks[ti].clone())
+                    ti = ti + 1
+                }
+            } else {
+                match parse_direction_attr(line) {
+                    .Some(d) => { session_dir = d }
+                    .None => {}
+                }
+            }
+        } else {
+            let idx = cur_ms_idx.to_u64()
+            if line.starts_with("a=mid:") {
+                offer.msections[idx].mid = slice_bytes(line, 6, line.len())
+            } else if line == "a=bundle-only" {
+                offer.msections[idx].bundle_only = true
+            } else {
+                match parse_direction_attr(line) {
+                    .Some(d) => { offer.msections[idx].direction = d }
+                    .None => {}
+                }
+            }
+        }
+        i = i + 1
+    }
+
+    // Select active m-sections (RFC 8843 §7.2)
+    let mi: u64 = 0
+    while mi < offer.msections.len() {
+        let ms = offer.msections[mi]
+        let is_active = ms.port > 0 || (ms.bundle_only && mid_in_bundle(ms.mid, offer.bundle_mids))
+        if is_active {
+            if ms.kind == "video" && offer.video_mline_idx < 0 {
+                offer.video_mline_idx = mi.to_i32()
+                offer.has_video = true
+                offer.video_mid = ms.mid.clone()
+            } else if ms.kind == "audio" && offer.audio_mline_idx < 0 {
+                offer.audio_mline_idx = mi.to_i32()
+                offer.audio_mid = ms.mid.clone()
+            } else if ms.kind == "application" && offer.app_mline_idx < 0 &&
+                      str_eq_ci(ms.proto, "UDP/DTLS/SCTP") &&
+                      str_eq_ci(ms.first_fmt, "webrtc-datachannel") {
+                offer.app_mline_idx = mi.to_i32()
+                offer.has_application = true
+                offer.sctp_port = SDP_SCTP_DEFAULT_PORT
+                offer.max_message_size = SCTP_DEFAULT_MAX_MSG_SIZE
+                offer.app_mid = ms.mid.clone()
+            }
+        }
+        mi = mi + 1
+    }
+
+    // Initialize payload type tables (0..127)
+    let pt_table: Vec<PtEntry> = Vec.new()
+    let audio_fmtp_table: Vec<str> = Vec.new()
+    let pi: u64 = 0
+    while pi < 128 {
+        pt_table.push(new_pt_entry())
+        audio_fmtp_table.push("")
+        pi = pi + 1
+    }
+    let wildcard_fb = new_pt_entry()
+    let audio_opus_pt: i32 = -1
+
+    // Pass 2: parse session/transport attributes and selected m-section attributes
+    let m_cursor: u64 = 0
+    cur_ms_idx = -1
+    let in_video = false
+    let in_audio = false
+    let in_app = false
+
+    let j: u64 = 0
+    while j < lines.len() {
+        let line = lines[j]
+        if line.starts_with("m=") {
+            if m_cursor < offer.msections.len() {
+                match parse_mline(line) {
+                    .Some(_) => {
+                        cur_ms_idx = m_cursor.to_i32()
+                        m_cursor = m_cursor + 1
+                        in_video = cur_ms_idx == offer.video_mline_idx
+                        in_audio = cur_ms_idx == offer.audio_mline_idx
+                        in_app = cur_ms_idx == offer.app_mline_idx
+                    }
+                    .None => {
+                        cur_ms_idx = -1
+                        in_video = false
+                        in_audio = false
+                        in_app = false
+                    }
+                }
+            } else {
+                cur_ms_idx = -1
+                in_video = false
+                in_audio = false
+                in_app = false
+            }
+        } else if line.starts_with("a=ice-ufrag:") {
+            if offer.remote_ufrag.len() == 0 || in_video {
+                let val = slice_bytes(line, 12, line.len())
+                if val.len() == 0 || val.len() > 256 {
+                    fail SdpError.InvalidCredentials
+                }
+                offer.remote_ufrag = val
+            }
+        } else if line.starts_with("a=ice-pwd:") {
+            if offer.remote_pwd.len() == 0 || in_video {
+                let val = slice_bytes(line, 10, line.len())
+                if val.len() == 0 || val.len() > 256 {
+                    fail SdpError.InvalidCredentials
+                }
+                offer.remote_pwd = val
+            }
+        } else if str_starts_with_ci(line, "a=fingerprint:sha-256 ") {
+            if offer.remote_fingerprint.len() == 0 || in_video {
+                let val = slice_bytes(line, 22, line.len())
+                offer.remote_fingerprint = to_upper_ascii(val)
+            }
+        } else if line.starts_with("a=setup:") {
+            if cur_ms_idx < 0 || in_video {
+                let val = slice_bytes(line, 8, line.len())
+                if str_eq_ci(val, "active") {
+                    offer.remote_setup = SdpSetup.Active
+                } else if str_eq_ci(val, "passive") {
+                    offer.remote_setup = SdpSetup.Passive
+                } else {
+                    offer.remote_setup = SdpSetup.Actpass
+                }
+            }
+        } else if line.starts_with("a=candidate:") {
+            parse_candidate_into(slice_bytes(line, 12, line.len()), mut offer.candidates)
+        } else if in_audio {
+            if line.starts_with("a=rtpmap:") {
+                let toks = split_ws_tokens(slice_bytes(line, 9, line.len()))
+                if toks.len() >= 2 {
+                    match parse_bounded_u64(toks[0], 0, 127) {
+                        .Some(pt) => {
+                            if str_eq_ci(toks[1], "opus/48000/2") && audio_opus_pt < 0 {
+                                audio_opus_pt = pt.to_i32()
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            } else if line.starts_with("a=fmtp:") {
+                let rest = slice_bytes(line, 7, line.len())
+                match find_char(rest, 0x20) {
+                    .Some(sp) => {
+                        let pt_str = slice_bytes(rest, 0, sp)
+                        let params = slice_bytes(rest, sp + 1, rest.len())
+                        match parse_bounded_u64(pt_str, 0, 127) {
+                            .Some(pt) => {
+                                audio_fmtp_table[pt] = params
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        } else if in_app {
+            if line.starts_with("a=sctp-port:") {
+                let val = slice_bytes(line, 12, line.len())
+                match parse_bounded_u64(val, 1, 65535) {
+                    .Some(sport) => {
+                        offer.sctp_port = sport.to_u16()
+                    }
+                    .None => {}
+                }
+            } else if line.starts_with("a=max-message-size:") {
+                let val = slice_bytes(line, 19, line.len())
+                match parse_u64_strict(val) {
+                    .Some(mms) => {
+                        if mms == 0 || mms > SCTP_MAX_MSG_SIZE.to_u64() {
+                            offer.max_message_size = SCTP_MAX_MSG_SIZE
+                        } else {
+                            offer.max_message_size = mms.to_u32()
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        } else if in_video {
+            if line == "a=rtcp-mux" {
+                offer.rtcp_mux = true
+            } else if line.starts_with("a=extmap:") {
+                let toks = split_ws_tokens(slice_bytes(line, 9, line.len()))
+                if toks.len() >= 2 {
+                    match parse_extmap_id(toks[0]) {
+                        .Some(ext_id) => {
+                            if toks[1] == PLAYOUT_DELAY_URI {
+                                offer.playout_delay_ext_id = ext_id
+                            } else if toks[1] == TWCC_URI {
+                                offer.twcc_ext_id = ext_id
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            } else if line.starts_with("a=rtpmap:") {
+                let toks = split_ws_tokens(slice_bytes(line, 9, line.len()))
+                if toks.len() >= 2 {
+                    match parse_bounded_u64(toks[0], 0, 127) {
+                        .Some(pt) => {
+                            if str_eq_ci(toks[1], "H264/90000") {
+                                pt_table[pt].is_h264 = true
+                                pt_table[pt].pt = pt.to_u8()
+                            } else if str_eq_ci(toks[1], "H265/90000") || str_eq_ci(toks[1], "HEVC/90000") {
+                                pt_table[pt].is_h265 = true
+                                pt_table[pt].pt = pt.to_u8()
+                            } else if str_eq_ci(toks[1], "rtx/90000") {
+                                pt_table[pt].is_rtx = true
+                                pt_table[pt].pt = pt.to_u8()
+                            }
+                        }
+                        .None => {}
+                    }
+                }
+            } else if line.starts_with("a=fmtp:") {
+                let rest = slice_bytes(line, 7, line.len())
+                match find_char(rest, 0x20) {
+                    .Some(sp) => {
+                        let pt_str = slice_bytes(rest, 0, sp)
+                        let params = slice_bytes(rest, sp + 1, rest.len())
+                        match parse_bounded_u64(pt_str, 0, 127) {
+                            .Some(pt) => {
+                                pt_table[pt].pt = pt.to_u8()
+                                parse_fmtp_params(params, mut pt_table[pt])
+                            }
+                            .None => {}
+                        }
+                    }
+                    .None => {}
+                }
+            } else if line.starts_with("a=rtcp-fb:") {
+                let val = slice_bytes(line, 10, line.len())
+                match find_char(val, 0x20) {
+                    .Some(sp) => {
+                        let pt_str = slice_bytes(val, 0, sp)
+                        let fb = slice_bytes(val, sp + 1, val.len())
+                        if pt_str == "*" {
+                            parse_rtcp_fb(fb, mut wildcard_fb)
+                        } else {
+                            match parse_bounded_u64(pt_str, 0, 127) {
+                                .Some(pt) => {
+                                    pt_table[pt].pt = pt.to_u8()
+                                    parse_rtcp_fb(fb, mut pt_table[pt])
+                                }
+                                .None => {}
+                            }
+                        }
+                    }
+                    .None => {}
+                }
+            }
+        }
+        j = j + 1
+    }
+
+    if !offer.has_video {
+        fail SdpError.MissingVideo
+    }
+    if offer.remote_ufrag.len() == 0 || offer.remote_pwd.len() == 0 {
+        fail SdpError.MissingCredentials
+    }
+    if offer.remote_fingerprint.len() == 0 {
+        fail SdpError.MissingFingerprint
+    }
+
+    let prefer_main10 = false
+    let want_h265 = false
+    if preferred_codec.len() > 0 {
+        if str_eq_ci(preferred_codec, "H265-MAIN10") || str_eq_ci(preferred_codec, "HEVC-MAIN10") {
+            prefer_main10 = true
+            want_h265 = true
+        } else if str_eq_ci(preferred_codec, "H265") || str_eq_ci(preferred_codec, "HEVC") {
+            want_h265 = true
+        }
+    }
+
+    let best_h264_pt: i32 = -1
+    let best_h264_score: i32 = -1
+    let best_h265_pt: i32 = -1
+    let best_h265_score: i32 = -1
+
+    let pt_idx: u64 = 0
+    while pt_idx < 128 {
+        let entry = pt_table[pt_idx]
+        if entry.is_h264 && entry.packetization_mode == 1 {
+            let s = score_h264_entry(entry)
+            if best_h264_pt < 0 || s > best_h264_score {
+                best_h264_score = s
+                best_h264_pt = pt_idx.to_i32()
+            }
+        }
+        if entry.is_h265 {
+            let s = score_h265_entry(entry, prefer_main10)
+            if best_h265_pt < 0 || s > best_h265_score {
+                best_h265_score = s
+                best_h265_pt = pt_idx.to_i32()
+            }
+        }
+        pt_idx = pt_idx + 1
+    }
+
+    let chosen_pt: i32 = -1
+    if want_h265 && best_h265_pt >= 0 {
+        chosen_pt = best_h265_pt
+        offer.video_codec = VideoCodec.H265
+    } else if best_h264_pt >= 0 {
+        chosen_pt = best_h264_pt
+        offer.video_codec = VideoCodec.H264
+    } else if best_h265_pt >= 0 {
+        chosen_pt = best_h265_pt
+        offer.video_codec = VideoCodec.H265
+    } else {
+        fail SdpError.NoSupportedCodec
+    }
+
+    let sel = pt_table[chosen_pt.to_u64()]
+    offer.video_pt = sel.pt
+    offer.fb_nack = sel.fb_nack || wildcard_fb.fb_nack
+    offer.fb_nack_pli = sel.fb_nack_pli || wildcard_fb.fb_nack_pli
+    offer.fb_ccm_fir = sel.fb_ccm_fir || wildcard_fb.fb_ccm_fir
+    offer.fb_transport_cc = sel.fb_transport_cc || wildcard_fb.fb_transport_cc
+    offer.video_fmtp = sel.raw_fmtp.clone()
+
+    match offer.video_codec {
+        VideoCodec.H264 => {
+            offer.h264_pt = sel.pt
+            offer.h264_packetization_mode = sel.packetization_mode
+            if sel.profile_level_id.len() > 0 {
+                offer.h264_profile_level_id = sel.profile_level_id.clone()
+            } else {
+                offer.h264_profile_level_id = "42e01f"
+            }
+        }
+        VideoCodec.H265 => {
+            offer.h265_profile_id = sel.h265_profile_id
+        }
+    }
+
+    // Find matching RTX payload type (apt == chosen_pt)
+    let r_idx: u64 = 0
+    while r_idx < 128 {
+        if pt_table[r_idx].is_rtx && pt_table[r_idx].rtx_apt == chosen_pt {
+            offer.rtx_pt = r_idx.to_u8()
+            break
+        }
+        r_idx = r_idx + 1
+    }
+
+    if offer.video_mid.len() == 0 {
+        offer.video_mid = "0"
+    }
+
+    if offer.audio_mline_idx >= 0 {
+        if offer.audio_mid.len() == 0 {
+            offer.audio_mid = "1"
+        }
+        if audio_opus_pt >= 0 {
+            offer.audio_pt = audio_opus_pt.to_u8()
+            let afmtp = audio_fmtp_table[audio_opus_pt.to_u64()]
+            if afmtp.len() > 0 {
+                offer.audio_stereo = opus_offers_stereo(afmtp)
+                offer.audio_fmtp = afmtp.clone()
+            }
+            let adir = offer.msections[offer.audio_mline_idx.to_u64()].direction
+            match adir {
+                SdpDir.RecvOnly => { offer.has_audio = true }
+                SdpDir.SendRecv => { offer.has_audio = true }
+                _ => {}
+            }
+        }
+    }
+
+    if offer.has_application && offer.app_mid.len() == 0 {
+        offer.app_mid = "2"
+    }
+
+    offer
+}
+
+pub fn parse_offer(sdp: str) -> SdpOffer fails { SdpError } {
+    parse_offer_ex(sdp, "")?
+}
+
+// ---- Answer Generation (RFC 4566 / RFC 8843) ----
+
+pub fn audio_send_enabled(offer: SdpOffer) -> bool {
+    if !offer.has_audio || offer.audio_pt == 0 || offer.audio_mline_idx < 0 {
+        return false
+    }
+    let idx = offer.audio_mline_idx.to_u64()
+    if idx >= offer.msections.len() {
+        return false
+    }
+    match offer.msections[idx].direction {
+        SdpDir.RecvOnly => true,
+        SdpDir.SendRecv => true,
+        _ => false,
+    }
+}
+
+pub fn sanitize_h265_fmtp(src: str) -> str {
+    let out = ""
+    let parts = src.split(";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let tok = trim_ws_ascii(parts[i])
+        if tok.len() > 0 {
+            let emit = if tok.len() >= 19 && str_starts_with_ci(tok, "sprop-max-don-diff=") {
+                "sprop-max-don-diff=0"
+            } else {
+                tok
+            }
+            if out.len() > 0 {
+                out.push(";")
+            }
+            out.push(emit)
+        }
+        i = i + 1
+    }
+    out
+}
+
+pub fn format_opus_fmtp(src: str) -> str {
+    let default_fmtp = "minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1"
+    if src.len() == 0 {
+        return default_fmtp
+    }
+    let out = ""
+    let has_stereo = false
+    let has_sprop_stereo = false
+    let parts = src.split(";")
+    let i: u64 = 0
+    while i < parts.len() {
+        let tok = trim_ws_ascii(parts[i])
+        if tok.len() > 0 {
+            let skip = false
+            let emit = tok
+            if tok.len() >= 13 && str_starts_with_ci(tok, "sprop-stereo=") {
+                if has_sprop_stereo {
+                    skip = true
+                } else {
+                    has_sprop_stereo = true
+                    emit = "sprop-stereo=1"
+                }
+            } else if tok.len() >= 7 && str_starts_with_ci(tok, "stereo=") {
+                if has_stereo {
+                    skip = true
+                } else {
+                    has_stereo = true
+                }
+            }
+            if !skip {
+                if out.len() > 0 {
+                    out.push(";")
+                }
+                out.push(emit)
+            }
+        }
+        i = i + 1
+    }
+    if out.len() == 0 {
+        return default_fmtp
+    }
+    if !has_stereo {
+        out.push(";stereo=1")
+    }
+    if !has_sprop_stereo {
+        out.push(";sprop-stereo=1")
+    }
+    out
+}
+
+fn dir_is_inactive_or_sendonly(d: SdpDir) -> bool {
+    match d {
+        SdpDir.Inactive => true,
+        SdpDir.SendOnly => true,
+        _ => false,
+    }
+}
+
+fn append_msection_transport(
+    mut out: str,
+    params: SdpAnswerParams,
+    addr_type: str,
+    primary_ip: str,
+    answer_port: u16,
+    setup_str: str,
+    mid: str,
+    include_rtcp: bool,
+) {
+    out.push("c=IN $addr_type $primary_ip\r\n")
+    if include_rtcp {
+        out.push("a=rtcp:$answer_port IN $addr_type $primary_ip\r\n")
+    }
+    out.push("a=ice-ufrag:${params.local_ufrag}\r\n")
+    out.push("a=ice-pwd:${params.local_pwd}\r\n")
+    out.push("a=ice-options:trickle\r\n")
+    out.push("a=fingerprint:sha-256 ${params.local_fingerprint}\r\n")
+    out.push("a=setup:$setup_str\r\n")
+    out.push("a=mid:$mid\r\n")
+}
+
+fn append_candidates_once(
+    mut out: str,
+    params: SdpAnswerParams,
+    answer_port: u16,
+    emitted: bool,
+) -> bool {
+    let now_emitted = emitted
+    if !now_emitted {
+        now_emitted = true
+        let c: u64 = 0
+        while c < params.host_ips.len() {
+            let ip = params.host_ips[c]
+            if ip.len() > 0 {
+                let prio: u32 = 2122260223 - (c.to_u32() * 256)
+                let foundation = c + 1
+                out.push("a=candidate:$foundation 1 udp $prio $ip $answer_port typ host generation 0\r\n")
+            }
+            c = c + 1
+        }
+    }
+    out.push("a=end-of-candidates\r\n")
+    now_emitted
+}
+
+pub fn generate_answer(params: SdpAnswerParams) -> str fails { SdpError } {
+    if params.host_ips.len() == 0 || params.host_ips[0].len() == 0 {
+        fail SdpError.NoHostIp
+    }
+
+    let offer = params.offer
+    let primary_ip = params.host_ips[0]
+    let primary_addr_type = if is_valid_ipv6(primary_ip) { "IP6" } else { "IP4" }
+    let setup_str = if params.local_is_dtls_server { "passive" } else { "active" }
+    let answer_port: u16 = if params.local_port > 0 { params.local_port } else { 9 }
+    let use_rtx = offer.rtx_pt > 0 && params.rtx_ssrc != 0
+
+    let audio_is_inactive_offer = false
+    if offer.audio_mline_idx >= 0 && offer.audio_mline_idx.to_u64() < offer.msections.len() {
+        audio_is_inactive_offer = dir_is_inactive_or_sendonly(offer.msections[offer.audio_mline_idx.to_u64()].direction)
+    }
+
+    let accept_audio = params.accept_audio && params.audio_ssrc != 0 && audio_send_enabled(offer)
+    let accept_app = params.accept_application && offer.has_application && offer.app_mline_idx >= 0
+    let vpt: u8 = if offer.video_pt > 0 { offer.video_pt } else { offer.h264_pt }
+    let codec_name = match offer.video_codec {
+        VideoCodec.H265 => "H265/90000",
+        VideoCodec.H264 => "H264/90000",
+    }
+    let sdp_ver: u32 = if params.sdp_version >= 2 { params.sdp_version } else { 2 }
+
+    // Build BUNDLE group mid list preserving offer's a=group:BUNDLE tag order (RFC 8843 §7.3.1)
+    let accepted_mids: Vec<str> = Vec.new()
+    let accepted_emitted: Vec<bool> = Vec.new()
+    let mi: u64 = 0
+    while mi < offer.msections.len() {
+        let ms = offer.msections[mi]
+        let mid = ""
+        if mi.to_i32() == offer.video_mline_idx {
+            mid = offer.video_mid.clone()
+        } else if mi.to_i32() == offer.audio_mline_idx && (accept_audio || audio_is_inactive_offer) {
+            mid = if offer.audio_mid.len() > 0 { offer.audio_mid.clone() } else { ms.mid.clone() }
+        } else if mi.to_i32() == offer.app_mline_idx && accept_app {
+            mid = offer.app_mid.clone()
+        }
+        if mid.len() > 0 && accepted_mids.len() < MAX_MSECTIONS {
+            accepted_mids.push(mid)
+            accepted_emitted.push(false)
+        }
+        mi = mi + 1
+    }
+
+    let bundle_mids = ""
+    let bi: u64 = 0
+    while bi < offer.bundle_mids.len() {
+        let bmid = offer.bundle_mids[bi]
+        let ai: u64 = 0
+        while ai < accepted_mids.len() {
+            if !accepted_emitted[ai] && bmid == accepted_mids[ai] {
+                accepted_emitted[ai] = true
+                if bundle_mids.len() > 0 {
+                    bundle_mids.push(" ")
+                }
+                bundle_mids.push(accepted_mids[ai])
+                break
+            }
+            ai = ai + 1
+        }
+        bi = bi + 1
+    }
+    let ai2: u64 = 0
+    while ai2 < accepted_mids.len() {
+        if !accepted_emitted[ai2] {
+            accepted_emitted[ai2] = true
+            if bundle_mids.len() > 0 {
+                bundle_mids.push(" ")
+            }
+            bundle_mids.push(accepted_mids[ai2])
+        }
+        ai2 = ai2 + 1
+    }
+
+    let bundle_line = if bundle_mids.len() > 0 { bundle_mids } else { offer.video_mid.clone() }
+    let out = ""
+    out.push("v=0\r\n")
+    out.push("o=- 4219847261 $sdp_ver IN IP4 127.0.0.1\r\n")
+    out.push("s=-\r\n")
+    out.push("t=0 0\r\n")
+    out.push("a=group:BUNDLE $bundle_line\r\n")
+    out.push("a=extmap-allow-mixed\r\n")
+    out.push("a=msid-semantic: WMS desktop-video\r\n")
+
+    let emitted_candidates = false
+    let i: u64 = 0
+    while i < offer.msections.len() {
+        let ms = offer.msections[i]
+        if i.to_i32() == offer.video_mline_idx {
+            let vdir = if dir_is_inactive_or_sendonly(ms.direction) {
+                "inactive"
+            } else {
+                "sendonly"
+            }
+            if use_rtx {
+                out.push("m=video $answer_port UDP/TLS/RTP/SAVPF $vpt ${offer.rtx_pt}\r\n")
+            } else {
+                out.push("m=video $answer_port UDP/TLS/RTP/SAVPF $vpt\r\n")
+            }
+            append_msection_transport(mut out, params, primary_addr_type, primary_ip, answer_port, setup_str, offer.video_mid, true)
+            out.push("a=$vdir\r\n")
+            out.push("a=msid:desktop-video screen\r\n")
+            out.push("a=rtcp-mux\r\n")
+            out.push("a=rtcp-rsize\r\n")
+            out.push("a=rtpmap:$vpt $codec_name\r\n")
+
+            if offer.fb_ccm_fir {
+                out.push("a=rtcp-fb:$vpt ccm fir\r\n")
+            }
+            if offer.fb_nack_pli {
+                out.push("a=rtcp-fb:$vpt nack pli\r\n")
+            }
+            if offer.fb_nack && use_rtx {
+                out.push("a=rtcp-fb:$vpt nack\r\n")
+            }
+            if offer.fb_transport_cc {
+                out.push("a=rtcp-fb:$vpt transport-cc\r\n")
+            }
+
+            match offer.video_codec {
+                VideoCodec.H264 => {
+                    out.push("a=fmtp:$vpt level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=${offer.h264_profile_level_id}\r\n")
+                }
+                VideoCodec.H265 => {
+                    if offer.video_fmtp.len() > 0 {
+                        let sanitized = sanitize_h265_fmtp(offer.video_fmtp)
+                        if sanitized.len() > 0 {
+                            out.push("a=fmtp:$vpt $sanitized\r\n")
+                        }
+                    }
+                }
+            }
+
+            if use_rtx {
+                out.push("a=rtpmap:${offer.rtx_pt} rtx/90000\r\n")
+                out.push("a=fmtp:${offer.rtx_pt} apt=$vpt\r\n")
+                out.push("a=ssrc-group:FID ${params.video_ssrc} ${params.rtx_ssrc}\r\n")
+                out.push("a=ssrc:${params.video_ssrc} cname:tailrtc\r\n")
+                out.push("a=ssrc:${params.video_ssrc} msid:desktop-video screen\r\n")
+                out.push("a=ssrc:${params.rtx_ssrc} cname:tailrtc\r\n")
+                out.push("a=ssrc:${params.rtx_ssrc} msid:desktop-video screen\r\n")
+            } else {
+                out.push("a=ssrc:${params.video_ssrc} cname:tailrtc\r\n")
+                out.push("a=ssrc:${params.video_ssrc} msid:desktop-video screen\r\n")
+            }
+
+            if offer.playout_delay_ext_id >= 1 && offer.playout_delay_ext_id <= 14 {
+                out.push("a=extmap:${offer.playout_delay_ext_id} $PLAYOUT_DELAY_URI\r\n")
+            }
+            if offer.twcc_ext_id >= 1 && offer.twcc_ext_id <= 14 {
+                out.push("a=extmap:${offer.twcc_ext_id} $TWCC_URI\r\n")
+            }
+
+            emitted_candidates = append_candidates_once(mut out, params, answer_port, emitted_candidates)
+        } else if i.to_i32() == offer.audio_mline_idx && accept_audio {
+            let afmtp = format_opus_fmtp(offer.audio_fmtp)
+            out.push("m=audio $answer_port UDP/TLS/RTP/SAVPF ${offer.audio_pt}\r\n")
+            append_msection_transport(mut out, params, primary_addr_type, primary_ip, answer_port, setup_str, offer.audio_mid, true)
+            out.push("a=sendonly\r\n")
+            out.push("a=msid:desktop-video system-audio\r\n")
+            out.push("a=rtcp-mux\r\n")
+            out.push("a=rtpmap:${offer.audio_pt} opus/48000/2\r\n")
+            out.push("a=fmtp:${offer.audio_pt} $afmtp\r\n")
+            out.push("a=ssrc:${params.audio_ssrc} cname:tailrtc\r\n")
+            out.push("a=ssrc:${params.audio_ssrc} msid:desktop-video system-audio\r\n")
+            emitted_candidates = append_candidates_once(mut out, params, answer_port, emitted_candidates)
+        } else if i.to_i32() == offer.audio_mline_idx && audio_is_inactive_offer {
+            if offer.audio_pt > 0 {
+                out.push("m=audio $answer_port ${ms.proto} ${offer.audio_pt}\r\n")
+            } else {
+                out.push("m=audio $answer_port ${ms.proto} ${ms.first_fmt}\r\n")
+            }
+            if offer.audio_mid.len() > 0 {
+                append_msection_transport(mut out, params, primary_addr_type, primary_ip, answer_port, setup_str, offer.audio_mid, true)
+            } else {
+                append_msection_transport(mut out, params, primary_addr_type, primary_ip, answer_port, setup_str, ms.mid, true)
+            }
+            out.push("a=inactive\r\n")
+            out.push("a=rtcp-mux\r\n")
+            if offer.audio_pt > 0 {
+                out.push("a=rtpmap:${offer.audio_pt} opus/48000/2\r\n")
+            }
+            emitted_candidates = append_candidates_once(mut out, params, answer_port, emitted_candidates)
+        } else if i.to_i32() == offer.app_mline_idx && accept_app {
+            let sport: u16 = if offer.sctp_port > 0 { offer.sctp_port } else { SDP_SCTP_DEFAULT_PORT }
+            out.push("m=application $answer_port UDP/DTLS/SCTP webrtc-datachannel\r\n")
+            append_msection_transport(mut out, params, primary_addr_type, primary_ip, answer_port, setup_str, offer.app_mid, false)
+            out.push("a=sctp-port:$sport\r\n")
+            out.push("a=max-message-size:262144\r\n")
+            emitted_candidates = append_candidates_once(mut out, params, answer_port, emitted_candidates)
+        } else {
+            out.push("m=${ms.kind} 0 ${ms.proto} ${ms.first_fmt}\r\n")
+            out.push("c=IN IP4 0.0.0.0\r\n")
+            if ms.mid.len() > 0 {
+                out.push("a=mid:${ms.mid}\r\n")
+            } else {
+                out.push("a=mid:$i\r\n")
+            }
+            out.push("a=inactive\r\n")
+        }
+        i = i + 1
+    }
+
+    out
+}

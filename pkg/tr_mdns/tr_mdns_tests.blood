@@ -1,0 +1,230 @@
+namespace tr_mdns
+
+priv fn sample_config() -> MdnsConfig {
+    MdnsConfig {
+        display_name: "My.Linux Box",
+        host_ip: "100.64.1.25",
+        port: 8080u16,
+        scheme: "http",
+        url: "  ",
+    }
+}
+
+priv fn skip_rr(pkt: [u8], off: u64) -> (str, u16, u16, u32, u64, u16) fails { DnsError } {
+    let name_res = read_name(pkt, off)?
+    let p = name_res.1
+    let rtype = read_u16_be(pkt, p)?
+    let rclass = read_u16_be(pkt, p + 2u64)?
+    let ttl = read_u32_be(pkt, p + 4u64)?
+    let rdlen = read_u16_be(pkt, p + 8u64)?
+    let rdata_off = p + 10u64
+    (name_res.0, rtype, rclass, ttl, rdata_off, rdlen)
+}
+
+test "dns label encode and decode round trip" {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    write_name(mut buf, "_tailremote._tcp.local")?
+    let decoded = read_name(buf.view_of(), 0u64)?
+    assert decoded.0 == "_tailremote._tcp.local"
+    assert decoded.1 == buf.len()
+}
+
+test "dns name decode handles compression pointer" {
+    let buf = std.bytes.Bytes.with_capacity(64)
+    write_name(mut buf, "host.local")?
+    let ptr_off = buf.len()
+    buf.push_byte(3u8)
+    buf.push_str("svc")
+    buf.push_byte(0xC0u8)
+    buf.push_byte(0u8)
+    let decoded = read_name(buf.view_of(), ptr_off)?
+    assert decoded.0 == "svc.host.local"
+    assert decoded.1 == buf.len()
+}
+
+test "dns name decode rejects compression loop" {
+    let buf = std.bytes.Bytes.with_capacity(4)
+    buf.push_byte(0xC0u8)
+    buf.push_byte(0u8)
+    let res = try { read_name(buf.view_of(), 0u64)? }
+    assert res is .Err(_)
+}
+
+test "dns name encode rejects empty and oversized labels" {
+    let b1 = std.bytes.Bytes.with_capacity(16)
+    let r1 = try { write_name(mut b1, "a..b")? }
+    assert r1 is .Err(_)
+
+    let long = std.bytes.Bytes.with_capacity(64)
+    loop (i: u64 = 0) {
+        if i >= 64u64 {
+            break
+        } else {
+            long.push_byte(97u8)
+            continue(i + 1)
+        }
+    }
+    let b2 = std.bytes.Bytes.with_capacity(80)
+    let r2 = try { write_name(mut b2, long.into_str_lossy())? }
+    assert r2 is .Err(_)
+}
+
+test "sanitize labels and prepare names" {
+    assert sanitize_instance_label("  My.Host  ") == "My-Host"
+    assert sanitize_instance_label("   ") == "Linux"
+    assert sanitize_host_label("My.Linux_Box!") == "my-linux-box"
+    assert sanitize_host_label("...") == "linux-host"
+
+    let n = prepare_names(sample_config())
+    assert n.instance_fqdn == "My-Linux Box._tailremote._tcp.local"
+    assert n.host_fqdn == "my-linux-box.local"
+    assert n.has_ipv4
+    assert n.ipv4.a == 100u8
+    assert n.ipv4.b == 64u8
+    assert n.ipv4.c == 1u8
+    assert n.ipv4.d == 25u8
+    assert n.url == ""
+}
+
+test "parse ipv4 validates strict dotted decimal" {
+    assert parse_ipv4("127.0.0.1") is .Some(_)
+    assert parse_ipv4("0.0.0.0") is .Some(_)
+    assert parse_ipv4("256.0.0.1") is .None
+    assert parse_ipv4("01.2.3.4") is .None
+    assert parse_ipv4("1.2.3") is .None
+    assert parse_ipv4("1.2.3.4.5") is .None
+    assert parse_ipv4("") is .None
+}
+
+test "announce packet round trip with ipv4" {
+    let cfg = sample_config()
+    let pkt = match build_announce(cfg, TR_MDNS_TTL) {
+        .Some(b) => b,
+        .None => {
+            assert false
+            std.bytes.Bytes.new()
+        },
+    }
+    let v = pkt.view_of()
+    let hdr = read_header(v)?
+    assert hdr.id == 0u16
+    assert hdr.flags == DNS_FLAG_AUTH_RESPONSE
+    assert hdr.qdcount == 0u16
+    assert hdr.ancount == 4u16
+    assert hdr.arcount == 0u16
+
+    // PTR record
+    let r1 = skip_rr(v, 12u64)?
+    assert r1.0 == TR_MDNS_SVC_TYPE
+    assert r1.1 == DNS_TYPE_PTR
+    assert r1.2 == DNS_CLASS_IN
+    assert r1.3 == TR_MDNS_TTL
+    let ptr_target = read_name(v, r1.4)?
+    assert ptr_target.0 == "my-linux box._tailremote._tcp.local"
+
+    // SRV record
+    let r2 = skip_rr(v, r1.4 + r1.5.to_u64())?
+    assert r2.1 == DNS_TYPE_SRV
+    assert r2.2 == DNS_CLASS_FLUSH
+    assert read_u16_be(v, r2.4 + 4u64)? == 8080u16
+    let srv_target = read_name(v, r2.4 + 6u64)?
+    assert srv_target.0 == "my-linux-box.local"
+
+    // TXT record
+    let r3 = skip_rr(v, r2.4 + r2.5.to_u64())?
+    assert r3.1 == DNS_TYPE_TXT
+    assert r3.2 == DNS_CLASS_FLUSH
+    assert r3.5 > 0u16
+
+    // A record
+    let r4 = skip_rr(v, r3.4 + r3.5.to_u64())?
+    assert r4.0 == "my-linux-box.local"
+    assert r4.1 == DNS_TYPE_A
+    assert r4.2 == DNS_CLASS_FLUSH
+    assert r4.5 == 4u16
+    assert v[r4.4] == 100u8
+    assert v[r4.4 + 1u64] == 64u8
+    assert v[r4.4 + 2u64] == 1u8
+    assert v[r4.4 + 3u64] == 25u8
+}
+
+test "announce packet omits A record when ip invalid or port zero" {
+    let no_ip = MdnsConfig {
+        display_name: "Box",
+        host_ip: "not-an-ip",
+        port: 9000u16,
+        scheme: "https",
+        url: "https://example.ts.net",
+    }
+    let pkt = match build_announce(no_ip, TR_MDNS_TTL) {
+        .Some(b) => b,
+        .None => {
+            assert false
+            std.bytes.Bytes.new()
+        },
+    }
+    let hdr = read_header(pkt.view_of())?
+    assert hdr.ancount == 3u16
+
+    let zero_port = MdnsConfig {
+        display_name: "Box",
+        host_ip: "100.64.1.2",
+        port: 0u16,
+        scheme: "http",
+        url: "",
+    }
+    assert build_announce(zero_port, TR_MDNS_TTL) is .None
+}
+
+test "handle query PTR multicast and legacy unicast" {
+    let cfg = sample_config()
+    let q = build_query(0x1234u16, TR_MDNS_SVC_TYPE, DNS_TYPE_PTR, DNS_CLASS_IN)?
+
+    // Standard mDNS port => multicast, id=0, TTL=120, 1 answer + 3 additional (SRV, TXT, A)
+    let mrep = match handle_query(cfg, q.view_of(), TR_MDNS_PORT) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            QueryReply { packet: std.bytes.Bytes.new(), unicast: true }
+        },
+    }
+    assert !mrep.unicast
+    let mhdr = read_header(mrep.packet.view_of())?
+    assert mhdr.id == 0u16
+    assert mhdr.ancount == 1u16
+    assert mhdr.arcount == 3u16
+
+    // Legacy non-5353 port => unicast, preserves qid, TTL=10
+    let urep = match handle_query(cfg, q.view_of(), 54321u16) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            QueryReply { packet: std.bytes.Bytes.new(), unicast: false }
+        },
+    }
+    assert urep.unicast
+    let uv = urep.packet.view_of()
+    let uhdr = read_header(uv)?
+    assert uhdr.id == 0x1234u16
+    let first_rr = skip_rr(uv, 12u64)?
+    assert first_rr.3 == TR_MDNS_LEGACY_TTL
+}
+
+test "handle query QU bit and unrelated query" {
+    let cfg = sample_config()
+    let q_qu = build_query(0xABCDu16, TR_MDNS_META_TYPE, DNS_TYPE_PTR, DNS_CLASS_IN | DNS_QU_BIT)?
+    let rep = match handle_query(cfg, q_qu.view_of(), TR_MDNS_PORT) {
+        .Some(r) => r,
+        .None => {
+            assert false
+            QueryReply { packet: std.bytes.Bytes.new(), unicast: false }
+        },
+    }
+    assert rep.unicast
+    let hdr = read_header(rep.packet.view_of())?
+    assert hdr.ancount == 1u16
+    assert hdr.arcount == 0u16
+
+    let unrelated = build_query(1u16, "_http._tcp.local", DNS_TYPE_PTR, DNS_CLASS_IN)?
+    assert handle_query(cfg, unrelated.view_of(), TR_MDNS_PORT) is .None
+}

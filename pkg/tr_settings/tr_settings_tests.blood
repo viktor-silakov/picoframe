@@ -1,0 +1,135 @@
+// Unit and round-trip tests for pure tr_settings module
+
+test "defaults" {
+    let s = default_settings()
+    assert s.direct.enabled == false
+    assert s.direct.has_enabled == false
+    assert s.direct.port == TR_DIRECT_DEFAULT_PORT
+    assert s.direct.token.len() == 0
+    assert s.share_tab_is_direct == false
+}
+
+test "validate direct port" {
+    assert is_valid_direct_port(7444, 0) == true
+    assert is_valid_direct_port(1024, 0) == true
+    assert is_valid_direct_port(65535, 0) == true
+    assert is_valid_direct_port(1023, 0) == false
+    assert is_valid_direct_port(65536, 0) == false
+    assert is_valid_direct_port(-1, 0) == false
+    assert is_valid_direct_port(7443, 0) == false
+    assert is_valid_direct_port(17581, 0) == false
+    assert is_valid_direct_port(8080, 8080) == false
+    assert is_valid_direct_port(8080, 9090) == true
+}
+
+test "resolve direct enabled" {
+    let def = default_direct_settings()
+    assert resolve_direct_enabled(def, true) == false
+    assert resolve_direct_enabled(def, false) == true
+
+    let explicit_on = DirectSettings {
+        enabled: true,
+        has_enabled: true,
+        port: 7444,
+        token: "",
+    }
+    assert resolve_direct_enabled(explicit_on, true) == true
+    assert resolve_direct_enabled(explicit_on, false) == true
+
+    let explicit_off = DirectSettings {
+        enabled: false,
+        has_enabled: true,
+        port: 7444,
+        token: "",
+    }
+    assert resolve_direct_enabled(explicit_off, false) == false
+}
+
+test "validate local key" {
+    let good = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert is_valid_local_key(good) == true
+    assert is_valid_local_key("abcd") == false
+    let upper = "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert is_valid_local_key(upper) == false
+    let bad_char = "0123456789abcdeg0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert is_valid_local_key(bad_char) == false
+    assert local_key_const_time_eq(good, good) == true
+    assert local_key_const_time_eq(good, upper) == false
+    assert local_key_const_time_eq("", "") == false
+}
+
+test "parse primitives" {
+    assert parse_bool("true") == .Some(true)
+    assert parse_bool(" false ") == .Some(false)
+    assert parse_bool("1") == .Some(true)
+    assert parse_bool("0") == .Some(false)
+    assert parse_bool("maybe") == .None
+
+    assert parse_i64("7444") == .Some(7444)
+    assert parse_i64(" -42 ") == .Some(-42)
+    assert parse_i64("") == .None
+    assert parse_i64("12a") == .None
+
+    assert parse_direct_port("9000", 0) == .Some(9000)
+    assert parse_direct_port("7443", 0) == .None
+    assert parse_direct_port("8080", 8080) == .None
+}
+
+test "round-trip serialize and parse full settings" {
+    let original = Settings {
+        direct: DirectSettings {
+            enabled: true,
+            has_enabled: true,
+            port: 8444,
+            token: "tok_abc=123",
+        },
+        share_tab_is_direct: true,
+    }
+    let serialized = serialize_settings(original)
+    let parsed = parse_settings(serialized)
+
+    assert parsed.direct.has_enabled == true
+    assert parsed.direct.enabled == true
+    assert parsed.direct.port == 8444
+    assert parsed.direct.token == "tok_abc=123"
+    assert parsed.share_tab_is_direct == true
+}
+
+test "round-trip defaults without explicit enabled" {
+    let original = default_settings()
+    let serialized = serialize_settings(original)
+    let parsed = parse_settings(serialized)
+
+    assert parsed.direct.has_enabled == false
+    assert parsed.direct.enabled == false
+    assert parsed.direct.port == TR_DIRECT_DEFAULT_PORT
+    assert parsed.direct.token.len() == 0
+    assert parsed.share_tab_is_direct == false
+}
+
+test "parse comments, flat keys, and invalid values fall back to defaults" {
+    let raw = "# comment line\n; another comment\ndirectNetwork.enabled = false\nport = 7443\ntoken = secret-xyz\nshareTab = direct\nunknownKey = ignored\n"
+    let parsed = parse_settings(raw)
+
+    assert parsed.direct.has_enabled == true
+    assert parsed.direct.enabled == false
+    // Reserved port 7443 is rejected, keeping default 7444
+    assert parsed.direct.port == TR_DIRECT_DEFAULT_PORT
+    assert parsed.direct.token == "secret-xyz"
+    assert parsed.share_tab_is_direct == true
+}
+
+test "sanitize replaces invalid port" {
+    let bad = Settings {
+        direct: DirectSettings {
+            enabled: true,
+            has_enabled: true,
+            port: 17581,
+            token: "abc",
+        },
+        share_tab_is_direct: false,
+    }
+    let clean = sanitize_settings(bad)
+    assert clean.direct.port == TR_DIRECT_DEFAULT_PORT
+    assert clean.direct.token == "abc"
+}

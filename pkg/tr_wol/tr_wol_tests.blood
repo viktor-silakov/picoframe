@@ -1,0 +1,178 @@
+namespace tr_wol
+
+test "parse_mac accepts valid lowercase, uppercase, and mixed-case MACs" {
+    let .Some(lower) = parse_mac("aa:bb:cc:dd:ee:ff") else {
+        assert false
+        return
+    }
+    assert lower.b0 == 0xAA
+    assert lower.b1 == 0xBB
+    assert lower.b2 == 0xCC
+    assert lower.b3 == 0xDD
+    assert lower.b4 == 0xEE
+    assert lower.b5 == 0xFF
+
+    let .Some(upper) = parse_mac("AA:BB:CC:DD:EE:FF") else {
+        assert false
+        return
+    }
+    assert upper == lower
+
+    let .Some(mixed) = parse_mac("01:2a:3B:4c:5D:6e") else {
+        assert false
+        return
+    }
+    assert mixed.b0 == 0x01
+    assert mixed.b1 == 0x2A
+    assert mixed.b2 == 0x3B
+    assert mixed.b3 == 0x4C
+    assert mixed.b4 == 0x5D
+    assert mixed.b5 == 0x6E
+}
+
+test "parse_mac rejects malformed, empty, zero, and broadcast MACs" {
+    assert parse_mac("").is_none()
+    assert parse_mac("aa:bb:cc:dd:ee").is_none()
+    assert parse_mac("aa:bb:cc:dd:ee:ff:00").is_none()
+    assert parse_mac("aa-bb-cc-dd-ee-ff").is_none()
+    assert parse_mac("aa:bb:cc:dd:ee-ff").is_none()
+    assert parse_mac("aa:bb:cc:dd:ee:gg").is_none()
+    assert parse_mac("zz:00:11:22:33:44").is_none()
+    assert parse_mac("aa:bb:cc:dd:ee:f ").is_none()
+    assert parse_mac("00:00:00:00:00:00").is_none()
+    assert parse_mac("ff:ff:ff:ff:ff:ff").is_none()
+    assert parse_mac("FF:FF:FF:FF:FF:FF").is_none()
+}
+
+test "normalize_mac formats uppercase canonical MAC" {
+    let .Some(norm) = normalize_mac("a4:b1:c2:09:de:f0") else {
+        assert false
+        return
+    }
+    assert norm == "A4:B1:C2:09:DE:F0"
+    assert normalize_mac("00:00:00:00:00:00").is_none()
+    assert normalize_mac("bad-mac").is_none()
+}
+
+test "build_magic_packet produces 102-byte sync header plus 16 MAC copies" {
+    let .Some(pkt) = build_magic_packet("12:34:56:ab:cd:ef") else {
+        assert false
+        return
+    }
+    assert pkt.len() == MAGIC_PACKET_LEN
+    assert pkt.len() == 102
+
+    for i in 0..6 {
+        assert pkt.byte(i) == 0xFF
+    }
+
+    for rep in 0..16 {
+        let base = 6 + rep * 6
+        assert pkt.byte(base) == 0x12
+        assert pkt.byte(base + 1) == 0x34
+        assert pkt.byte(base + 2) == 0x56
+        assert pkt.byte(base + 3) == 0xAB
+        assert pkt.byte(base + 4) == 0xCD
+        assert pkt.byte(base + 5) == 0xEF
+    }
+
+    assert is_valid_magic_packet(pkt.view_of())
+    let .Some(extracted) = extract_magic_packet_mac(pkt.view_of()) else {
+        assert false
+        return
+    }
+    assert format_mac(extracted) == "12:34:56:AB:CD:EF"
+    assert build_magic_packet("00:00:00:00:00:00").is_none()
+    assert build_magic_packet("FF:FF:FF:FF:FF:FF").is_none()
+}
+
+test "is_valid_magic_packet rejects corrupted or degenerate packets" {
+    let .Some(pkt) = build_magic_packet("de:ad:be:ef:01:02") else {
+        assert false
+        return
+    }
+
+    // Wrong length
+    let short_pkt = std.bytes.Bytes.with_capacity(101)
+    for i in 0..101 {
+        short_pkt.push_byte(pkt.byte(i))
+    }
+    assert !is_valid_magic_packet(short_pkt.view_of())
+
+    // Corrupted sync header
+    let bad_hdr = std.bytes.Bytes.with_capacity(MAGIC_PACKET_LEN)
+    for i in 0..MAGIC_PACKET_LEN {
+        bad_hdr.push_byte(pkt.byte(i))
+    }
+    bad_hdr.set(3, 0xFE)
+    assert !is_valid_magic_packet(bad_hdr.view_of())
+
+    // Corrupted repetition
+    let bad_rep = std.bytes.Bytes.with_capacity(MAGIC_PACKET_LEN)
+    for i in 0..MAGIC_PACKET_LEN {
+        bad_rep.push_byte(pkt.byte(i))
+    }
+    bad_rep.set(101, 0x99)
+    assert !is_valid_magic_packet(bad_rep.view_of())
+
+    // All-zero MAC payload
+    let zero_mac = std.bytes.Bytes.with_capacity(MAGIC_PACKET_LEN)
+    for _ in 0..6 {
+        zero_mac.push_byte(0xFF)
+    }
+    for _ in 0..96 {
+        zero_mac.push_byte(0x00)
+    }
+    assert !is_valid_magic_packet(zero_mac.view_of())
+
+    // All-FF MAC payload
+    let ff_mac = std.bytes.Bytes.with_capacity(MAGIC_PACKET_LEN)
+    for _ in 0..102 {
+        ff_mac.push_byte(0xFF)
+    }
+    assert !is_valid_magic_packet(ff_mac.view_of())
+}
+
+test "ipv4 parsing, formatting, subnet matching, and broadcast validation" {
+    let .Some(ip) = parse_ipv4("192.168.1.42") else {
+        assert false
+        return
+    }
+    assert format_ipv4(ip) == "192.168.1.42"
+    assert parse_ipv4("192.168.01.42").is_none()
+    assert parse_ipv4("256.0.0.1").is_none()
+    assert parse_ipv4("192.168.1").is_none()
+    assert parse_ipv4("192.168.1.1.1").is_none()
+    assert parse_ipv4("").is_none()
+
+    let .Some(sub) = parse_cidr("192.168.1.42/24") else {
+        assert false
+        return
+    }
+    assert format_subnet_cidr(sub) == "192.168.1.0/24"
+    assert format_ipv4(sub.broadcast) == "192.168.1.255"
+    assert ip_in_subnet("192.168.1.200", "192.168.1.0/24")
+    assert !ip_in_subnet("192.168.2.1", "192.168.1.0/24")
+    assert subnets_match("192.168.1.10/24", "192.168.1.99/24")
+    assert !subnets_match("192.168.1.0/24", "192.168.1.0/25")
+    assert parse_cidr("192.168.1.0/0").is_none()
+    assert parse_cidr("192.168.1.0/31").is_none()
+
+    assert is_valid_broadcast_ipv4("255.255.255.255")
+    assert is_valid_broadcast_ipv4("192.168.1.255")
+    assert !is_valid_broadcast_ipv4("0.0.0.0")
+    assert !is_valid_broadcast_ipv4("127.0.0.1")
+
+    let lans: Vec<LanIface> = [
+        LanIface {
+            name: "eth0"
+            mac: "12:34:56:AB:CD:EF"
+            ip: "192.168.1.10"
+            broadcast: "192.168.1.255"
+            subnet: "192.168.1.0/24"
+        }
+    ]
+    assert is_allowed_local_broadcast("255.255.255.255", lans.view_of())
+    assert is_allowed_local_broadcast("192.168.1.255", lans.view_of())
+    assert !is_allowed_local_broadcast("10.0.0.255", lans.view_of())
+}

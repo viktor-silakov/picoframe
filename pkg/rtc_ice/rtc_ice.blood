@@ -1,0 +1,916 @@
+// Pure STUN/ICE packet codec, attribute parser/builder, and Tailscale IP range checks.
+// Ported from tailrtc/src/ice_stun.c and tailrtc/src/tailrtc_transport.c.
+//
+// Crypto primitives status:
+// - CRC-32 (IEEE 802.3, poly 0xEDB88320) for STUN FINGERPRINT: implemented inline (pure).
+// - HMAC-SHA1 (MESSAGE-INTEGRITY, 20 B): EXTERNAL (caller supplies or verifies digest).
+// - HMAC-SHA256 (MESSAGE-INTEGRITY-SHA256, 32 B): EXTERNAL (caller supplies or verifies digest).
+// No raw sockets, no FFI, no side effects.
+
+pub const STUN_MAGIC_COOKIE: u32 = 0x2112A442
+pub const STUN_FINGERPRINT_XOR: u32 = 0x5354554E
+pub const STUN_HEADER_LEN: u64 = 20
+pub const STUN_TX_ID_LEN: u64 = 12
+pub const STUN_DEFAULT_PRIORITY: u32 = 0x6E0001FF
+pub const STUN_MI_LEN: u64 = 20
+pub const STUN_MI_SHA256_LEN: u64 = 32
+pub const STUN_FINGERPRINT_LEN: u64 = 4
+pub const STUN_MAX_PACKET_LEN: u64 = 1500
+pub const STUN_MAX_USERNAME_LEN: u64 = 519
+
+pub const STUN_METHOD_BINDING_REQUEST: u16 = 0x0001
+pub const STUN_METHOD_BINDING_RESPONSE: u16 = 0x0101
+pub const STUN_METHOD_BINDING_ERROR_RESPONSE: u16 = 0x0111
+
+pub const STUN_ATTR_USERNAME: u16 = 0x0006
+pub const STUN_ATTR_MESSAGE_INTEGRITY: u16 = 0x0008
+pub const STUN_ATTR_ERROR_CODE: u16 = 0x0009
+pub const STUN_ATTR_MESSAGE_INTEGRITY_SHA256: u16 = 0x001C
+pub const STUN_ATTR_XOR_MAPPED_ADDRESS: u16 = 0x0020
+pub const STUN_ATTR_PRIORITY: u16 = 0x0024
+pub const STUN_ATTR_USE_CANDIDATE: u16 = 0x0025
+pub const STUN_ATTR_FINGERPRINT: u16 = 0x8028
+pub const STUN_ATTR_ICE_CONTROLLED: u16 = 0x8029
+
+// Tailscale CGNAT IPv4 range: 100.64.0.0/10
+pub const TAILSCALE_CGNAT_NET: u32 = 0x64400000
+pub const TAILSCALE_CGNAT_MASK: u32 = 0xFFC00000
+
+// Tailscale ULA IPv6 prefix: fd7a:115c:a1e0::/48
+pub const TAILSCALE_ULA_W0: u32 = 0xFD7A115C
+pub const TAILSCALE_ULA_W1_PREFIX: u32 = 0xA1E0
+
+@derive(Copy, std.Eq)
+pub enum PktKind {
+    Unknown,
+    Stun,
+    Dtls,
+    Rtp,
+    Rtcp,
+}
+
+@derive(Copy)
+pub enum IpFamily {
+    V4,
+    V6,
+}
+
+@derive(Copy)
+pub enum StunError {
+    TooShort,
+    BadMagicCookie,
+    BadLength,
+    UnalignedLength,
+    TruncatedAttr,
+    BadErrorCode,
+    InvalidArg,
+    BufferTooSmall,
+    BadUsername,
+    BadIntegrity,
+    BadFingerprint,
+    UnexpectedMethod,
+    MissingUsername,
+    MissingIntegrity,
+}
+
+@derive(Copy)
+pub struct PeerAddr {
+    pub family: IpFamily,
+    pub v4: u32,
+    pub v6_w0: u32,
+    pub v6_w1: u32,
+    pub v6_w2: u32,
+    pub v6_w3: u32,
+    pub port: u16,
+    pub scope_id: u32,
+}
+
+@derive(Copy)
+pub struct StunHeader {
+    pub msg_type: u16,
+    pub msg_len: u16,
+    pub tx_off: u64,
+    pub end: u64,
+}
+
+@derive(Copy)
+pub struct StunAttr {
+    pub attr_type: u16,
+    pub attr_len: u16,
+    pub attr_off: u64,
+    pub val_off: u64,
+    pub next_off: u64,
+}
+
+@derive(Copy)
+pub struct StunAuthState {
+    pub saw_mi: bool,
+    pub mi_valid: bool,
+    pub saw_mi256: bool,
+    pub mi256_valid: bool,
+    pub saw_fp: bool,
+}
+
+@derive(Copy)
+pub struct AuthCheckResult {
+    pub consumed: bool,
+    pub state: StunAuthState,
+}
+
+@derive(Copy)
+pub struct ParsedBindingRequest {
+    pub use_candidate: bool,
+    pub saw_username: bool,
+    pub tx_off: u64,
+    pub mi_attr_off: u64,
+    pub mi_val_off: u64,
+    pub mi_len: u16,
+    pub mi_is_sha256: bool,
+    pub has_fp: bool,
+    pub fp_valid: bool,
+}
+
+@derive(Copy)
+pub struct ParsedBindingResponse {
+    pub is_error: bool,
+    pub error_code: u16,
+    pub tx_off: u64,
+    pub mi_attr_off: u64,
+    pub mi_val_off: u64,
+    pub mi_len: u16,
+    pub mi_is_sha256: bool,
+    pub has_fp: bool,
+    pub fp_valid: bool,
+}
+
+// ---- Byte helpers ----
+
+pub fn pad4(n: u64) -> u64 {
+    let rem: u64 = n % 4
+    if rem == 0 {
+        n
+    } else {
+        n + (4 - rem)
+    }
+}
+
+pub fn read_be16(buf: [u8], off: u64) -> u16 {
+    let b0: u16 = buf[off].to_u16()
+    let b1: u16 = buf[off + 1].to_u16()
+    (b0 << 8) | b1
+}
+
+pub fn read_be32(buf: [u8], off: u64) -> u32 {
+    let b0: u32 = buf[off].to_u32()
+    let b1: u32 = buf[off + 1].to_u32()
+    let b2: u32 = buf[off + 2].to_u32()
+    let b3: u32 = buf[off + 3].to_u32()
+    (b0 << 24) | (b1 << 16) | (b2 << 8) | b3
+}
+
+pub fn read_be64(buf: [u8], off: u64) -> u64 {
+    let hi: u64 = read_be32(buf, off).to_u64()
+    let lo: u64 = read_be32(buf, off + 4).to_u64()
+    (hi << 32) | lo
+}
+
+pub fn push_be64(mut out: std.bytes.Bytes, v: u64) {
+    out.push_u32_be((v >> 32).to_u32())
+    out.push_u32_be((v & 0xFFFFFFFF).to_u32())
+}
+
+pub fn push_zero_bytes(mut out: std.bytes.Bytes, count: u64) {
+    let i: u64 = 0
+    while i < count {
+        out.push_byte(0)
+        i = i + 1
+    }
+}
+
+pub fn patch_be16(mut out: std.bytes.Bytes, off: u64, v: u16) {
+    out.set(off, ((v >> 8) & 0xFF).to_u8())
+    out.set(off + 1, (v & 0xFF).to_u8())
+}
+
+pub fn ct_eq(a: [u8], a_off: u64, b: [u8], b_off: u64, len: u64) -> bool {
+    let diff: u8 = 0
+    let i: u64 = 0
+    while i < len {
+        diff = diff | (a[a_off + i] ^ b[b_off + i])
+        i = i + 1
+    }
+    diff == 0
+}
+
+pub fn is_zero_tx_id(tx_id: [u8]) -> bool {
+    if tx_id.len() < STUN_TX_ID_LEN {
+        return true
+    }
+    let acc: u8 = 0
+    let i: u64 = 0
+    while i < STUN_TX_ID_LEN {
+        acc = acc | tx_id[i]
+        i = i + 1
+    }
+    acc == 0
+}
+
+// ---- Pure CRC-32 (IEEE 802.3) & STUN FINGERPRINT ----
+
+pub fn crc32_range(data: [u8], start: u64, len: u64) -> u32 {
+    let crc: u32 = 0xFFFFFFFF
+    let i: u64 = 0
+    while i < len {
+        crc = crc ^ data[start + i].to_u32()
+        let b: u32 = 0
+        while b < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB88320
+            } else {
+                crc = crc >> 1
+            }
+            b = b + 1
+        }
+        i = i + 1
+    }
+    crc ^ 0xFFFFFFFF
+}
+
+pub fn crc32(data: [u8]) -> u32 {
+    crc32_range(data, 0, data.len())
+}
+
+pub fn stun_fingerprint(data: [u8]) -> u32 {
+    crc32(data) ^ STUN_FINGERPRINT_XOR
+}
+
+pub fn stun_fingerprint_prefix(data: [u8], prefix_len: u64) -> u32 {
+    crc32_range(data, 0, prefix_len) ^ STUN_FINGERPRINT_XOR
+}
+
+pub fn verify_fingerprint(pkt: [u8], attr_off: u64, val_off: u64, attr_len: u16) -> bool {
+    if attr_len.to_u64() != STUN_FINGERPRINT_LEN {
+        return false
+    }
+    if val_off + STUN_FINGERPRINT_LEN > pkt.len() {
+        return false
+    }
+    let expected: u32 = stun_fingerprint_prefix(pkt, attr_off)
+    let actual: u32 = read_be32(pkt, val_off)
+    actual == expected
+}
+
+// ---- RFC 5761 / RFC 7983 demux ----
+
+pub fn demux_packet(buf: [u8]) -> PktKind {
+    if buf.len() < 2 {
+        return PktKind.Unknown
+    }
+    let b0: u8 = buf[0]
+    if b0 <= 3 {
+        return PktKind.Stun
+    }
+    if b0 >= 20 && b0 <= 63 {
+        return PktKind.Dtls
+    }
+    if b0 >= 128 && b0 <= 191 {
+        // RFC 5761 §4: RTCP packet types 192..223 (do not mask M bit)
+        let b1: u8 = buf[1]
+        if b1 >= 192 && b1 <= 223 {
+            return PktKind.Rtcp
+        }
+        return PktKind.Rtp
+    }
+    PktKind.Unknown
+}
+
+// ---- Peer addresses & Tailscale IP range checks ----
+
+pub fn ipv4_from_octets(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+pub fn peer_addr_v4(ip_host: u32, port: u16) -> PeerAddr {
+    PeerAddr {
+        family: IpFamily.V4,
+        v4: ip_host,
+        v6_w0: 0,
+        v6_w1: 0,
+        v6_w2: 0,
+        v6_w3: 0,
+        port: port,
+        scope_id: 0,
+    }
+}
+
+pub fn peer_addr_v6(w0: u32, w1: u32, w2: u32, w3: u32, port: u16, scope_id: u32) -> PeerAddr {
+    PeerAddr {
+        family: IpFamily.V6,
+        v4: 0,
+        v6_w0: w0,
+        v6_w1: w1,
+        v6_w2: w2,
+        v6_w3: w3,
+        port: port,
+        scope_id: scope_id,
+    }
+}
+
+pub fn is_tailscale_ipv4(ip_host: u32) -> bool {
+    (ip_host & TAILSCALE_CGNAT_MASK) == TAILSCALE_CGNAT_NET
+}
+
+pub fn is_ipv4_mapped_ipv6(w0: u32, w1: u32, w2: u32) -> bool {
+    w0 == 0 && w1 == 0 && w2 == 0x0000FFFF
+}
+
+pub fn is_tailscale_ipv6(w0: u32, w1: u32, w2: u32, w3: u32) -> bool {
+    // IPv4-mapped IPv6 ::ffff:100.64.0.0/106
+    if is_ipv4_mapped_ipv6(w0, w1, w2) {
+        return is_tailscale_ipv4(w3)
+    }
+    // Tailscale IPv6 ULA range: fd7a:115c:a1e0::/48
+    w0 == TAILSCALE_ULA_W0 && (w1 >> 16) == TAILSCALE_ULA_W1_PREFIX
+}
+
+pub fn is_tailscale_addr(addr: PeerAddr) -> bool {
+    match addr.family {
+        IpFamily.V4 => is_tailscale_ipv4(addr.v4),
+        IpFamily.V6 => is_tailscale_ipv6(addr.v6_w0, addr.v6_w1, addr.v6_w2, addr.v6_w3),
+    }
+}
+
+pub fn peer_addr_eq(a: PeerAddr, b: PeerAddr) -> bool {
+    if a.port != b.port {
+        return false
+    }
+    let a_is_v4: bool = match a.family {
+        IpFamily.V4 => true,
+        IpFamily.V6 => is_ipv4_mapped_ipv6(a.v6_w0, a.v6_w1, a.v6_w2),
+    }
+    let b_is_v4: bool = match b.family {
+        IpFamily.V4 => true,
+        IpFamily.V6 => is_ipv4_mapped_ipv6(b.v6_w0, b.v6_w1, b.v6_w2),
+    }
+    if a_is_v4 && b_is_v4 {
+        let a_v4: u32 = match a.family {
+            IpFamily.V4 => a.v4,
+            IpFamily.V6 => a.v6_w3,
+        }
+        let b_v4: u32 = match b.family {
+            IpFamily.V4 => b.v4,
+            IpFamily.V6 => b.v6_w3,
+        }
+        return a_v4 == b_v4
+    }
+    if !a_is_v4 && !b_is_v4 {
+        return a.v6_w0 == b.v6_w0 &&
+               a.v6_w1 == b.v6_w1 &&
+               a.v6_w2 == b.v6_w2 &&
+               a.v6_w3 == b.v6_w3 &&
+               a.scope_id == b.scope_id
+    }
+    false
+}
+
+// ---- STUN header & attribute parsing ----
+
+pub fn parse_header(pkt: [u8]) -> StunHeader fails { StunError } {
+    if pkt.len() < STUN_HEADER_LEN {
+        fail StunError.TooShort
+    }
+    if read_be32(pkt, 4) != STUN_MAGIC_COOKIE {
+        fail StunError.BadMagicCookie
+    }
+    let msg_type: u16 = read_be16(pkt, 0)
+    let msg_len: u16 = read_be16(pkt, 2)
+    let msg_len_u64: u64 = msg_len.to_u64()
+    if msg_len_u64 + STUN_HEADER_LEN > pkt.len() {
+        fail StunError.BadLength
+    }
+    if (msg_len_u64 % 4) != 0 {
+        fail StunError.UnalignedLength
+    }
+    StunHeader {
+        msg_type: msg_type,
+        msg_len: msg_len,
+        tx_off: 8,
+        end: STUN_HEADER_LEN + msg_len_u64,
+    }
+}
+
+pub fn next_attr(pkt: [u8], end: u64, offset: u64) -> Option<StunAttr> fails { StunError } {
+    if offset + 4 > end {
+        return .None
+    }
+    let attr_type: u16 = read_be16(pkt, offset)
+    let attr_len: u16 = read_be16(pkt, offset + 2)
+    let attr_len_u64: u64 = attr_len.to_u64()
+    let val_off: u64 = offset + 4
+    if attr_len_u64 > end - val_off {
+        fail StunError.TruncatedAttr
+    }
+    let padded: u64 = pad4(attr_len_u64)
+    if padded > end - val_off {
+        fail StunError.TruncatedAttr
+    }
+    .Some(StunAttr {
+        attr_type: attr_type,
+        attr_len: attr_len,
+        attr_off: offset,
+        val_off: val_off,
+        next_off: val_off + padded,
+    })
+}
+
+pub fn parse_error_code(pkt: [u8], val_off: u64, attr_len: u16) -> u16 fails { StunError } {
+    if attr_len < 4 {
+        fail StunError.BadErrorCode
+    }
+    let err_class: u8 = pkt[val_off + 2] & 0x07
+    let err_num: u8 = pkt[val_off + 3]
+    if err_class < 3 || err_class > 6 || err_num > 99 {
+        fail StunError.BadErrorCode
+    }
+    (err_class.to_u16() * 100) + err_num.to_u16()
+}
+
+pub fn decode_xor_mapped_addr(pkt: [u8], val_off: u64, attr_len: u16, tx_id: [u8]) -> PeerAddr fails { StunError } {
+    if tx_id.len() < STUN_TX_ID_LEN {
+        fail StunError.InvalidArg
+    }
+    if attr_len < 8 {
+        fail StunError.TruncatedAttr
+    }
+    let fam: u8 = pkt[val_off + 1]
+    let xport: u16 = read_be16(pkt, val_off + 2)
+    let port: u16 = xport ^ (STUN_MAGIC_COOKIE >> 16).to_u16()
+    if fam == 0x01 {
+        if attr_len < 8 {
+            fail StunError.TruncatedAttr
+        }
+        let xip: u32 = read_be32(pkt, val_off + 4)
+        return peer_addr_v4(xip ^ STUN_MAGIC_COOKIE, port)
+    }
+    if fam == 0x02 {
+        if attr_len < 20 {
+            fail StunError.TruncatedAttr
+        }
+        let w0: u32 = read_be32(pkt, val_off + 4) ^ STUN_MAGIC_COOKIE
+        let w1: u32 = read_be32(pkt, val_off + 8) ^ read_be32(tx_id, 0)
+        let w2: u32 = read_be32(pkt, val_off + 12) ^ read_be32(tx_id, 4)
+        let w3: u32 = read_be32(pkt, val_off + 16) ^ read_be32(tx_id, 8)
+        return peer_addr_v6(w0, w1, w2, w3, port, 0)
+    }
+    fail StunError.InvalidArg
+}
+
+// ---- STUN auth state machine ----
+
+pub fn new_auth_state() -> StunAuthState {
+    StunAuthState {
+        saw_mi: false,
+        mi_valid: false,
+        saw_mi256: false,
+        mi256_valid: false,
+        saw_fp: false,
+    }
+}
+
+pub fn auth_satisfied(st: StunAuthState) -> bool {
+    (st.saw_mi && st.mi_valid) || (st.saw_mi256 && st.mi256_valid)
+}
+
+// Builds the exact byte buffer over which external HMAC-SHA1 or HMAC-SHA256 is computed.
+// Header length bytes [2..4] are adjusted to (attr_off - 20 + attr_total_len).
+// attr_total_len is 24 for MESSAGE-INTEGRITY (SHA-1) or 36 for MESSAGE-INTEGRITY-SHA256.
+pub fn prepare_mi_input(pkt: [u8], attr_off: u64, attr_total_len: u16) -> std.bytes.Bytes fails { StunError } {
+    if attr_off < STUN_HEADER_LEN || attr_off > STUN_MAX_PACKET_LEN || attr_off > pkt.len() {
+        fail StunError.InvalidArg
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < attr_off {
+        out.push_byte(pkt[i])
+        i = i + 1
+    }
+    let patched_len: u16 = ((attr_off - STUN_HEADER_LEN) + attr_total_len.to_u64()).to_u16()
+    patch_be16(mut out, 2, patched_len)
+    out
+}
+
+pub fn check_auth_attr(
+    pkt: [u8],
+    attr: StunAttr,
+    mi_ok: bool,
+    st: StunAuthState,
+) -> AuthCheckResult fails { StunError } {
+    if st.saw_fp {
+        fail StunError.BadFingerprint
+    }
+    if attr.attr_type == STUN_ATTR_MESSAGE_INTEGRITY {
+        if st.saw_mi || st.saw_mi256 || attr.attr_len.to_u64() != STUN_MI_LEN {
+            fail StunError.BadIntegrity
+        }
+        if !mi_ok {
+            fail StunError.BadIntegrity
+        }
+        return AuthCheckResult {
+            consumed: true,
+            state: StunAuthState {
+                saw_mi: true,
+                mi_valid: true,
+                saw_mi256: st.saw_mi256,
+                mi256_valid: st.mi256_valid,
+                saw_fp: st.saw_fp,
+            },
+        }
+    }
+    if attr.attr_type == STUN_ATTR_MESSAGE_INTEGRITY_SHA256 {
+        if st.saw_mi256 || attr.attr_len.to_u64() != STUN_MI_SHA256_LEN {
+            fail StunError.BadIntegrity
+        }
+        if !mi_ok {
+            fail StunError.BadIntegrity
+        }
+        return AuthCheckResult {
+            consumed: true,
+            state: StunAuthState {
+                saw_mi: st.saw_mi,
+                mi_valid: st.mi_valid,
+                saw_mi256: true,
+                mi256_valid: true,
+                saw_fp: st.saw_fp,
+            },
+        }
+    }
+    if attr.attr_type == STUN_ATTR_FINGERPRINT {
+        if (!st.saw_mi && !st.saw_mi256) || !verify_fingerprint(pkt, attr.attr_off, attr.val_off, attr.attr_len) {
+            fail StunError.BadFingerprint
+        }
+        return AuthCheckResult {
+            consumed: true,
+            state: StunAuthState {
+                saw_mi: st.saw_mi,
+                mi_valid: st.mi_valid,
+                saw_mi256: st.saw_mi256,
+                mi256_valid: st.mi256_valid,
+                saw_fp: true,
+            },
+        }
+    }
+    AuthCheckResult {
+        consumed: false,
+        state: st,
+    }
+}
+
+// ---- Structural packet parsers (HMAC verified by caller via prepare_mi_input) ----
+
+pub fn parse_binding_request(pkt: [u8], expected_username: [u8]) -> ParsedBindingRequest fails { StunError } {
+    if expected_username.len() == 0 || expected_username.len() > STUN_MAX_USERNAME_LEN {
+        fail StunError.InvalidArg
+    }
+    let hdr: StunHeader = parse_header(pkt)?
+    if hdr.msg_type != STUN_METHOD_BINDING_REQUEST {
+        fail StunError.UnexpectedMethod
+    }
+
+    let use_candidate: bool = false
+    let saw_username: bool = false
+    let saw_mi: bool = false
+    let saw_mi256: bool = false
+    let saw_fp: bool = false
+    let fp_valid: bool = false
+    let mi_attr_off: u64 = 0
+    let mi_val_off: u64 = 0
+    let mi_len: u16 = 0
+    let mi_is_sha256: bool = false
+
+    let offset: u64 = STUN_HEADER_LEN
+    let done: bool = false
+    while !done {
+        let maybe_attr: Option<StunAttr> = next_attr(pkt, hdr.end, offset)?
+        match maybe_attr {
+            .None => {
+                done = true
+            },
+            .Some(attr) => {
+                if saw_fp {
+                    fail StunError.BadFingerprint
+                }
+                if attr.attr_type == STUN_ATTR_MESSAGE_INTEGRITY {
+                    if saw_mi || saw_mi256 || attr.attr_len.to_u64() != STUN_MI_LEN {
+                        fail StunError.BadIntegrity
+                    }
+                    saw_mi = true
+                    mi_attr_off = attr.attr_off
+                    mi_val_off = attr.val_off
+                    mi_len = attr.attr_len
+                    mi_is_sha256 = false
+                } else if attr.attr_type == STUN_ATTR_MESSAGE_INTEGRITY_SHA256 {
+                    if saw_mi256 || attr.attr_len.to_u64() != STUN_MI_SHA256_LEN {
+                        fail StunError.BadIntegrity
+                    }
+                    saw_mi256 = true
+                    mi_attr_off = attr.attr_off
+                    mi_val_off = attr.val_off
+                    mi_len = attr.attr_len
+                    mi_is_sha256 = true
+                } else if attr.attr_type == STUN_ATTR_FINGERPRINT {
+                    if (!saw_mi && !saw_mi256) || !verify_fingerprint(pkt, attr.attr_off, attr.val_off, attr.attr_len) {
+                        fail StunError.BadFingerprint
+                    }
+                    saw_fp = true
+                    fp_valid = true
+                } else if !saw_mi && !saw_mi256 {
+                    if attr.attr_type == STUN_ATTR_USE_CANDIDATE {
+                        use_candidate = true
+                    } else if attr.attr_type == STUN_ATTR_USERNAME {
+                        if attr.attr_len.to_u64() != expected_username.len() ||
+                           !ct_eq(pkt, attr.val_off, expected_username, 0, expected_username.len()) {
+                            fail StunError.BadUsername
+                        }
+                        saw_username = true
+                    }
+                }
+                offset = attr.next_off
+            },
+        }
+    }
+
+    if !saw_username {
+        fail StunError.MissingUsername
+    }
+    if !saw_mi && !saw_mi256 {
+        fail StunError.MissingIntegrity
+    }
+
+    ParsedBindingRequest {
+        use_candidate: use_candidate,
+        saw_username: saw_username,
+        tx_off: hdr.tx_off,
+        mi_attr_off: mi_attr_off,
+        mi_val_off: mi_val_off,
+        mi_len: mi_len,
+        mi_is_sha256: mi_is_sha256,
+        has_fp: saw_fp,
+        fp_valid: fp_valid,
+    }
+}
+
+pub fn parse_binding_response(pkt: [u8]) -> ParsedBindingResponse fails { StunError } {
+    let hdr: StunHeader = parse_header(pkt)?
+    let is_error: bool = hdr.msg_type == STUN_METHOD_BINDING_ERROR_RESPONSE
+    if hdr.msg_type != STUN_METHOD_BINDING_RESPONSE && !is_error {
+        fail StunError.UnexpectedMethod
+    }
+
+    let error_code: u16 = 0
+    let saw_mi: bool = false
+    let saw_mi256: bool = false
+    let saw_fp: bool = false
+    let fp_valid: bool = false
+    let mi_attr_off: u64 = 0
+    let mi_val_off: u64 = 0
+    let mi_len: u16 = 0
+    let mi_is_sha256: bool = false
+
+    let offset: u64 = STUN_HEADER_LEN
+    let done: bool = false
+    while !done {
+        let maybe_attr: Option<StunAttr> = next_attr(pkt, hdr.end, offset)?
+        match maybe_attr {
+            .None => {
+                done = true
+            },
+            .Some(attr) => {
+                if saw_fp {
+                    fail StunError.BadFingerprint
+                }
+                if attr.attr_type == STUN_ATTR_MESSAGE_INTEGRITY {
+                    if saw_mi || saw_mi256 || attr.attr_len.to_u64() != STUN_MI_LEN {
+                        fail StunError.BadIntegrity
+                    }
+                    saw_mi = true
+                    mi_attr_off = attr.attr_off
+                    mi_val_off = attr.val_off
+                    mi_len = attr.attr_len
+                    mi_is_sha256 = false
+                } else if attr.attr_type == STUN_ATTR_MESSAGE_INTEGRITY_SHA256 {
+                    if saw_mi256 || attr.attr_len.to_u64() != STUN_MI_SHA256_LEN {
+                        fail StunError.BadIntegrity
+                    }
+                    saw_mi256 = true
+                    mi_attr_off = attr.attr_off
+                    mi_val_off = attr.val_off
+                    mi_len = attr.attr_len
+                    mi_is_sha256 = true
+                } else if attr.attr_type == STUN_ATTR_FINGERPRINT {
+                    if (!saw_mi && !saw_mi256) || !verify_fingerprint(pkt, attr.attr_off, attr.val_off, attr.attr_len) {
+                        fail StunError.BadFingerprint
+                    }
+                    saw_fp = true
+                    fp_valid = true
+                } else if is_error && !saw_mi && !saw_mi256 && attr.attr_type == STUN_ATTR_ERROR_CODE {
+                    error_code = parse_error_code(pkt, attr.val_off, attr.attr_len)?
+                }
+                offset = attr.next_off
+            },
+        }
+    }
+
+    if !saw_mi && !saw_mi256 {
+        fail StunError.MissingIntegrity
+    }
+    if is_error && error_code == 0 {
+        fail StunError.BadErrorCode
+    }
+
+    ParsedBindingResponse {
+        is_error: is_error,
+        error_code: error_code,
+        tx_off: hdr.tx_off,
+        mi_attr_off: mi_attr_off,
+        mi_val_off: mi_val_off,
+        mi_len: mi_len,
+        mi_is_sha256: mi_is_sha256,
+        has_fp: saw_fp,
+        fp_valid: fp_valid,
+    }
+}
+
+// ---- STUN packet builders ----
+
+pub fn build_username(remote_ufrag: [u8], local_ufrag: [u8]) -> std.bytes.Bytes fails { StunError } {
+    if remote_ufrag.len() == 0 || local_ufrag.len() == 0 {
+        fail StunError.InvalidArg
+    }
+    if remote_ufrag.len() + 1 + local_ufrag.len() > STUN_MAX_USERNAME_LEN {
+        fail StunError.InvalidArg
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(remote_ufrag)
+    out.push_byte(0x3A) // ':'
+    out.push_bytes(local_ufrag)
+    out
+}
+
+pub fn push_xor_mapped_addr(mut out: std.bytes.Bytes, addr: PeerAddr, tx_id: [u8]) fails { StunError } {
+    if tx_id.len() < STUN_TX_ID_LEN {
+        fail StunError.InvalidArg
+    }
+    let xport: u16 = addr.port ^ (STUN_MAGIC_COOKIE >> 16).to_u16()
+    let is_v6_native: bool = match addr.family {
+        IpFamily.V4 => false,
+        IpFamily.V6 => !is_ipv4_mapped_ipv6(addr.v6_w0, addr.v6_w1, addr.v6_w2),
+    }
+
+    out.push_u16_be(STUN_ATTR_XOR_MAPPED_ADDRESS)
+    if !is_v6_native {
+        let host_ip4: u32 = match addr.family {
+            IpFamily.V4 => addr.v4,
+            IpFamily.V6 => addr.v6_w3,
+        }
+        out.push_u16_be(8)
+        out.push_byte(0x00)
+        out.push_byte(0x01)
+        out.push_u16_be(xport)
+        out.push_u32_be(host_ip4 ^ STUN_MAGIC_COOKIE)
+    } else {
+        out.push_u16_be(20)
+        out.push_byte(0x00)
+        out.push_byte(0x02)
+        out.push_u16_be(xport)
+        out.push_u32_be(addr.v6_w0 ^ STUN_MAGIC_COOKIE)
+        out.push_u32_be(addr.v6_w1 ^ read_be32(tx_id, 0))
+        out.push_u32_be(addr.v6_w2 ^ read_be32(tx_id, 4))
+        out.push_u32_be(addr.v6_w3 ^ read_be32(tx_id, 8))
+    }
+}
+
+pub fn append_fingerprint(mut out: std.bytes.Bytes) fails { StunError } {
+    if out.len() < STUN_HEADER_LEN {
+        fail StunError.TooShort
+    }
+    let pos: u64 = out.len()
+    let total_body: u16 = (pos - STUN_HEADER_LEN + 8).to_u16()
+    patch_be16(mut out, 2, total_body)
+    let fp: u32 = stun_fingerprint(out.view_of())
+    out.push_u16_be(STUN_ATTR_FINGERPRINT)
+    out.push_u16_be(4)
+    out.push_u32_be(fp)
+}
+
+pub fn finalize_mi_and_fingerprint(mut out: std.bytes.Bytes, hmac_val: [u8], use_sha256: bool) fails { StunError } {
+    if out.len() < STUN_HEADER_LEN {
+        fail StunError.TooShort
+    }
+    if use_sha256 {
+        if hmac_val.len() != STUN_MI_SHA256_LEN {
+            fail StunError.InvalidArg
+        }
+        out.push_u16_be(STUN_ATTR_MESSAGE_INTEGRITY_SHA256)
+        out.push_u16_be(32)
+        out.push_bytes(hmac_val)
+    } else {
+        if hmac_val.len() != STUN_MI_LEN {
+            fail StunError.InvalidArg
+        }
+        out.push_u16_be(STUN_ATTR_MESSAGE_INTEGRITY)
+        out.push_u16_be(20)
+        out.push_bytes(hmac_val)
+    }
+    append_fingerprint(mut out)?
+}
+
+// Builds a STUN Binding Request up to (not including) MESSAGE-INTEGRITY.
+// Header message length is pre-set to include the trailing 24-byte MI attribute so the
+// returned buffer can be passed directly to external HMAC-SHA1.
+pub fn build_binding_request_unsigned(
+    username: [u8],
+    tie_breaker: u64,
+    tx_id: [u8],
+) -> std.bytes.Bytes fails { StunError } {
+    if username.len() == 0 || username.len() > STUN_MAX_USERNAME_LEN {
+        fail StunError.InvalidArg
+    }
+    if tx_id.len() != STUN_TX_ID_LEN {
+        fail StunError.InvalidArg
+    }
+    let uname_len: u64 = username.len()
+    let uname_padded: u64 = pad4(uname_len)
+    // Header(20) + USERNAME(4+padded) + PRIORITY(8) + ICE-CONTROLLED(12) + MI(24)
+    let mi_off: u64 = STUN_HEADER_LEN + 4 + uname_padded + 8 + 12
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u16_be(STUN_METHOD_BINDING_REQUEST)
+    out.push_u16_be((mi_off - STUN_HEADER_LEN + 24).to_u16())
+    out.push_u32_be(STUN_MAGIC_COOKIE)
+    out.push_bytes(tx_id)
+
+    // USERNAME
+    out.push_u16_be(STUN_ATTR_USERNAME)
+    out.push_u16_be(uname_len.to_u16())
+    out.push_bytes(username)
+    push_zero_bytes(mut out, uname_padded - uname_len)
+
+    // PRIORITY
+    out.push_u16_be(STUN_ATTR_PRIORITY)
+    out.push_u16_be(4)
+    out.push_u32_be(STUN_DEFAULT_PRIORITY)
+
+    // ICE-CONTROLLED
+    out.push_u16_be(STUN_ATTR_ICE_CONTROLLED)
+    out.push_u16_be(8)
+    push_be64(mut out, tie_breaker)
+
+    out
+}
+
+pub fn build_binding_request(
+    remote_ufrag: [u8],
+    local_ufrag: [u8],
+    tie_breaker: u64,
+    tx_id: [u8],
+    mi_hmac_sha1: [u8],
+) -> std.bytes.Bytes fails { StunError } {
+    let uname: std.bytes.Bytes = build_username(remote_ufrag, local_ufrag)?
+    let out: std.bytes.Bytes = build_binding_request_unsigned(uname.view_of(), tie_breaker, tx_id)?
+    finalize_mi_and_fingerprint(mut out, mi_hmac_sha1, false)?
+    out
+}
+
+// Builds a STUN Binding Success Response up to (not including) MESSAGE-INTEGRITY / MI-SHA256.
+// Header message length is pre-set to include the trailing MI (24 B) or MI-SHA256 (36 B) attribute.
+pub fn build_binding_response_unsigned(
+    tx_id: [u8],
+    mapped: PeerAddr,
+    use_sha256: bool,
+) -> std.bytes.Bytes fails { StunError } {
+    if tx_id.len() != STUN_TX_ID_LEN {
+        fail StunError.InvalidArg
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_u16_be(STUN_METHOD_BINDING_RESPONSE)
+    out.push_u16_be(0)
+    out.push_u32_be(STUN_MAGIC_COOKIE)
+    out.push_bytes(tx_id)
+
+    push_xor_mapped_addr(mut out, mapped, tx_id)?
+    let mi_attr_total: u64 = if use_sha256 { 36 } else { 24 }
+    let body_len: u16 = (out.len() - STUN_HEADER_LEN + mi_attr_total).to_u16()
+    patch_be16(mut out, 2, body_len)
+    out
+}
+
+pub fn build_binding_response(
+    tx_id: [u8],
+    mapped: PeerAddr,
+    mi_hmac: [u8],
+    use_sha256: bool,
+) -> std.bytes.Bytes fails { StunError } {
+    let out: std.bytes.Bytes = build_binding_response_unsigned(tx_id, mapped, use_sha256)?
+    finalize_mi_and_fingerprint(mut out, mi_hmac, use_sha256)?
+    out
+}

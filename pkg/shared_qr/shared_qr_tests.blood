@@ -1,0 +1,129 @@
+// Tests for shared_qr (QR Code encoder ported from shared/MiniQr.c).
+
+fn bytes_of_ascii(s: str) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    let n: u64 = s.len()
+    loop (i: u64 = 0) {
+        if i >= n {
+            break out
+        }
+        out.push(s.byte(i))
+        continue(i + 1)
+    }
+}
+
+fn repeat_byte(b: u8, count: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.new()
+    loop (i: u64 = 0) {
+        if i >= count {
+            break out
+        }
+        out.push(b)
+        continue(i + 1)
+    }
+}
+
+test "encode empty payload produces valid v1 qr" {
+    let empty: Vec<u8> = Vec.new()
+    let res: Option<Vec<u8>> = encode(empty)
+    match res {
+        .Some(buf) => {
+            assert buf.len() == BUF_LEN
+            assert get_size(buf) == 21
+            // Top-left finder pattern corners are dark, center is dark, inner ring light
+            assert get_module(buf, 0, 0)
+            assert get_module(buf, 6, 0)
+            assert get_module(buf, 0, 6)
+            assert get_module(buf, 3, 3)
+            assert !get_module(buf, 1, 1)
+            // Dark module at (8, size - 8)
+            assert get_module(buf, 8, 13)
+            // Out of bounds returns false
+            assert !get_module(buf, -1, 0)
+            assert !get_module(buf, 21, 0)
+            assert !get_module(buf, 0, 21)
+        },
+        .None => assert false,
+    }
+}
+
+test "encode alphanumeric payload selects v1 and sets timing patterns" {
+    let data: Vec<u8> = bytes_of_ascii("HELLO WORLD")
+    let res: Option<Vec<u8>> = encode(data)
+    match res {
+        .Some(buf) => {
+            let size: u64 = get_size(buf)
+            assert size == 21
+            // Timing pattern on row 6 and col 6 alternates dark/light
+            assert get_module(buf, 6, 8)
+            assert !get_module(buf, 6, 9)
+            assert get_module(buf, 6, 10)
+            assert get_module(buf, 8, 6)
+            assert !get_module(buf, 9, 6)
+            assert get_module(buf, 10, 6)
+            // Dark module at (8, size - 8)
+            assert get_module(buf, 8, size.to_i64() - 8)
+        },
+        .None => assert false,
+    }
+}
+
+test "encode byte mode lowercase payload" {
+    let data: Vec<u8> = bytes_of_ascii("https://example.com/tailremote")
+    let res: Option<Vec<u8>> = encode(data)
+    match res {
+        .Some(buf) => {
+            let size: u64 = get_size(buf)
+            assert size >= 25
+            assert size <= MAX_SIZE
+            // Top-right and bottom-left finder patterns
+            let s: i64 = size.to_i64()
+            assert get_module(buf, s - 1, 0)
+            assert get_module(buf, s - 4, 3)
+            assert get_module(buf, 0, s - 1)
+            assert get_module(buf, 3, s - 4)
+        },
+        .None => assert false,
+    }
+}
+
+test "encode max capacity and reject overflow" {
+    // Max byte payload = 271 (Version 10)
+    let max_bytes: Vec<u8> = repeat_byte(97, MAX_DATA_LEN)
+    match encode(max_bytes) {
+        .Some(buf) => assert get_size(buf) == MAX_SIZE,
+        .None => assert false,
+    }
+
+    // 272 bytes exceeds Version 10 byte capacity
+    let too_many_bytes: Vec<u8> = repeat_byte(97, MAX_DATA_LEN + 1)
+    match encode(too_many_bytes) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+
+    // Max alphanumeric payload = 395 (Version 10)
+    let max_alnum: Vec<u8> = repeat_byte(65, MAX_ALNUM_LEN)
+    match encode(max_alnum) {
+        .Some(buf) => assert get_size(buf) == MAX_SIZE,
+        .None => assert false,
+    }
+
+    // 396 alphanumeric chars exceeds Version 10 capacity
+    let too_many_alnum: Vec<u8> = repeat_byte(65, MAX_ALNUM_LEN + 1)
+    match encode(too_many_alnum) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}
+
+test "get_size and get_module reject invalid buffers" {
+    let empty: Vec<u8> = Vec.new()
+    assert get_size(empty) == 0
+    assert !get_module(empty, 0, 0)
+
+    let bad: Vec<u8> = Vec.new()
+    bad.push(20)
+    assert get_size(bad) == 0
+    assert !get_module(bad, 0, 0)
+}
