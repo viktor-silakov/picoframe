@@ -1015,8 +1015,8 @@ priv fn tick_one_session(
 
 pub fn host_tick(mut state: HostState) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
     state.tick_count = state.tick_count + 1u64
-    let send_sr: bool = (state.tick_count % 125u64) == 0u64
-    let poll_cursor: bool = (state.tick_count % 2u64) == 0u64
+    let send_sr: bool = (state.tick_count % 500u64) == 0u64
+    let poll_cursor: bool = (state.tick_count % 8u64) == 0u64
     let adapt_bwe: bool = (state.tick_count % BWE_ADAPT_TICKS) == 0u64
 
     let next_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
@@ -2686,7 +2686,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         let def_cfg: tr_http_server.LoopConfig = tr_http_server.loop_config_default()
         let loop_cfg = tr_http_server.LoopConfig {
             max_requests: cli.max_requests,
-            tick_ms: def_cfg.tick_ms,
+            tick_ms: 2u64,
             max_body_bytes: def_cfg.max_body_bytes,
         }
 
