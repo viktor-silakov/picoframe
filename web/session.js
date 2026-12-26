@@ -354,10 +354,12 @@ export function initSession({
       };
       const stream = new MediaStream();
       let firstFrameReady = false;
+      let awaitingUserPlay = false;
       const isStreamReady = () => video.srcObject === stream && video.videoWidth > 0 && video.readyState >= 2;
       const markFirstFrameReady = () => {
-        if (firstFrameReady) return;
+        if (firstFrameReady || video.paused || !(video.videoWidth > 0)) return;
         firstFrameReady = true;
+        awaitingUserPlay = false;
         clearFirstFrameWatchdog(session, true);
         const acknowledge = () => session.sendRaw('video-ready');
         if (channel.readyState === 'open') acknowledge();
@@ -391,7 +393,7 @@ export function initSession({
         checkFirstFrame();
       };
       const scheduleFirstFrameWatchdog = () => {
-        if (firstFrameReady || session.firstFrameTimer || current !== session ||
+        if (firstFrameReady || awaitingUserPlay || session.firstFrameTimer || current !== session ||
             document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
         if (checkFirstFrame()) {
           ensureVideoPlaying();
@@ -399,14 +401,16 @@ export function initSession({
         }
         session.firstFrameTimer = setTimeout(async () => {
           session.firstFrameTimer = null;
-          if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
-          if (checkFirstFrame() || isStreamReady()) {
-            markFirstFrameReady();
+          if (current !== session || firstFrameReady || awaitingUserPlay || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+          if (checkFirstFrame()) {
+            return;
+          }
+          if (isStreamReady() && video.paused) {
             ensureVideoPlaying();
             return;
           }
           const diagBefore = await readSessionVideoDiag(pc);
-          if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+          if (current !== session || firstFrameReady || awaitingUserPlay || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
           const keyframeRequested = (!diagBefore || !diagBefore.framesDecoded) &&
             Boolean(session.sendRaw('request-keyframe'));
           if (!keyframeRequested && (!diagBefore || !diagBefore.framesDecoded) && channel.readyState !== 'open') {
@@ -418,14 +422,16 @@ export function initSession({
           const retryWaitMs = 2500 + startupRecoveryAttempts * 2000;
           session.firstFrameTimer = setTimeout(async () => {
             session.firstFrameTimer = null;
-            if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
-            if (checkFirstFrame() || isStreamReady()) {
-              markFirstFrameReady();
+            if (current !== session || firstFrameReady || awaitingUserPlay || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+            if (checkFirstFrame()) {
+              return;
+            }
+            if (isStreamReady() && video.paused) {
               ensureVideoPlaying();
               return;
             }
             const diagAfter = await readSessionVideoDiag(pc);
-            if (current !== session || firstFrameReady || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
+            if (current !== session || firstFrameReady || awaitingUserPlay || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
             const hostCodecs = Array.isArray(getHost()?.codecs) ? getHost().codecs : [];
             const hostSupportsH264 = hostCodecs.length === 0 || hostCodecs.includes('H264');
             if (hevcTracker.record({
@@ -493,6 +499,8 @@ export function initSession({
       };
       const showStartVideoFallback = () => {
         if (current !== session || firstFrameReady) return;
+        awaitingUserPlay = true;
+        clearFirstFrameWatchdog(session, true);
         const startBtn = $('startVideoButton');
         if (!startBtn) return;
         startBtn.hidden = false;
@@ -500,6 +508,7 @@ export function initSession({
         if (titleEl) titleEl.textContent = 'Click to start video';
         startBtn.onclick = () => {
           if (current !== session || video.srcObject !== stream) return;
+          awaitingUserPlay = false;
           autoplayBlocked = false;
           syncVideoAudioState();
           refreshSound();
@@ -518,7 +527,12 @@ export function initSession({
                 startBtn.hidden = true;
                 checkFirstFrame();
               }
-            }).catch(() => {});
+            }).catch(() => {
+              if (current === session) {
+                awaitingUserPlay = true;
+                startBtn.hidden = false;
+              }
+            });
           });
         };
       };

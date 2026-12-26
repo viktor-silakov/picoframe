@@ -2215,6 +2215,7 @@ int32_t tr_mac_open_viewer(
         [win setContentView:webView];
         [win makeFirstResponder:webView];
 
+        [app finishLaunching];
         [win makeKeyAndOrderFront:nil];
         [app activateIgnoringOtherApps:YES];
 
