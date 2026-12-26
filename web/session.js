@@ -678,8 +678,9 @@ export function initSession({
       const preferHdr = wantHdr && hasMain10HEVC(localCodecs);
       const requestFps = prefs.fps;
       const offerFps = getOfferFps();
-      const autoHEVC = !preferHdr && effectiveCodec === 'auto' &&
-        await supportsEfficientHEVC(hostCodecsUpper.map((c) => (c === 'HEVC' ? 'H265' : c)), localCodecs, streamGeometry, requestFps);
+      // Default Auto to H.264 for universal WKWebView/WebRTC decode reliability;
+      // HEVC remains selectable explicitly via Codec = HEVC (or HDR).
+      const autoHEVC = false;
       const preferred = codecName(preferHdr ? 'H265' : (effectiveCodec === 'auto' ? (autoHEVC ? 'H265' : 'H264') : effectiveCodec));
       if (localCodecs.length && transceiver.setCodecPreferences) {
         transceiver.setCodecPreferences(sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr));
