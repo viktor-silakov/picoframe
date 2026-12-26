@@ -21,6 +21,22 @@ const ALLOWED_CURSOR_SHAPES = new Set([
   'nesw-resize', 'move', 'wait', 'progress', 'crosshair', 'not-allowed', 'grab', 'grabbing',
 ]);
 
+export function normalizeVolume(value, fallback = 100) {
+  if (value === null || value === undefined || value === '') return fallback;
+  const n = Number(value);
+  if (!Number.isFinite(n)) return fallback;
+  return Math.max(0, Math.min(100, Math.round(n)));
+}
+
+export function logAudioDiag(event, { enabled, volume, sessionId = null } = {}) {
+  console.info('[picoframe:audio]', {
+    event,
+    enabled: Boolean(enabled),
+    volume: normalizeVolume(volume),
+    sessionId: sessionId || null,
+  });
+}
+
 export function initSession({
   touchViewer,
   getHost,
@@ -251,6 +267,7 @@ export function initSession({
       channel.binaryType = 'arraybuffer';
       let inputFailed = false;
       const mouseChannel = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
+      const wantAudioInitial = Boolean(prefs.audio);
       const session = {
         pc,
         isInputHealthy: () => !inputFailed && channel.readyState === 'open',
@@ -260,7 +277,7 @@ export function initSession({
           channel.send(text);
           return true;
         },
-        audio: prefs.audio,
+        audio: wantAudioInitial,
         id: null,
         offerMaxSize: null,
       };
@@ -424,9 +441,17 @@ export function initSession({
         markFirstFrameReady();
       };
       let autoplayBlocked = false;
+      const syncVideoAudioState = () => {
+        const p = getPrefs();
+        const enabled = Boolean(p?.audio);
+        const vol = normalizeVolume(p?.volume);
+        video.volume = vol / 100;
+        video.muted = autoplayBlocked || !enabled || vol === 0;
+        return { enabled, vol };
+      };
       const ensureVideoPlaying = () => {
         if (current !== session || video.srcObject !== stream) return;
-        video.muted = autoplayBlocked || !getPrefs()?.audio;
+        syncVideoAudioState();
         refreshSound();
         video.play().catch(() => {
           if (current === session && !video.muted) {
@@ -438,14 +463,20 @@ export function initSession({
         });
       };
       session.resumeVideo = ensureVideoPlaying;
+      session.clearAutoplayBlocked = () => {
+        autoplayBlocked = false;
+      };
       session.applyAudio = () => {
         autoplayBlocked = false;
         ensureVideoPlaying();
         refreshSound();
       };
       session.tryAutoUnmute = () => {
-        if (!autoplayBlocked || current !== session || !getPrefs()?.audio || !video.muted || !video.srcObject) return;
+        const p = getPrefs();
+        const vol = normalizeVolume(p?.volume);
+        if (!autoplayBlocked || current !== session || !p?.audio || vol === 0 || !video.muted || !video.srcObject) return;
         autoplayBlocked = false;
+        video.volume = vol / 100;
         video.muted = false;
         refreshSound();
         video.play().catch(() => {
@@ -545,7 +576,7 @@ export function initSession({
       if (localCodecs.length && transceiver.setCodecPreferences) {
         transceiver.setCodecPreferences(sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr));
       }
-      if (prefs.audio) pc.addTransceiver('audio', { direction: 'recvonly' });
+      if (wantAudioInitial) pc.addTransceiver('audio', { direction: 'recvonly' });
       const offerMeta = await setViewerOffer(pc, streamGeometry, offerFps, effectiveCodec, preferHdr, requestFps);
       // The browser connects to the private UDP candidate in the host answer.
       if (generation !== version) return;
@@ -553,7 +584,7 @@ export function initSession({
         sdp: pc.localDescription.sdp,
         displayID: display.id,
         fps: requestFps,
-        audio: prefs.audio,
+        audio: wantAudioInitial,
         showCursor: false,
         clientId: getClientId(),
       };
@@ -583,6 +614,14 @@ export function initSession({
       }
       await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
       if (generation !== version) return;
+      const restoredVolume = normalizeVolume(prefs.volume);
+      video.volume = restoredVolume / 100;
+      video.muted = !wantAudioInitial || restoredVolume === 0;
+      logAudioDiag('reconnect-restore', {
+        enabled: wantAudioInitial,
+        volume: restoredVolume,
+        sessionId: session.id,
+      });
       onSessionReady?.();
       $('sound').disabled = false;
       ensureVideoPlaying();

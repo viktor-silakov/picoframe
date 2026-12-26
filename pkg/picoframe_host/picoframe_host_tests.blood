@@ -1025,3 +1025,196 @@ test "host_tick attaches accepted tcp_media_listener connection to newest sessio
         assert state.sessions[0].rtc.tcp_conn.is_some()
     }
 }
+
+test "per-session audio mute stops audio without disrupting video or other sessions" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_audiomute")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+
+        let offer_jb1 = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb1.obj_begin()
+        offer_jb1.kv_str("sdp", t_offer_with_audio_sdp())
+        offer_jb1.kv_int("fps", 60i64)
+        offer_jb1.kv_bool("audio", true)
+        offer_jb1.obj_end()
+        let offer_bytes1: Vec<u8> = std.bytes.of_str(offer_jb1.take() ?? "{}")
+        let r1 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes1.view_of(), false)
+        assert r1.status == 200i64
+        let v1: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(r1.body.view_of())?)?
+        let s1: str = t_field_str(v1, "sessionID")
+
+        let offer_jb2 = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb2.obj_begin()
+        offer_jb2.kv_str("sdp", t_offer_with_audio_sdp())
+        offer_jb2.kv_int("fps", 60i64)
+        offer_jb2.kv_bool("audio", true)
+        offer_jb2.obj_end()
+        let offer_bytes2: Vec<u8> = std.bytes.of_str(offer_jb2.take() ?? "{}")
+        let r2 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes2.view_of(), false)
+        assert r2.status == 200i64
+        let v2: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(r2.body.view_of())?)?
+        let s2: str = t_field_str(v2, "sessionID")
+
+        assert state.sessions.len_linear() == 2u64
+        let s1_cap_before: i64 = state.sessions[0].capture_handle
+        let s2_cap_before: i64 = state.sessions[1].capture_handle
+
+        // Mute s1 via POST /api/sessions/<s1>/stream {"audio": false}
+        let mute_bytes: Vec<u8> = std.bytes.of_str("{\"audio\":false}")
+        let mute_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), mute_bytes.view_of(), false)
+        assert mute_resp.status == 200i64
+        let mute_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(mute_resp.body.view_of())?)?
+        assert !t_field_bool(mute_val, "audio")
+
+        // Verify s1 stats show audioEnabled: false, capture_handle preserved, and s2 untouched
+        let st1_muted = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_muted.status == 200i64
+        let st1_muted_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st1_muted.body.view_of())?)?
+        assert !t_field_bool(st1_muted_val, "audioEnabled")
+        let pkts_before: i64 = t_field_i64(st1_muted_val, "audioPacketsSent")
+
+        let st2_check = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s2/stats", "", ""), empty_body, false)
+        assert st2_check.status == 200i64
+        let st2_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st2_check.body.view_of())?)?
+        assert t_field_bool(st2_val, "audioEnabled")
+
+        // Run host_tick several times while s1 is muted -> audioPacketsSent must not grow
+        let t: u64 = 0u64
+        while t < 5u64 {
+            assert host_tick(mut state)
+            t = t + 1u64
+        }
+
+        let st1_after_ticks = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_after_ticks.status == 200i64
+        let st1_after_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st1_after_ticks.body.view_of())?)?
+        assert !t_field_bool(st1_after_val, "audioEnabled")
+        assert t_field_i64(st1_after_val, "audioPacketsSent") == pkts_before
+
+        // Verify capture handles were not disrupted (no restart on mute)
+        match find_session_index(state.sessions, s1) {
+            .Some(idx1) => assert state.sessions[idx1].capture_handle == s1_cap_before,
+            .None => assert false,
+        }
+        match find_session_index(state.sessions, s2) {
+            .Some(idx2) => {
+                assert state.sessions[idx2].capture_handle == s2_cap_before
+                assert state.sessions[idx2].audio_enabled
+            }
+            .None => assert false,
+        }
+
+        // Unmute s1 via POST /api/sessions/<s1>/stream {"audio": true}
+        let unmute_bytes: Vec<u8> = std.bytes.of_str("{\"audio\":true}")
+        let unmute_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), unmute_bytes.view_of(), false)
+        assert unmute_resp.status == 200i64
+        let unmute_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(unmute_resp.body.view_of())?)?
+        assert t_field_bool(unmute_val, "audio")
+
+        let st1_unmuted = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_unmuted.status == 200i64
+        let st1_unmuted_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st1_unmuted.body.view_of())?)?
+        assert t_field_bool(st1_unmuted_val, "audioEnabled")
+    }
+}
+
+test "reconnect starting muted audio=false then unmuting via stream and audio renegotiation" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_audioreconn")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+
+        // Session A starts muted (audio: false)
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.kv_int("fps", 60i64)
+        offer_jb.kv_bool("audio", false)
+        offer_jb.obj_end()
+        let offer_bytes: Vec<u8> = std.bytes.of_str(offer_jb.take() ?? "{}")
+        let offer_resp = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert offer_resp.status == 200i64
+        let offer_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(offer_resp.body.view_of())?)?
+        let sid: str = t_field_str(offer_val, "sessionID")
+
+        // Verify audioEnabled is false initially
+        let stats0 = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$sid/stats", "", ""), empty_body, false)
+        assert stats0.status == 200i64
+        let stats0_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(stats0.body.view_of())?)?
+        assert !t_field_bool(stats0_val, "audioEnabled")
+
+        // Unmute via POST /api/sessions/<id>/audio (SDP renegotiation)
+        let aud_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        aud_jb.obj_begin()
+        aud_jb.kv_str("sdp", t_offer_with_audio_sdp())
+        aud_jb.obj_end()
+        let aud_bytes: Vec<u8> = std.bytes.of_str(aud_jb.take() ?? "{}")
+        let aud_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$sid/audio", "", ""), aud_bytes.view_of(), false)
+        assert aud_resp.status == 200i64
+        let aud_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(aud_resp.body.view_of())?)?
+        assert t_field_str(aud_val, "sdp").contains("opus/48000/2")
+
+        let stats1 = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$sid/stats", "", ""), empty_body, false)
+        assert stats1.status == 200i64
+        let stats1_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(stats1.body.view_of())?)?
+        assert t_field_bool(stats1_val, "audioEnabled")
+
+        // Session B starts muted (audio: false), then unmutes directly via POST /api/sessions/<id>/stream {"audio": true}
+        let offer_jb2 = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb2.obj_begin()
+        offer_jb2.kv_str("sdp", t_offer_with_audio_sdp())
+        offer_jb2.kv_int("fps", 60i64)
+        offer_jb2.kv_bool("audio", false)
+        offer_jb2.obj_end()
+        let offer_bytes2: Vec<u8> = std.bytes.of_str(offer_jb2.take() ?? "{}")
+        let offer_resp2 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes2.view_of(), false)
+        assert offer_resp2.status == 200i64
+        let offer_val2: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(offer_resp2.body.view_of())?)?
+        let sid2: str = t_field_str(offer_val2, "sessionID")
+
+        let stats2_init = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$sid2/stats", "", ""), empty_body, false)
+        assert stats2_init.status == 200i64
+        let stats2_init_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(stats2_init.body.view_of())?)?
+        assert !t_field_bool(stats2_init_val, "audioEnabled")
+
+        let stream_unmute: Vec<u8> = std.bytes.of_str("{\"audio\":true}")
+        let stream_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$sid2/stream", "", ""), stream_unmute.view_of(), false)
+        assert stream_resp.status == 200i64
+        let stream_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(stream_resp.body.view_of())?)?
+        assert t_field_bool(stream_val, "audio")
+
+        let stats2_after = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$sid2/stats", "", ""), empty_body, false)
+        assert stats2_after.status == 200i64
+        let stats2_after_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(stats2_after.body.view_of())?)?
+        assert t_field_bool(stats2_after_val, "audioEnabled")
+    }
+}

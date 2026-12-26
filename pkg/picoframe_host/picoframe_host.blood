@@ -48,6 +48,7 @@ pub linear struct ActiveSession {
     pub applied_bitrate_kbps: u32,
     pub max_bitrate_kbps: u32,
     pub audio_enabled: bool,
+    pub audio_capture_active: bool,
     pub hevc: bool,
     pub show_cursor: bool,
     pub cursor_embedded_sent: bool,
@@ -1053,6 +1054,20 @@ pub fn compute_adapted_bitrate_kbps(
     }
 }
 
+priv fn drain_audio_packets(handle: i64, max_packets: u64) needs { tr_macos.MacSys } {
+    if handle <= 0i64 {
+        return
+    }
+    let i: u64 = 0u64
+    while i < max_packets {
+        match (try tr_macos.audio_poll_packet(handle)) {
+            .Ok(.Some(_)) => {}
+            _ => break,
+        }
+        i = i + 1u64
+    }
+}
+
 priv fn tick_one_session(
     mut sess: ActiveSession,
     current_tick: u64,
@@ -1106,6 +1121,9 @@ priv fn tick_one_session(
                 }
                 af = af + 1u64
             }
+        } else if sess.audio_capture_active {
+            // Drain stale buffered packets so the audio ring does not fill while muted.
+            drain_audio_packets(sess.capture_handle, 8u64)
         }
     }
 
@@ -1496,6 +1514,7 @@ priv fn restart_session_capture(mut sess: ActiveSession) needs { tr_macos.MacSys
         sess.audio_enabled,
         sess.show_cursor,
     )
+    sess.audio_capture_active = sess.capture_handle > 0i64 && sess.audio_enabled
 }
 
 // ---------- Settings & path helpers ----------
@@ -1658,6 +1677,7 @@ priv fn handle_offer_post(
         applied_bitrate_kbps: bitrate_kbps,
         max_bitrate_kbps: bitrate_kbps,
         audio_enabled: audio_enabled,
+        audio_capture_active: cap_handle > 0i64 && audio_enabled,
         hevc: want_hevc,
         show_cursor: show_cursor,
         cursor_embedded_sent: false,
@@ -1704,7 +1724,7 @@ priv fn handle_session_request(
     mut state: HostState,
     req: Request,
     body: [u8],
-) -> tr_http_server.HttpResponseData needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
     let rest: str = str_slice_range(req.path, 14u64, req.path.len())
     let parts: Vec<str> = rest.split("/")
     if parts.len() == 0u64 || parts[0].len() == 0u64 {
@@ -1739,6 +1759,7 @@ priv fn handle_session_request(
             .None => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
         }
         let st: RtcSessionStats = rtc_session_stats(state.sessions[idx].rtc)
+        let audio_en: bool = state.sessions[idx].audio_enabled
         let jb = tr_json.JsonBuilder.with_capacity(256u64)
         jb.obj_begin()
         jb.kv_uint("packetsSent", st.packets_sent)
@@ -1746,6 +1767,7 @@ priv fn handle_session_request(
         jb.kv_uint("packetsRecv", st.packets_recv)
         jb.kv_uint("framesSent", st.frames_sent)
         jb.kv_uint("audioPacketsSent", st.audio_packets_sent)
+        jb.kv_bool("audioEnabled", audio_en)
         jb.kv_bool("dtlsEstablished", st.dtls_established)
         jb.kv_bool("iceNominated", st.ice_nominated)
         jb.kv_uint("targetBitrateBps", st.target_bitrate_bps)
@@ -1779,11 +1801,14 @@ priv fn handle_session_request(
         let ans_res: Result<str, SdpError> = try rtc_session_renegotiate_offer(mut sess.rtc, offer_sdp)
         match ans_res {
             .Ok(ans) => {
-                let was_audio: bool = sess.audio_enabled
                 sess.audio_enabled = true
-                if !was_audio && sess.capture_handle > 0i64 {
+                if sess.capture_handle > 0i64 && !sess.audio_capture_active {
                     restart_session_capture(mut sess)
+                    if sess.capture_handle > 0i64 {
+                        sess.audio_capture_active = true
+                    }
                 }
+                std.sys.Stdio.eprintln("[diag] audio_renegotiate session=${sess.id} enabled=true")
                 state.sessions.push_linear(move sess)
                 let jb = tr_json.JsonBuilder.with_capacity(256u64 + ans.len())
                 jb.obj_begin()
@@ -1843,11 +1868,42 @@ priv fn handle_session_request(
             .Some(sc) => apply_session_show_cursor(mut sess, sc, !fps_changed)
             .None => {}
         }
+        let audio_opt: Option<bool> = json_get_bool(parsed, "audio")
+        match audio_opt {
+            .Some(want_audio) => {
+                sess.audio_enabled = want_audio
+            }
+            .None => {}
+        }
         if fps_changed && sess.capture_handle > 0i64 {
             restart_session_capture(mut sess)
         }
+        match audio_opt {
+            .Some(want_audio) => {
+                if sess.capture_handle > 0i64 {
+                    if !want_audio {
+                        // Keep audio capture active so unmuting later resumes with zero video interruption.
+                        drain_audio_packets(sess.capture_handle, 64u64)
+                    } else if sess.audio_capture_active {
+                        drain_audio_packets(sess.capture_handle, 64u64)
+                    } else {
+                        restart_session_capture(mut sess)
+                        if sess.capture_handle > 0i64 {
+                            sess.audio_capture_active = true
+                        }
+                    }
+                }
+                std.sys.Stdio.eprintln("[diag] audio_stream session=${sess.id} enabled=${want_audio} audioPacketsSent=${sess.rtc.stats.audio_packets_sent}")
+            }
+            .None => {}
+        }
+        let resp_audio: bool = sess.audio_enabled
         state.sessions.push_linear(move sess)
-        return json_response(200i64, "{}", "")
+        let jb = tr_json.JsonBuilder.with_capacity(64u64)
+        jb.obj_begin()
+        jb.kv_bool("audio", resp_audio)
+        jb.obj_end()
+        return json_response(200i64, take_json_or_empty(move jb), "")
     }
 
     if action == "display" {
@@ -2192,7 +2248,7 @@ pub fn host_handle_request(
     req: Request,
     body: [u8],
     is_direct: bool,
-) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
     state.last_active_tick = state.tick_count
     let enforce_auth: bool = is_direct && state.direct_token.len() > 0u64
 
@@ -2394,7 +2450,7 @@ pub fn handle_http_request(
     web_dir: str,
     direct_token: str,
     advertised_ip: str,
-) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
     let st: HostState = host_state_new(
         web_dir,
         direct_token.len() > 0u64,

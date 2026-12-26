@@ -670,6 +670,72 @@ body.view-mode {
   background: rgba(239, 68, 68, 0.18);
   color: #fca5a5;
 }
+#toolbar .volumeControl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 30px;
+  padding: 0 8px 0 4px;
+}
+#toolbar #volumeSlider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 68px;
+  height: 18px;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+#toolbar #volumeSlider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.24);
+}
+#toolbar #volumeSlider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  margin-top: -4px;
+  border-radius: 50%;
+  border: 0;
+  background: #f4f4f5;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+  transition: transform 0.12s ease, background-color 0.12s ease;
+}
+#toolbar #volumeSlider:hover::-webkit-slider-thumb,
+#toolbar #volumeSlider:focus-visible::-webkit-slider-thumb {
+  transform: scale(1.12);
+  background: #ffffff;
+}
+#toolbar #volumeSlider::-moz-range-track {
+  height: 4px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.24);
+}
+#toolbar #volumeSlider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 0;
+  background: #f4f4f5;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+}
+#toolbar #volumeSlider:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+#toolbar #volumeValue {
+  min-width: 34px;
+  text-align: right;
+  font-size: 11.5px;
+  font-weight: 550;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+  color: rgba(244, 244, 245, 0.78);
+}
 #statsHud {
   position: absolute;
   z-index: 2;
@@ -1888,6 +1954,8 @@ body:not(.touch-mode) .touch-only {
   }
   #toolbar .disp-item { padding: 0 10px; }
   #toolbar .disp-more, #toolbar #pinBarButton, #toolbar #updateButton { width: 40px; min-width: 40px; padding: 0; }
+  #toolbar .volumeControl { height: 40px; padding: 0 6px 0 2px; gap: 4px; }
+  #toolbar #volumeSlider { width: 52px; }
   #revealBar {
     top: max(8px, env(safe-area-inset-top));
     width: 84px;
@@ -1967,6 +2035,9 @@ body:not(.touch-mode) .touch-only {
 @media (max-width: 639px) {
   #toolbar.has-quick-displays #displaySwitcher { display: none; }
   #toolbar.has-quick-displays #displayButton { display: inline-flex; }
+}
+@media (max-width: 520px) {
+  #toolbar .volumeControl { display: none; }
 }
 #keyBar {
   position: fixed;

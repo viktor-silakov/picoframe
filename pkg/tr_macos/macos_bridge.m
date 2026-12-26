@@ -1713,14 +1713,90 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
 }
 @end
 
+@interface TrAudioPrefsHandler : NSObject <WKScriptMessageHandler>
+@property(nonatomic, copy, readonly) NSString *enabledKey;
+@property(nonatomic, copy, readonly) NSString *volumeKey;
+- (instancetype)initWithEnabledKey:(NSString *)enabledKey volumeKey:(NSString *)volumeKey;
+@end
+
+@implementation TrAudioPrefsHandler
+- (instancetype)initWithEnabledKey:(NSString *)enabledKey volumeKey:(NSString *)volumeKey {
+    self = [super init];
+    if (self) {
+        _enabledKey = [enabledKey copy];
+        _volumeKey = [volumeKey copy];
+    }
+    return self;
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    if (!message || !message.frameInfo || !message.frameInfo.isMainFrame) {
+        return;
+    }
+    NSString *host = message.frameInfo.securityOrigin.host;
+    if (!host
+        || (![host isEqualToString:@"127.0.0.1"]
+            && [host caseInsensitiveCompare:@"localhost"] != NSOrderedSame
+            && ![host isEqualToString:@"::1"])) {
+        return;
+    }
+    if (![message.body isKindOfClass:[NSDictionary class]]) {
+        return;
+    }
+    NSDictionary *dict = (NSDictionary *)message.body;
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    id audioObj = dict[@"audio"];
+    if ([audioObj isKindOfClass:[NSNumber class]]) {
+        [defaults setBool:[(NSNumber *)audioObj boolValue] forKey:_enabledKey];
+    }
+    id volumeObj = dict[@"volume"];
+    if ([volumeObj isKindOfClass:[NSNumber class]]) {
+        double rawVol = [(NSNumber *)volumeObj doubleValue];
+        if (isfinite(rawVol)) {
+            NSInteger vol = (NSInteger)llround(rawVol);
+            if (vol < 0) vol = 0;
+            if (vol > 100) vol = 100;
+            [defaults setInteger:vol forKey:_volumeKey];
+        }
+    }
+}
+@end
+
+static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
+    NSString *trimmed = [title stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed || trimmed.length == 0) {
+        return @"TailRemote";
+    }
+    NSUInteger len = trimmed.length;
+    if (len > 128) len = 128;
+    unichar buf[128];
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar c = [trimmed characterAtIndex:i];
+        BOOL ok = (c >= 'a' && c <= 'z')
+               || (c >= 'A' && c <= 'Z')
+               || (c >= '0' && c <= '9')
+               || c == '.' || c == '_' || c == '-';
+        buf[i] = ok ? c : '_';
+    }
+    NSString *sanitized = [[NSString alloc] initWithCharacters:buf length:len];
+    return sanitized.length > 0 ? sanitized : @"TailRemote";
+}
+
 @interface TrViewerDelegate : NSObject <NSWindowDelegate>
 @property(nonatomic, weak) NSWindow *window;
+@property(nonatomic, weak) WKWebView *webView;
 - (void)quitViewer:(id)sender;
 @end
 
 @implementation TrViewerDelegate
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    WKWebView *webView = self.webView;
+    if (webView) {
+        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeAudio"];
+    }
     [NSApp stop:nil];
     NSEvent *wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
                                          location:NSZeroPoint
@@ -1804,12 +1880,57 @@ int32_t tr_mac_open_viewer(
             title = @"TailRemote";
         }
 
+        NSString *safeTitle = tr_audio_prefs_sanitize_title(title);
+        NSString *enabledKey = [NSString stringWithFormat:@"picoframe.audio.enabled.%@", safeTitle];
+        NSString *volumeKey = [NSString stringWithFormat:@"picoframe.audio.volume.%@", safeTitle];
+
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        BOOL initialAudio = YES;
+        id enabledObj = [defaults objectForKey:enabledKey];
+        if ([enabledObj isKindOfClass:[NSNumber class]]) {
+            initialAudio = [(NSNumber *)enabledObj boolValue];
+        }
+        NSInteger initialVolume = 100;
+        id volumeObj = [defaults objectForKey:volumeKey];
+        if ([volumeObj isKindOfClass:[NSNumber class]]) {
+            NSInteger v = [(NSNumber *)volumeObj integerValue];
+            if (v < 0) v = 0;
+            if (v > 100) v = 100;
+            initialVolume = v;
+        }
+
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
 
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
         cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
         cfg.preferences.elementFullscreenEnabled = YES;
+
+        TrAudioPrefsHandler *audioHandler =
+            [[TrAudioPrefsHandler alloc] initWithEnabledKey:enabledKey volumeKey:volumeKey];
+        [cfg.userContentController addScriptMessageHandler:audioHandler name:@"picoframeAudio"];
+
+        NSString *audioScriptSrc = [NSString stringWithFormat:
+            @"window.__picoframeNativeAudio = {\n"
+            @"  initial: { audio: %@, volume: %ld },\n"
+            @"  save: function(audio, volume) {\n"
+            @"    try {\n"
+            @"      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeAudio) {\n"
+            @"        window.webkit.messageHandlers.picoframeAudio.postMessage({\n"
+            @"          audio: !!audio,\n"
+            @"          volume: Math.max(0, Math.min(100, Math.round(Number(volume))))\n"
+            @"        });\n"
+            @"      }\n"
+            @"    } catch (_) {}\n"
+            @"  }\n"
+            @"};",
+            initialAudio ? @"true" : @"false",
+            (long)initialVolume];
+        WKUserScript *audioScript =
+            [[WKUserScript alloc] initWithSource:audioScriptSrc
+                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                forMainFrameOnly:YES];
+        [cfg.userContentController addUserScript:audioScript];
 
         NSRect frame = NSMakeRect(0.0, 0.0, 1280.0, 820.0);
         NSWindowStyleMask style = NSWindowStyleMaskTitled
@@ -1839,6 +1960,7 @@ int32_t tr_mac_open_viewer(
 
         TrViewerWebView *webView = [[TrViewerWebView alloc] initWithFrame:win.contentView.bounds
                                                             configuration:cfg];
+        delegate.webView = webView;
         webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         if (@available(macOS 12.0, *)) {
             webView.underPageBackgroundColor = bg;
@@ -1853,6 +1975,7 @@ int32_t tr_mac_open_viewer(
         [app activateIgnoringOtherApps:YES];
         [app run];
 
+        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeAudio"];
         [win setDelegate:nil];
         [app setMainMenu:nil];
         return 0;

@@ -9,7 +9,7 @@ import { installTransfer } from './transfer.js';
 import { installMobileUI } from './mobile-ui.js';
 import { installPanels } from './panels.js';
 import { $, initOverlay } from './overlay.js';
-import { initSession } from './session.js';
+import { initSession, logAudioDiag, normalizeVolume } from './session.js';
 
 function measureViewerHz() {
   return new Promise((resolve) => {
@@ -43,6 +43,7 @@ function measureViewerHz() {
 const DEFAULTS = {
   dataSaver: false,
   audio: true,
+  volume: 100,
   touch: 'mouse',
   view: 'fit',
   hud: false,
@@ -134,6 +135,7 @@ function startViewer() {
   function save() {
     if (!display || !prefs) return;
     writeStorage('localStorage', prefKey(), JSON.stringify(Object.fromEntries(Object.entries(prefs).filter(([key]) => key !== 'codec'))));
+    window.__picoframeNativeAudio?.save?.(Boolean(prefs.audio), normalizeVolume(prefs.volume, DEFAULTS.volume));
   }
   const setLabel = (id, text) => {
     const el = $(id);
@@ -169,30 +171,61 @@ function startViewer() {
 
   function refreshSound() {
     if (!prefs) return;
-    const active = prefs.audio && !video.muted;
+    const volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
+    prefs.volume = volume;
+    const active = Boolean(prefs.audio) && !video.muted && volume > 0;
     setLabel('sound', t('toolbar.sound'));
     $('sound').setAttribute('aria-pressed', String(active));
     $('sound').title = active ? t('toolbar.mute') : t('toolbar.unmute');
+    const slider = $('volumeSlider');
+    const valueEl = $('volumeValue');
+    if (slider) {
+      slider.value = String(volume);
+      slider.setAttribute('aria-valuetext', `${volume}%`);
+    }
+    if (valueEl) valueEl.textContent = `${volume}%`;
   }
 
   $('sound').onclick = async () => {
     const activeSession = getCurrent();
     if (!prefs || !activeSession?.id) return;
-    const enable = !(prefs.audio && !video.muted);
-    prefs.audio = enable;
-    save();
-    video.muted = !enable;
-    refreshSound();
+    const sound = $('sound');
+    const volumeNow = normalizeVolume(prefs.volume, DEFAULTS.volume);
+    const active = Boolean(prefs.audio) && !video.muted && volumeNow > 0;
+    const enable = !active;
     if (!enable) {
-      restoreStageFocus($('sound'));
+      prefs.audio = false;
+      save();
+      video.muted = true;
+      refreshSound();
+      logAudioDiag('mute', {
+        enabled: false,
+        volume: prefs.volume,
+        sessionId: activeSession.id,
+      });
+      restoreStageFocus(sound);
+      api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/stream', 'POST', {
+        audio: false,
+      }).catch(() => {});
       return;
     }
-    const sound = $('sound');
+    prefs.audio = true;
+    if (prefs.volume <= 0) prefs.volume = 50;
+    save();
+    activeSession.clearAutoplayBlocked?.();
+    video.volume = prefs.volume / 100;
+    video.muted = false;
+    refreshSound();
     sound.title = t('toolbar.sound');
+    sound.disabled = true;
     const playing = video.play().then(() => null, (error) => error);
     try {
       if (!activeSession.audio) {
-        sound.disabled = true;
+        logAudioDiag('renegotiate', {
+          enabled: true,
+          volume: prefs.volume,
+          sessionId: activeSession.id,
+        });
         activeSession.pc.addTransceiver('audio', { direction: 'recvonly' });
         await setAudioOffer(activeSession.pc);
         const answer = await api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/audio', 'POST', {
@@ -201,9 +234,23 @@ function startViewer() {
         if (getCurrent() !== activeSession) return;
         await activeSession.pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
         activeSession.audio = true;
+        video.muted = false;
+      } else {
+        logAudioDiag('unmute', {
+          enabled: true,
+          volume: prefs.volume,
+          sessionId: activeSession.id,
+        });
+        await api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/stream', 'POST', {
+          audio: true,
+        });
+        if (getCurrent() !== activeSession) return;
       }
       const playbackError = await playing;
       if (playbackError) throw playbackError;
+      if (getCurrent() !== activeSession) return;
+      video.muted = false;
+      refreshSound();
     } catch (error) {
       if (getCurrent() !== activeSession) return;
       video.muted = true;
@@ -211,11 +258,59 @@ function startViewer() {
       save();
       refreshSound();
       sound.title = t('toolbar.unmute');
+      if (activeSession.audio) {
+        api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/stream', 'POST', {
+          audio: false,
+        }).catch(() => {});
+      }
     } finally {
       if (getCurrent() === activeSession) sound.disabled = false;
       restoreStageFocus(sound);
     }
   };
+
+  const volumeSlider = $('volumeSlider');
+  if (volumeSlider) {
+    let pointerSliding = false;
+    volumeSlider.addEventListener('pointerdown', () => {
+      pointerSliding = true;
+    });
+    volumeSlider.addEventListener('input', () => {
+      if (!prefs) return;
+      const prevVolume = normalizeVolume(prefs.volume, DEFAULTS.volume);
+      const nextVolume = normalizeVolume(volumeSlider.value, DEFAULTS.volume);
+      prefs.volume = nextVolume;
+      save();
+      video.volume = nextVolume / 100;
+      const activeSession = getCurrent();
+      if (nextVolume === 0) {
+        video.muted = true;
+      } else if (prefs.audio) {
+        activeSession?.clearAutoplayBlocked?.();
+        video.muted = false;
+        if (video.srcObject && video.paused) video.play().catch(() => {});
+      }
+      refreshSound();
+      if (nextVolume !== prevVolume) {
+        logAudioDiag('volume', {
+          enabled: Boolean(prefs.audio),
+          volume: nextVolume,
+          sessionId: activeSession?.id ?? null,
+        });
+      }
+    });
+    const finishSliderPointer = () => {
+      if (!pointerSliding) return;
+      pointerSliding = false;
+      restoreStageFocus(volumeSlider);
+      scheduleHide();
+    };
+    volumeSlider.addEventListener('pointerup', finishSliderPointer);
+    volumeSlider.addEventListener('pointercancel', finishSliderPointer);
+    volumeSlider.addEventListener('change', () => {
+      scheduleHide();
+    });
+  }
 
   // Hide the toolbar fullscreen toggle in macOS standalone --app= windows; keep it on Windows.
   const isMacClient = /Mac/i.test(navigator.platform || navigator.userAgent) && !/iPhone|iPad|iPod/i.test(navigator.userAgent);
@@ -385,6 +480,13 @@ function startViewer() {
       if (parsed && typeof parsed === 'object') saved = parsed;
     } catch {}
     prefs = Object.fromEntries(Object.entries(DEFAULTS).map(([key, value]) => [key, saved[key] ?? value]));
+    const nativeAudio = window.__picoframeNativeAudio?.initial;
+    if (nativeAudio && typeof nativeAudio === 'object') {
+      if (typeof nativeAudio.audio === 'boolean') prefs.audio = nativeAudio.audio;
+      if (nativeAudio.volume !== undefined) prefs.volume = nativeAudio.volume;
+    }
+    prefs.audio = Boolean(prefs.audio);
+    prefs.volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
     if (saved.dataSaver === undefined) {
       const oldBitrate = String(saved.maxBitrate ?? '');
       prefs.dataSaver = oldBitrate === '1' || oldBitrate === '6' || (typeof saved.fps === 'number' && saved.fps <= 30);
@@ -411,6 +513,8 @@ function startViewer() {
     displaySwitcher?.refresh();
     refreshBadges();
     refreshTouchMode();
+    video.volume = prefs.volume / 100;
+    video.muted = !prefs.audio || prefs.volume === 0;
     refreshSound();
     overlay.resetWeakNetworkDetector();
     overlay.refreshHud();
@@ -446,6 +550,11 @@ function startViewer() {
         if (!isSelectionCurrent(generation) || getCurrent() !== prevSession) return;
         session.claimTab(display.id);
         prevSession.applyAudio?.();
+        if (prevSession.audio) {
+          api('/api/sessions/' + encodeURIComponent(prevSession.id) + '/stream', 'POST', {
+            audio: Boolean(prefs.audio),
+          }).catch(() => {});
+        }
         prevSession.sendRaw?.('request-keyframe');
         return;
       } catch {
