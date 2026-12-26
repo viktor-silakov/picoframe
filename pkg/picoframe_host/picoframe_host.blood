@@ -8,6 +8,8 @@ priv const DEFAULT_TAILSCALE_PORT: u16 = 7443u16
 priv const DEFAULT_DIRECT_PORT: u16 = 7444u16
 priv const DEFAULT_BROADCAST_IP: str = "255.255.255.255"
 priv const DEFAULT_BITRATE_KBPS: u32 = 8000u32
+priv const MIN_ADAPTED_BITRATE_KBPS: u32 = 500u32
+priv const BWE_ADAPT_TICKS: u64 = 62u64
 priv const CLIPBOARD_POLL_TICKS: u64 = 62u64
 priv const MDNS_ANNOUNCE_TICKS: u64 = 3750u64
 priv const LAUNCH_AGENT_LABEL: str = "com.picoframe.host"
@@ -36,6 +38,8 @@ pub linear struct ActiveSession {
     pub disp_h: f64,
     pub fps: u32,
     pub bitrate_kbps: u32,
+    pub applied_bitrate_kbps: u32,
+    pub max_bitrate_kbps: u32,
     pub audio_enabled: bool,
     pub hevc: bool,
     pub show_cursor: bool,
@@ -889,7 +893,40 @@ priv fn build_clipboard_text_frame(text: str) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move out)
 }
 
-priv fn tick_one_session(mut sess: ActiveSession, send_sr: bool, poll_cursor: bool) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+/// Returns `.Some(clamped)` when `bwe_kbps` clamped to `[min_kbps, max_kbps]` differs
+/// from `current_kbps` by at least 10%, or `.None` when within the hysteresis band.
+pub fn compute_adapted_bitrate_kbps(
+    current_kbps: u32,
+    bwe_kbps: u32,
+    min_kbps: u32,
+    max_kbps: u32,
+) -> Option<u32> {
+    let eff_max: u32 = if max_kbps < min_kbps { min_kbps } else { max_kbps }
+    let clamped: u32 = if bwe_kbps < min_kbps {
+        min_kbps
+    } else if bwe_kbps > eff_max {
+        eff_max
+    } else {
+        bwe_kbps
+    }
+    let diff: u32 = if clamped > current_kbps {
+        clamped - current_kbps
+    } else {
+        current_kbps - clamped
+    }
+    if diff > 0u32 && diff.to_u64() * 10u64 >= current_kbps.to_u64() {
+        .Some(clamped)
+    } else {
+        .None
+    }
+}
+
+priv fn tick_one_session(
+    mut sess: ActiveSession,
+    send_sr: bool,
+    poll_cursor: bool,
+    adapt_bwe: bool,
+) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
     let payloads: Vec<Vec<u8>> = rtc_session_poll_udp(mut sess.rtc, 64u64)
     let pi: u64 = 0u64
     while pi < payloads.len() {
@@ -955,18 +992,38 @@ priv fn tick_one_session(mut sess: ActiveSession, send_sr: bool, poll_cursor: bo
     if send_sr {
         let _ = rtc_session_send_rtcp_sr(mut sess.rtc)
     }
+
+    if adapt_bwe {
+        let bwe_kbps: u32 = rtc_session_target_bitrate_kbps(sess.rtc)
+        match compute_adapted_bitrate_kbps(
+            sess.applied_bitrate_kbps,
+            bwe_kbps,
+            MIN_ADAPTED_BITRATE_KBPS,
+            sess.max_bitrate_kbps,
+        ) {
+            .Some(next_kbps) => {
+                if sess.capture_handle > 0i64 {
+                    tr_macos.capture_set_bitrate(sess.capture_handle, next_kbps)
+                }
+                sess.applied_bitrate_kbps = next_kbps
+                sess.bitrate_kbps = next_kbps
+            }
+            .None => {}
+        }
+    }
 }
 
 pub fn host_tick(mut state: HostState) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
     state.tick_count = state.tick_count + 1u64
     let send_sr: bool = (state.tick_count % 125u64) == 0u64
     let poll_cursor: bool = (state.tick_count % 2u64) == 0u64
+    let adapt_bwe: bool = (state.tick_count % BWE_ADAPT_TICKS) == 0u64
 
     let next_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
     while state.sessions.len_linear() > 0u64 {
         match (try Vec.pop_linear(mut state.sessions)) {
             .Ok(sess) => {
-                tick_one_session(mut sess, send_sr, poll_cursor)
+                tick_one_session(mut sess, send_sr, poll_cursor, adapt_bwe)
                 next_sessions.push_linear(move sess)
             }
             .Err(_) => break,
@@ -1331,7 +1388,7 @@ priv fn handle_offer_post(
         }
     }
     state.next_session_num = state.next_session_num + 1u64
-    rtc_session_set_bitrate_limits(mut rtc, 500u32, bitrate_kbps)
+    rtc_session_set_bitrate_limits(mut rtc, MIN_ADAPTED_BITRATE_KBPS, bitrate_kbps)
 
     let pref_codec: str = json_get_str(parsed, "codec") ?? (json_get_str(parsed, "preferredCodec") ?? "")
     let want_hevc: bool = rtc_session_is_hevc(rtc) || pref_codec == "hevc" || pref_codec == "h265"
@@ -1349,6 +1406,8 @@ priv fn handle_offer_post(
         disp_h: disp_h,
         fps: fps,
         bitrate_kbps: bitrate_kbps,
+        applied_bitrate_kbps: bitrate_kbps,
+        max_bitrate_kbps: bitrate_kbps,
         audio_enabled: audio_enabled,
         hevc: want_hevc,
         show_cursor: show_cursor,
@@ -1517,10 +1576,13 @@ priv fn handle_session_request(
             .Some(mbps) => {
                 if mbps > 0i64 {
                     let k: i64 = mbps * 1000i64
-                    sess.bitrate_kbps = if k > 200000i64 { 200000u32 } else { k.to_u32() }
-                    rtc_session_set_bitrate_limits(mut sess.rtc, 500u32, sess.bitrate_kbps)
+                    let max_kbps: u32 = if k > 200000i64 { 200000u32 } else { k.to_u32() }
+                    sess.max_bitrate_kbps = max_kbps
+                    sess.bitrate_kbps = max_kbps
+                    sess.applied_bitrate_kbps = max_kbps
+                    rtc_session_set_bitrate_limits(mut sess.rtc, MIN_ADAPTED_BITRATE_KBPS, max_kbps)
                     if sess.capture_handle > 0i64 && !fps_changed {
-                        tr_macos.capture_set_bitrate(sess.capture_handle, sess.bitrate_kbps)
+                        tr_macos.capture_set_bitrate(sess.capture_handle, max_kbps)
                     }
                 }
             }

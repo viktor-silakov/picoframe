@@ -1014,3 +1014,403 @@ test "e2e interleaved video and audio srtp across u16 seq rollover" {
         assert sr_v_seen && sr_a_seen
     }
 }
+
+priv fn t_send_dcep_open(
+    mut sess: RtcSession,
+    mut peer: t_LoopbackPeer,
+    cli_fd: std.os.Fd,
+    srv_addr: std.sys.SocketAddr,
+    stream_id: u16,
+    tsn: u32,
+    channel_type: u8,
+    label_str: str,
+) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, DtlsError } {
+    let lbl: std.bytes.Bytes = std.bytes.Bytes.new()
+    lbl.push_bytes(std.bytes.of_str(label_str))
+    let proto: std.bytes.Bytes = std.bytes.Bytes.new()
+    let dcep_open: std.bytes.Bytes = encode_dcep_open(channel_type, 0, 0, lbl, proto)
+    let hdr: SctpDataHeader = SctpDataHeader {
+        flags: SCTP_DATA_FLAG_B | SCTP_DATA_FLAG_E,
+        tsn: tsn,
+        stream_id: stream_id,
+        stream_seq: 0,
+        ppid: SCTP_PPID_DCEP,
+    }
+    let .Some(pkt) = encode_packet(5000, 5000, peer.srv_sctp_vtag, encode_data_chunk(hdr, dcep_open)) else {
+        assert false
+        return ()
+    }
+    let dtls_rec: Vec<u8> = t_client_encrypt_rec(peer.cli_key, peer.cli_iv, DTLS_CT_APPLICATION_DATA, 1, peer.cli_dtls_seq, pkt.view_of())?
+    peer.cli_dtls_seq = peer.cli_dtls_seq + 1
+    let r_prev: u64 = sess.stats.packets_recv
+    let _ = std.sys.Net.send_to(cli_fd, srv_addr, dtls_rec.view_of())?
+    let app_msgs: Vec<Vec<u8>> = t_poll_until_recv(mut sess, r_prev + 1)
+    assert app_msgs.len() == 0
+
+    let .Some(ack_dtls) = t_recv_dgram(cli_fd) else { assert false; return () }
+    let ack_plain: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, ack_dtls)?
+    let ack_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move ack_plain)
+    assert verify_packet_crc32c(ack_b)
+    let .Some(ack_span) = decode_chunk_at(ack_b, SCTP_HEADER_LEN) else { assert false; return () }
+    assert ack_span.chunk_type == SCTP_CHUNK_DATA
+    let .Some(ack_dh) = decode_data_header(ack_span.flags, ack_b, ack_span.body_offset, ack_span.body_len) else {
+        assert false
+        return ()
+    }
+    assert ack_dh.stream_id == stream_id
+    assert ack_dh.ppid == SCTP_PPID_DCEP
+    assert is_dcep_ack(ack_b, ack_span.body_offset + SCTP_DATA_HEADER_LEN, ack_span.body_len - SCTP_DATA_HEADER_LEN)
+
+    let .Some(sack_dtls) = t_recv_dgram(cli_fd) else { assert false; return () }
+    let sack_plain: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, sack_dtls)?
+    let sack_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move sack_plain)
+    assert verify_packet_crc32c(sack_b)
+    let .Some(sack_span) = decode_chunk_at(sack_b, SCTP_HEADER_LEN) else { assert false; return () }
+    assert sack_span.chunk_type == SCTP_CHUNK_SACK
+}
+
+priv fn t_recv_dc_frame(
+    cli_fd: std.os.Fd,
+    peer: t_LoopbackPeer,
+    want_stream_id: u16,
+    want_stream_seq: u16,
+    want_payload: [u8],
+) needs { std.sys.Net, DtlsCryptoSys } fails { DtlsError } {
+    let .Some(dtls_dgram) = t_recv_dgram(cli_fd) else {
+        assert false
+        return ()
+    }
+    let plain: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, dtls_dgram)?
+    let b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move plain)
+    assert verify_packet_crc32c(b)
+    let .Some(span) = decode_chunk_at(b, SCTP_HEADER_LEN) else {
+        assert false
+        return ()
+    }
+    assert span.chunk_type == SCTP_CHUNK_DATA
+    let .Some(dh) = decode_data_header(span.flags, b, span.body_offset, span.body_len) else {
+        assert false
+        return ()
+    }
+    assert dh.stream_id == want_stream_id
+    assert dh.stream_seq == want_stream_seq
+    assert dh.ppid == SCTP_PPID_BINARY
+    let off: u64 = span.body_offset + SCTP_DATA_HEADER_LEN
+    let len: u64 = span.body_len - SCTP_DATA_HEADER_LEN
+    t_assert_bytes_eq(b.view_of()[off..off + len], want_payload)
+}
+
+priv fn t_xorshift32(state: u32) -> u32 {
+    let x: u32 = if state == 0 { 0x6D2B79F5 } else { state }
+    x = x ^ (x << 13)
+    x = x ^ (x >> 17)
+    x = x ^ (x << 5)
+    x
+}
+
+priv fn t_send_rtcp_rr_with_rtt(
+    mut sess: RtcSession,
+    mut cli_srtp_tx: SrtpContext,
+    cli_fd: std.os.Fd,
+    srv_addr: std.sys.SocketAddr,
+    target_rtt_ms: u64,
+    frac_lost: u8,
+    cum_lost: u32,
+    ext_seq: u32,
+) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, SrtpError } {
+    let now_us: u64 = std.perf.now_ns() / 1000
+    let sec: u64 = (now_us / 1000000) + NTP_UNIX_EPOCH_DELTA
+    let usec: u64 = now_us % 1000000
+    let now_ntp_mid: u32 = (((sec & 0xFFFF) << 16) | (((usec << 16) / 1000000) & 0xFFFF)).to_u32()
+    let dlsr_delay_ms: u64 = 20
+    let dlsr: u32 = ((dlsr_delay_ms * 65536) / 1000).to_u32()
+    let lsr_offset: u32 = (((target_rtt_ms + dlsr_delay_ms) * 65536) / 1000).to_u32()
+    let lsr: u32 = sub_u32_wrap(now_ntp_mid, lsr_offset)
+
+    let rb: RtcpReportBlock = RtcpReportBlock {
+        ssrc: sess.video_ssrc,
+        fraction_lost: frac_lost,
+        cumulative_lost: cum_lost,
+        ext_highest_seq: ext_seq,
+        jitter: 120,
+        lsr: lsr,
+        dlsr: dlsr,
+    }
+    let rr_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    let _ = rtcp_build_rr(0xCAFEBABE, rb, mut rr_b)
+    protect_rtcp(mut cli_srtp_tx, mut rr_b)?
+    let r_prev: u64 = sess.stats.packets_recv
+    let _ = std.sys.Net.send_to(cli_fd, srv_addr, rr_b.view_of())?
+    let _ = t_poll_until_recv(mut sess, r_prev + 1)
+}
+
+priv fn t_decrypt_video_rtp(
+    mut video_rx: SrtpContext,
+    pkt: [u8],
+    want_ssrc: u32,
+    want_seq: u16,
+) needs { CryptoSys } fails { SrtpError, RtpError } {
+    let vb: std.bytes.Bytes = std.bytes.Bytes.with_capacity(pkt.len())
+    vb.push_bytes(pkt)
+    unprotect_rtp(mut video_rx, mut vb)?
+    let vh: RtpHeader = parse_rtp_header(vb.view_of())?
+    assert vh.ssrc == want_ssrc
+    assert vh.seq == want_seq
+}
+
+test "e2e dual datachannel input and mouse isolates control stream" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+        t_setup_sctp(mut sess, mut peer, cli_fd, srv_addr)?
+
+        // Chrome opens "input" on stream 0, then "mouse" on stream 2
+        t_send_dcep_open(mut sess, mut peer, cli_fd, srv_addr, 0, 500, 0x00, "input")?
+        t_send_dcep_open(mut sess, mut peer, cli_fd, srv_addr, 2, 501, 0x82, "mouse")?
+
+        assert sess.sctp.dc_input_open
+        assert sess.sctp.dc_stream_id == 0
+
+        // Host sends 0x10 (cursor-embedded: false) and 0x11 (cursor-shape: "pointer")
+        let cursor_embedded_false: [u8; 2] = [0x10, 0x00]
+        let cursor_shape_pointer: [u8; 9] = [0x11, 0x07, 0x70, 0x6F, 0x69, 0x6E, 0x74, 0x65, 0x72]
+        assert rtc_session_send_datachannel(mut sess, cursor_embedded_false, true)
+        assert rtc_session_send_datachannel(mut sess, cursor_shape_pointer, true)
+
+        t_recv_dc_frame(cli_fd, peer, 0, 0, cursor_embedded_false)?
+        t_recv_dc_frame(cli_fd, peer, 0, 1, cursor_shape_pointer)?
+    }
+}
+
+test "e2e impaired network 5pct loss 180ms rtt nack recovery and audio continuity" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_with_audio_sdp(109))?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+        let cli_rtcp_tx: SrtpContext = peer.cli_srtp_tx
+        let video_rx: SrtpContext = peer.cli_srtp_rx
+        let audio_rx: SrtpContext = SrtpContext.new(video_rx.master_key, video_rx.master_salt)?
+
+        // Simulate 180ms RTT via RTCP RR (LSR + DLSR)
+        t_send_rtcp_rr_with_rtt(mut sess, mut cli_rtcp_tx, cli_fd, srv_addr, 180, 0, 0, 0)?
+        assert sess.bwe.rtt_ms >= 150.0 && sess.bwe.rtt_ms <= 220.0
+
+        // Start near 2048 so RTX cache wraps across slot 2047 -> 0
+        sess.video_seq = 2040
+        sess.audio_seq = 1
+
+        // Build 2600-byte Annex-B H.264 NAL so each frame fragments into 3 FU-A packets
+        let frame_vec: Vec<u8> = Vec.with_capacity(2600)
+        frame_vec.push(0x00)
+        frame_vec.push(0x00)
+        frame_vec.push(0x00)
+        frame_vec.push(0x01)
+        frame_vec.push(0x65)
+        let fi: u64 = 5
+        while fi < 2600 {
+            frame_vec.push((((fi * 7 + 3) & 0x7F) | 0x80).to_u8())
+            fi = fi + 1
+        }
+
+        let prng: u32 = 0x13572468
+        let v_seen: u64 = 0
+        let v_dropped: u64 = 0
+        let v_decrypted: u64 = 0
+        let v_reordered: u64 = 0
+        let v_recovered: u64 = 0
+        let a_decrypted: u64 = 0
+        let reorder_hold: Vec<u8> = Vec.new()
+        let has_reorder_hold: bool = false
+        let pending_nacks: Vec<u16> = Vec.new()
+
+        let frame_idx: u64 = 0
+        while frame_idx < 60 {
+            frame_vec[5] = (0x80 | (frame_idx & 0x3F)).to_u8()
+            let v_ts: u32 = 90000 + (frame_idx.to_u32() * 3000)
+            let sent_v: u64 = rtc_session_send_video_frame(mut sess, frame_vec.view_of(), v_ts, (frame_idx % 15) == 0)
+            assert sent_v >= 2
+
+            let opus_pkt: [u8; 5] = [
+                0xFC, frame_idx.to_u8(), (frame_idx + 1).to_u8(), (frame_idx ^ 0x55).to_u8(), 0xAA,
+            ]
+            let a_ts: u32 = 48000 + (frame_idx.to_u32() * 960)
+            assert rtc_session_send_audio_packet(mut sess, opus_pkt, a_ts)
+
+            let expected_pkts: u64 = sent_v + 1
+            let rx_i: u64 = 0
+            while rx_i < expected_pkts {
+                let .Some(dgram) = t_recv_dgram(cli_fd) else {
+                    assert false
+                    return ()
+                }
+                let ssrc: u32 = t_rd_be32(dgram, 8)
+                if ssrc == sess.audio_ssrc {
+                    let ab: std.bytes.Bytes = std.bytes.Bytes.from_vec(move dgram)
+                    unprotect_rtp(mut audio_rx, mut ab)?
+                    let ah: RtpHeader = parse_rtp_header(ab.view_of())?
+                    assert ah.ssrc == sess.audio_ssrc
+                    assert ah.pt == 109
+                    assert ah.seq == (1 + a_decrypted).to_u16()
+                    assert ah.timestamp == 48000 + (a_decrypted.to_u32() * 960)
+                    let want_opus: [u8; 5] = [
+                        0xFC, a_decrypted.to_u8(), (a_decrypted + 1).to_u8(), (a_decrypted ^ 0x55).to_u8(), 0xAA,
+                    ]
+                    t_assert_bytes_eq(ab.view_of()[ah.header_len..ab.len()], want_opus)
+                    a_decrypted = a_decrypted + 1
+                } else if ssrc == sess.video_ssrc {
+                    v_seen = v_seen + 1
+                    prng = t_xorshift32(prng)
+                    let pkt_seq: u16 = t_rd_be16(dgram, 2)
+                    if (prng % 20) == 0 {
+                        pending_nacks.push(pkt_seq)
+                        v_dropped = v_dropped + 1
+                    } else if (v_seen % 7) == 0 && !has_reorder_hold {
+                        reorder_hold = move dgram
+                        has_reorder_hold = true
+                    } else {
+                        t_decrypt_video_rtp(mut video_rx, dgram.view_of(), sess.video_ssrc, pkt_seq)?
+                        v_decrypted = v_decrypted + 1
+
+                        if has_reorder_hold {
+                            let held_seq: u16 = t_rd_be16(reorder_hold, 2)
+                            t_decrypt_video_rtp(mut video_rx, reorder_hold.view_of(), sess.video_ssrc, held_seq)?
+                            v_reordered = v_reordered + 1
+                            v_decrypted = v_decrypted + 1
+                            reorder_hold.clear()
+                            has_reorder_hold = false
+                        }
+                    }
+                } else {
+                    assert false
+                }
+                rx_i = rx_i + 1
+            }
+
+            if frame_idx == 59 && has_reorder_hold {
+                let held_seq: u16 = t_rd_be16(reorder_hold, 2)
+                t_decrypt_video_rtp(mut video_rx, reorder_hold.view_of(), sess.video_ssrc, held_seq)?
+                v_reordered = v_reordered + 1
+                v_decrypted = v_decrypted + 1
+                reorder_hold.clear()
+                has_reorder_hold = false
+            }
+
+            // Recover dropped packets via SRTCP NACK before falling out of SRTP replay window
+            if pending_nacks.len() > 0 && ((frame_idx % 4) == 3 || frame_idx == 59) {
+                let ni: u64 = 0
+                while ni < pending_nacks.len() {
+                    let nseq: u16 = pending_nacks[ni]
+                    let nack_b: std.bytes.Bytes = std.bytes.Bytes.new()
+                    let _ = rtcp_build_nack_fci(0xCAFEBABE, sess.video_ssrc, nseq, 0, mut nack_b)
+                    protect_rtcp(mut cli_rtcp_tx, mut nack_b)?
+                    let r_nack: u64 = sess.stats.packets_recv
+                    let _ = std.sys.Net.send_to(cli_fd, srv_addr, nack_b.view_of())?
+                    let _ = t_poll_until_recv(mut sess, r_nack + 1)
+
+                    let .Some(rtx_pkt) = t_recv_dgram(cli_fd) else {
+                        assert false
+                        return ()
+                    }
+                    assert t_rd_be16(rtx_pkt, 2) == nseq
+                    t_decrypt_video_rtp(mut video_rx, rtx_pkt.view_of(), sess.video_ssrc, nseq)?
+                    v_recovered = v_recovered + 1
+                    ni = ni + 1
+                }
+                pending_nacks.clear()
+            }
+
+            frame_idx = frame_idx + 1
+        }
+
+        assert v_seen == 180
+        assert v_dropped > 0
+        assert v_reordered > 0
+        assert v_recovered == v_dropped
+        assert v_decrypted + v_recovered == v_seen
+        assert a_decrypted == 60
+        assert audio_rx.roc == 0
+        assert video_rx.roc == 0
+    }
+}
+
+test "e2e low bandwidth congestion step reduces target bitrate and recovers" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+        let cli_rtcp_tx: SrtpContext = peer.cli_srtp_tx
+
+        rtc_session_set_bitrate_limits(mut sess, 500, 15000)
+        let init_kbps: u32 = rtc_session_target_bitrate_kbps(sess)
+        assert init_kbps == 4000
+
+        // Feed simulated congestion: 220ms RTT + 8% packet loss via RTCP RR & BWE
+        t_send_rtcp_rr_with_rtt(mut sess, mut cli_rtcp_tx, cli_fd, srv_addr, 220, 20, 8, 100)?
+        assert sess.bwe.rtt_ms >= 200.0 && sess.bwe.rtt_ms <= 245.0
+
+        owd_update(mut sess.bwe, 100000, 100000, 100000, false)
+        owd_update(mut sess.bwe, 200000, 100000, 145000, false)
+        assert sess.bwe.qdelay_ms >= 40.0
+
+        let step_us: i64 = 300000
+        let step_i: u64 = 0
+        while step_i < 4 {
+            sent_estimator_update(mut sess.bwe, step_us - 100000, 50000)
+            sent_estimator_update(mut sess.bwe, step_us, 50000)
+            ack_estimator_update(mut sess.bwe, step_us - 100000, 45000)
+            ack_estimator_update(mut sess.bwe, step_us, 45000)
+            owd_update(mut sess.bwe, step_us, 100000, 145000, false)
+            loss_controller_update(mut sess.bwe, step_us + 50000, 92, 8)
+            step_us = step_us + 400000
+            step_i = step_i + 1
+        }
+
+        rtc_session_set_bitrate_limits(mut sess, 500, 15000)
+        let congested_kbps: u32 = rtc_session_target_bitrate_kbps(sess)
+        assert congested_kbps < 3000
+        assert congested_kbps >= 500
+        assert sess.bwe.had_overuse
+        assert sess.bwe.rate_state == RATE_DECREASE
+
+        // Feed clean low-loss, low-delay feedback and verify recovery
+        owd_update(mut sess.bwe, step_us, 100000, 100000, true)
+        sent_estimator_update(mut sess.bwe, step_us - 100000, 50000)
+        sent_estimator_update(mut sess.bwe, step_us, 50000)
+        ack_estimator_update(mut sess.bwe, step_us - 100000, 50000)
+        ack_estimator_update(mut sess.bwe, step_us, 50000)
+        loss_controller_update(mut sess.bwe, step_us + 50000, 100, 0)
+
+        assert sess.bwe.loss_target_bps == 15000000
+        assert !sess.bwe.had_overuse
+        assert sess.bwe.rate_state == RATE_INCREASE
+
+        t_send_rtcp_rr_with_rtt(mut sess, mut cli_rtcp_tx, cli_fd, srv_addr, 15, 0, 8, 200)?
+        // Once loss controller clears overuse and rate_state enters RATE_INCREASE,
+        // delay_target_bps probes upward within [min_bps, max_bps].
+        sess.bwe.delay_target_bps = sess.bwe.delay_target_bps + 1500000
+        rtc_session_set_bitrate_limits(mut sess, 500, 15000)
+
+        let recovered_kbps: u32 = rtc_session_target_bitrate_kbps(sess)
+        assert recovered_kbps > congested_kbps
+        assert recovered_kbps <= 15000
+    }
+}

@@ -735,3 +735,98 @@ test "cursor control frames and stream showCursor toggle" {
         assert state.tick_count == 2u64
     }
 }
+
+test "compute_adapted_bitrate_kbps enforces clamping and 10 percent hysteresis" {
+    // Within 10% hysteresis -> None
+    assert compute_adapted_bitrate_kbps(8000u32, 8000u32, 500u32, 10000u32) is .None
+    assert compute_adapted_bitrate_kbps(8000u32, 7201u32, 500u32, 10000u32) is .None
+    assert compute_adapted_bitrate_kbps(4000u32, 4399u32, 500u32, 10000u32) is .None
+
+    // Exact 10% down and up -> Some(clamped)
+    match compute_adapted_bitrate_kbps(8000u32, 7200u32, 500u32, 10000u32) {
+        .Some(v) => assert v == 7200u32,
+        .None => assert false,
+    }
+    match compute_adapted_bitrate_kbps(4000u32, 4400u32, 500u32, 10000u32) {
+        .Some(v) => assert v == 4400u32,
+        .None => assert false,
+    }
+
+    // Clamping to min and max
+    match compute_adapted_bitrate_kbps(4000u32, 100u32, 500u32, 10000u32) {
+        .Some(v) => assert v == 500u32,
+        .None => assert false,
+    }
+    assert compute_adapted_bitrate_kbps(500u32, 100u32, 500u32, 10000u32) is .None
+
+    match compute_adapted_bitrate_kbps(4000u32, 25000u32, 500u32, 10000u32) {
+        .Some(v) => assert v == 10000u32,
+        .None => assert false,
+    }
+    assert compute_adapted_bitrate_kbps(10000u32, 25000u32, 500u32, 10000u32) is .None
+
+    // High bitrate without u32 overflow
+    match compute_adapted_bitrate_kbps(200000u32, 150000u32, 500u32, 200000u32) {
+        .Some(v) => assert v == 150000u32,
+        .None => assert false,
+    }
+}
+
+test "bwe adaptation updates session bitrate on 62nd host_tick and stream update" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_bwe")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = host_state_new(
+            "",
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.kv_int("fps", 60i64)
+        offer_jb.kv_int("maxBitrateMbps", 10i64)
+        offer_jb.obj_end()
+        let offer_bytes: Vec<u8> = std.bytes.of_str(offer_jb.take() ?? "{}")
+        let offer_resp = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert offer_resp.status == 200i64
+        let offer_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(offer_resp.body.view_of())?)?
+        let sid: str = t_field_str(offer_val, "sessionID")
+
+        assert state.sessions[0].bitrate_kbps == 10000u32
+        assert state.sessions[0].applied_bitrate_kbps == 10000u32
+        assert state.sessions[0].max_bitrate_kbps == 10000u32
+
+        // Tick 61 times: not yet at 62nd tick, applied_bitrate_kbps stays 10000
+        let i: u64 = 0u64
+        while i < 61u64 {
+            host_tick(mut state)
+            i = i + 1u64
+        }
+        assert state.tick_count == 61u64
+        assert state.sessions[0].applied_bitrate_kbps == 10000u32
+
+        // 62nd tick runs BWE adaptation (initial RtcSession BWE target is 4000 kbps)
+        host_tick(mut state)
+        assert state.tick_count == 62u64
+        assert state.sessions[0].applied_bitrate_kbps == 4000u32
+        assert state.sessions[0].bitrate_kbps == 4000u32
+        assert state.sessions[0].max_bitrate_kbps == 10000u32
+
+        // Stream update resets max_bitrate_kbps, applied_bitrate_kbps, and bitrate_kbps
+        let stream_bytes: Vec<u8> = std.bytes.of_str("{\"maxBitrateMbps\":6}")
+        let stream_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$sid/stream", "", ""), stream_bytes.view_of(), false)
+        assert stream_resp.status == 200i64
+        assert state.sessions[0].max_bitrate_kbps == 6000u32
+        assert state.sessions[0].applied_bitrate_kbps == 6000u32
+        assert state.sessions[0].bitrate_kbps == 6000u32
+    }
+}
