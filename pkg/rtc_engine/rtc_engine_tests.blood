@@ -1414,3 +1414,235 @@ test "e2e low bandwidth congestion step reduces target bitrate and recovers" {
         assert recovered_kbps <= 15000
     }
 }
+
+priv fn t_send_tcp_frame(fd: std.os.Fd, pkt: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    let framed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(2 + pkt.len())
+    framed.push_u16_be(pkt.len().to_u16())
+    framed.push_bytes(pkt)
+    std.sys.Net.send(fd, framed.view_of())?
+}
+
+priv fn t_recv_tcp_frame(fd: std.os.Fd, mut rx_buf: std.bytes.Bytes) -> Option<Vec<u8>> needs { std.sys.Net } {
+    let attempts: u64 = 0
+    while attempts < 500 {
+        if rx_buf.len() >= 2 {
+            let v: [u8] = rx_buf.view_of()
+            let flen: u64 = (v[0].to_u64() << 8) | v[1].to_u64()
+            if rx_buf.len() >= 2 + flen {
+                let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(flen)
+                out.push_bytes(v[2..2 + flen])
+                rx_buf.consume(2 + flen)
+                return .Some(std.bytes.Bytes.into_vec(move out))
+            }
+        }
+        match (try std.sys.Net.recv_upto(fd, mut rx_buf, 4096u64)) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        attempts = attempts + 1
+    }
+    .None
+}
+
+test "e2e loopback passive ice-tcp stun, dtls handshake, and srtp video send" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let host_ips: Vec<str> = Vec.new()
+        host_ips.push("127.0.0.1")
+        let sess: RtcSession = rtc_session_new_ex("127.0.0.1", host_ips, true, "127.0.0.1", 0)?
+        defer rtc_session_close(move sess)
+
+        assert sess.tcp_local_port > 0
+        assert sess.tcp_listener.is_some()
+        assert !sess.use_tcp_transport
+
+        let ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+        assert ans.contains("a=candidate:1 1 udp ")
+        assert ans.contains("a=candidate:tcp1 1 tcp 1518280447 127.0.0.1 ${sess.tcp_local_port} typ host tcptype passive\r\n")
+
+        let tcp_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.tcp_local_port)
+        let cli_tcp: std.os.Fd = std.sys.Net.connect(tcp_addr, .None)?
+        defer std.sys.Net.close_quiet(move cli_tcp)
+        std.sys.Net.set_nonblocking(cli_tcp, true)?
+        let cli_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+
+        // Invalid STUN HMAC must NOT nominate or switch transport to TCP
+        let bad_tx: [u8; 12] = [7; 12]
+        let bad_req: Vec<u8> = t_build_stun_request(sess.ice_ufrag, sess.remote_ufrag, "wrong_password_12345678", bad_tx)?
+        t_send_tcp_frame(cli_tcp, bad_req.view_of())?
+        let _ = t_poll_until_recv(mut sess, 1)
+        assert !sess.stats.ice_nominated
+        assert !sess.use_tcp_transport
+
+        // Valid authenticated STUN Binding Request over RFC 4571 TCP framing
+        let tx_id: [u8; 12] = [11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22]
+        let stun_req: Vec<u8> = t_build_stun_request(sess.ice_ufrag, sess.remote_ufrag, sess.ice_pwd, tx_id)?
+        t_send_tcp_frame(cli_tcp, stun_req.view_of())?
+        let _ = t_poll_until_recv(mut sess, 2)
+        assert sess.stats.ice_nominated
+        assert sess.use_tcp_transport
+        assert rtc_session_stats(sess).ice_nominated
+
+        let .Some(stun_resp) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else {
+            assert false
+            return ()
+        }
+        let parsed_resp: ParsedBindingResponse = parse_binding_response(stun_resp.view_of())?
+        assert !parsed_resp.is_error
+        assert parsed_resp.has_fp && parsed_resp.fp_valid
+        let pwd_bytes: Vec<u8> = std.bytes.of_str(sess.ice_pwd)
+        let mi_in: std.bytes.Bytes = prepare_mi_input(stun_resp.view_of(), parsed_resp.mi_attr_off, 24)?
+        let expected_mac: [u8; 20] = t_hmac_sha1(pwd_bytes.view_of(), mi_in.view_of())
+        assert ct_eq(stun_resp.view_of(), parsed_resp.mi_val_off, expected_mac, 0, 20)
+
+        // DTLS 1.2 handshake over RFC 4571 TCP framing
+        let cli_random: [u8; 32] = [
+            0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
+            0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F,
+            0x60, 0x61, 0x62, 0x63, 0x64, 0x65, 0x66, 0x67,
+            0x68, 0x69, 0x6A, 0x6B, 0x6C, 0x6D, 0x6E, 0x6F,
+        ]
+        let empty_cookie: [u8; 0] = []
+        let ch1_body: Vec<u8> = t_build_client_hello_body(cli_random, empty_cookie)
+        let ch1_dgram: Vec<u8> = t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 0, t_wrap_hs(DTLS_HS_CLIENT_HELLO, 0, ch1_body))
+        let r1: u64 = sess.stats.packets_recv
+        t_send_tcp_frame(cli_tcp, ch1_dgram.view_of())?
+        let _ = t_poll_until_recv(mut sess, r1 + 1)
+
+        let .Some(hvr_rec) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+        assert hvr_rec[0] == DTLS_CT_HANDSHAKE
+        assert hvr_rec[13] == DTLS_HS_HELLO_VERIFY_REQUEST
+        let cookie: [u8] = hvr_rec.view_of()[28..60]
+
+        let ch2_body: Vec<u8> = t_build_client_hello_body(cli_random, cookie)
+        let ch2_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CLIENT_HELLO, 1, ch2_body)
+        let ch2_dgram: Vec<u8> = t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 1, ch2_hs)
+        let transcript: std.bytes.Bytes = std.bytes.Bytes.new()
+        transcript.push_bytes(ch2_hs)
+
+        let r2: u64 = sess.stats.packets_recv
+        t_send_tcp_frame(cli_tcp, ch2_dgram.view_of())?
+        let _ = t_poll_until_recv(mut sess, r2 + 1)
+
+        let .Some(sh_rec) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+        let .Some(cert_rec) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+        let .Some(ske_rec) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+        let .Some(cr_rec) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+        let .Some(shd_rec) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+
+        let sh_hs: [u8] = sh_rec.view_of()[13..sh_rec.len()]
+        let srv_random: [u8; 32] = [0; 32]
+        let ri: u64 = 0
+        while ri < 32 {
+            srv_random[ri] = sh_hs[14 + ri]
+            ri = ri + 1
+        }
+        let ske_hs: [u8] = ske_rec.view_of()[13..ske_rec.len()]
+        let srv_ecdhe_pub: [u8] = ske_hs[16..81]
+
+        transcript.push_bytes(sh_hs)
+        transcript.push_bytes(cert_rec.view_of()[13..cert_rec.len()])
+        transcript.push_bytes(ske_hs)
+        transcript.push_bytes(cr_rec.view_of()[13..cr_rec.len()])
+        transcript.push_bytes(shd_rec.view_of()[13..shd_rec.len()])
+
+        let cli_pub65: [u8; 65] = [0; 65]
+        let cli_eh: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_pub65)
+        assert cli_eh > 0
+        defer DtlsCryptoSys.tr_p256_keypair_free(cli_eh)
+
+        let pms: [u8; 32] = [0; 32]
+        assert DtlsCryptoSys.tr_p256_ecdh(cli_eh, srv_ecdhe_pub, mut pms) == 32
+
+        let cli_cert_body: [u8; 3] = [0, 0, 0]
+        let cli_cert_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE, 2, cli_cert_body)
+        transcript.push_bytes(cli_cert_hs)
+
+        let cke_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66)
+        cke_body.push_byte(65)
+        cke_body.push_bytes(cli_pub65)
+        let cke_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CLIENT_KEY_EXCHANGE, 3, cke_body.view_of())
+        transcript.push_bytes(cke_hs)
+
+        let sess_hash: [u8; 32] = [0; 32]
+        let _p0: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(
+            transcript.view_of(),
+            transcript.len().to_u32(),
+            mut sess_hash,
+        )
+        let master_vec: Vec<u8> = tls_prf_sha256(pms, "extended master secret", sess_hash, 48)
+
+        let kb_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        kb_seed.push_bytes(srv_random)
+        kb_seed.push_bytes(cli_random)
+        let kb: Vec<u8> = tls_prf_sha256(master_vec, "key expansion", kb_seed.view_of(), 40)
+        let cli_key: [u8] = kb.view_of()[0..16]
+        let srv_key: [u8] = kb.view_of()[16..32]
+        let cli_iv: [u8] = kb.view_of()[32..36]
+        let srv_iv: [u8] = kb.view_of()[36..40]
+
+        let h_cli: [u8; 32] = [0; 32]
+        let _p1: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(
+            transcript.view_of(),
+            transcript.len().to_u32(),
+            mut h_cli,
+        )
+        let cli_verify: Vec<u8> = tls_prf_sha256(master_vec, "client finished", h_cli, 12)
+        let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 4, cli_verify)
+
+        let ccs_val: [u8; 1] = [1]
+        let flight3: std.bytes.Bytes = std.bytes.Bytes.new()
+        flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cli_cert_hs))
+        flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, cke_hs))
+        flight3.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 4, ccs_val))
+        flight3.push_bytes(t_client_encrypt_rec(cli_key, cli_iv, DTLS_CT_HANDSHAKE, 1, 0, cli_fin_hs)?)
+
+        let r3: u64 = sess.stats.packets_recv
+        t_send_tcp_frame(cli_tcp, flight3.view_of())?
+        let _ = t_poll_until_recv(mut sess, r3 + 1)
+
+        assert sess.dtls.established
+        assert sess.srtp_tx.is_some()
+
+        let .Some(srv_ccs) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+        let .Some(srv_fin) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+        assert srv_ccs[0] == DTLS_CT_CHANGE_CIPHER_SPEC
+        let srv_fin_plain: Vec<u8> = t_client_decrypt_rec(srv_key, srv_iv, srv_fin)?
+        assert srv_fin_plain[0] == DTLS_HS_FINISHED
+
+        let srtp_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        srtp_seed.push_bytes(cli_random)
+        srtp_seed.push_bytes(srv_random)
+        let cli_srtp_mat: Vec<u8> = tls_prf_sha256(master_vec, "EXTRACTOR-dtls_srtp", srtp_seed.view_of(), 60)
+        let cli_srtp_rx: SrtpContext = SrtpContext.new(cli_srtp_mat.view_of()[16..32], cli_srtp_mat.view_of()[46..60])?
+
+        // Send SRTP video frame over TCP (RFC 4571 framed)
+        let annexb: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+        ]
+        let pkts_sent: u64 = rtc_session_send_video_frame(mut sess, annexb, 90000, true)
+        assert pkts_sent == 2
+        assert rtc_session_stats(sess).frames_sent == 1
+
+        let .Some(srtp_pkt1) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+        let .Some(srtp_pkt2) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else { assert false; return () }
+
+        let b1: std.bytes.Bytes = std.bytes.Bytes.from_vec(move srtp_pkt1)
+        unprotect_rtp(mut cli_srtp_rx, mut b1)?
+        let h1: RtpHeader = parse_rtp_header(b1.view_of())?
+        assert h1.ssrc == sess.video_ssrc
+        assert h1.pt == sess.video_pt
+        assert !h1.marker
+        let want_sps: [u8; 4] = [0x67, 0x42, 0x00, 0x1E]
+        t_assert_bytes_eq(b1.view_of()[h1.header_len..b1.len()], want_sps)
+
+        let b2: std.bytes.Bytes = std.bytes.Bytes.from_vec(move srtp_pkt2)
+        unprotect_rtp(mut cli_srtp_rx, mut b2)?
+        let h2: RtpHeader = parse_rtp_header(b2.view_of())?
+        assert h2.ssrc == sess.video_ssrc
+        assert h2.pt == sess.video_pt
+        assert h2.marker
+        let want_idr: [u8; 4] = [0x65, 0x88, 0x84, 0x21]
+        t_assert_bytes_eq(b2.view_of()[h2.header_len..b2.len()], want_idr)
+    }
+}

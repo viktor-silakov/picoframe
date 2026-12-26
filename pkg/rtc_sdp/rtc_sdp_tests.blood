@@ -512,3 +512,41 @@ test "generate_answer rejects empty host ips and supports ipv6" {
     assert answer.contains("c=IN IP6 fd7a:115c:a1e0::1\r\n")
     assert answer.contains("a=rtcp:40123 IN IP6 fd7a:115c:a1e0::1\r\n")
 }
+
+test "generate_answer_with_tcp emits multi-ip udp candidates and passive ice-tcp candidate" {
+    let offer = expect_offer(sample_offer())
+    let ips: Vec<str> = Vec.new()
+    ips.push("192.0.2.10")
+    ips.push("198.51.100.20")
+    ips.push("203.0.113.30")
+    let params = default_params(move offer)
+    params.host_ips = ips
+
+    let ans = try { generate_answer_with_tcp(params, "127.0.0.1", 45678)? } catch {
+        _ => {
+            assert false
+            ""
+        }
+    }
+
+    let c1 = "a=candidate:1 1 udp 2122260223 192.0.2.10 40123 typ host generation 0\r\n"
+    let c2 = "a=candidate:2 1 udp 2122259967 198.51.100.20 40123 typ host generation 0\r\n"
+    let c3 = "a=candidate:3 1 udp 2122259711 203.0.113.30 40123 typ host generation 0\r\n"
+    let ctcp = "a=candidate:tcp1 1 tcp 1518280447 127.0.0.1 45678 typ host tcptype passive\r\n"
+    assert ans.contains(c1)
+    assert ans.contains(c2)
+    assert ans.contains(c3)
+    assert ans.contains(ctcp)
+    assert ans.contains("${ctcp}a=end-of-candidates\r\n")
+
+    // Zero tcp_port suppresses passive TCP candidate
+    let offer2 = expect_offer(sample_offer())
+    let params2 = default_params(move offer2)
+    let ans_no_tcp = try { generate_answer_with_tcp(params2, "127.0.0.1", 0)? } catch {
+        _ => {
+            assert false
+            ""
+        }
+    }
+    assert !ans_no_tcp.contains("tcptype passive")
+}

@@ -571,6 +571,8 @@ export function initSession({
         request.maxWidth = maxSize.maxWidth;
         request.maxHeight = maxSize.maxHeight;
       }
+      const tcpPort = Number(new URLSearchParams(location.search).get('tcpPort') || 0);
+      if (tcpPort > 0) request.tcpCandidatePort = tcpPort;
       session.offerMaxSize = maxSize ? { maxWidth: maxSize.maxWidth, maxHeight: maxSize.maxHeight } : null;
       session.fps = request.fps;
       const answer = await api('/api/offer', 'POST', request);

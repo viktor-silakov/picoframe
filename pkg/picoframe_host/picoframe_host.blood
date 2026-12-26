@@ -27,10 +27,17 @@ pub struct CliArgs {
     pub broadcast_ip: str,
     pub qr_text: str,
     pub max_requests: u64,
+    pub view_url: str,
+    pub view_title: str,
+    pub link_file: str,
+    pub idle_exit_secs: u64,
+    pub tcp_media_enabled: bool,
+    pub tcp_media_port: u16,
 }
 
 pub linear struct ActiveSession {
     pub id: str,
+    pub created_seq: u64,
     pub rtc: RtcSession,
     pub capture_handle: i64,
     pub display_id: u32,
@@ -49,6 +56,8 @@ pub linear struct ActiveSession {
     pub audio_rtp_ts: u32,
     pub first_video_pts_us: i64,
     pub first_audio_pts_us: i64,
+    pub last_recv_packets: u64,
+    pub last_recv_tick: u64,
 }
 
 pub linear struct HostState {
@@ -62,6 +71,8 @@ pub linear struct HostState {
     pub tailscale_url: str,
     pub last_clipboard: str,
     pub tick_count: u64,
+    pub last_active_tick: u64,
+    pub idle_exit_secs: u64,
     pub power_asserted: bool,
     pub download_tokens: Map<str, str>,
     pub virtual_displays: Vec<u32>,
@@ -69,6 +80,8 @@ pub linear struct HostState {
     pub downloads_dir: str,
     pub desktop_dir: str,
     pub direct_listening: bool,
+    pub tcp_media_listener: Option<std.os.Fd>,
+    pub tcp_media_port: u16,
 }
 
 priv fn default_cli_args() -> CliArgs {
@@ -85,6 +98,12 @@ priv fn default_cli_args() -> CliArgs {
         broadcast_ip: "",
         qr_text: "",
         max_requests: 0u64,
+        view_url: "",
+        view_title: "",
+        link_file: "",
+        idle_exit_secs: 0u64,
+        tcp_media_enabled: false,
+        tcp_media_port: 0u16,
     }
 }
 
@@ -154,6 +173,29 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
         }
         if n > 2u64 {
             out.broadcast_ip = args[2].clone()
+        }
+        return out
+    }
+    if first == "view" {
+        out.cmd = "view"
+        out.view_title = "PicoFrame"
+        let vi: u64 = 1u64
+        while vi < n {
+            let varg: str = args[vi]
+            if varg == "--title" && vi + 1u64 < n {
+                out.view_title = args[vi + 1u64].clone()
+                vi = vi + 2u64
+                continue
+            } else if varg.starts_with("--title=") {
+                out.view_title = str_slice_range(varg, 8u64, varg.len())
+                vi = vi + 1u64
+                continue
+            } else if !varg.starts_with("-") && out.view_url.len() == 0u64 {
+                out.view_url = varg.clone()
+                vi = vi + 1u64
+                continue
+            }
+            vi = vi + 1u64
         }
         return out
     }
@@ -241,6 +283,48 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
             }
             i = i + 1u64
             continue
+        } else if arg == "--link-file" && i + 1u64 < n {
+            out.link_file = args[i + 1u64].clone()
+            i = i + 2u64
+            continue
+        } else if arg.starts_with("--link-file=") {
+            out.link_file = str_slice_range(arg, 12u64, arg.len())
+            i = i + 1u64
+            continue
+        } else if arg == "--idle-exit" && i + 1u64 < n {
+            match parse_u64_str(args[i + 1u64]) {
+                .Some(s) => { out.idle_exit_secs = s }
+                .None => {}
+            }
+            i = i + 2u64
+            continue
+        } else if arg.starts_with("--idle-exit=") {
+            match parse_u64_str(str_slice_range(arg, 12u64, arg.len())) {
+                .Some(s) => { out.idle_exit_secs = s }
+                .None => {}
+            }
+            i = i + 1u64
+            continue
+        } else if arg == "--tcp-media-port" && i + 1u64 < n {
+            match parse_u16_str(args[i + 1u64]) {
+                .Some(p) => {
+                    out.tcp_media_enabled = true
+                    out.tcp_media_port = p
+                }
+                .None => {}
+            }
+            i = i + 2u64
+            continue
+        } else if arg.starts_with("--tcp-media-port=") {
+            match parse_u16_str(str_slice_range(arg, 17u64, arg.len())) {
+                .Some(p) => {
+                    out.tcp_media_enabled = true
+                    out.tcp_media_port = p
+                }
+                .None => {}
+            }
+            i = i + 1u64
+            continue
         }
         i = i + 1u64
     }
@@ -271,6 +355,8 @@ pub fn host_state_new(
         tailscale_url: tailscale_url.clone(),
         last_clipboard: "",
         tick_count: 0u64,
+        last_active_tick: 0u64,
+        idle_exit_secs: 0u64,
         power_asserted: false,
         download_tokens: Map.new<str, str>(),
         virtual_displays: Vec.new<u32>(),
@@ -278,6 +364,8 @@ pub fn host_state_new(
         downloads_dir: downloads_dir.clone(),
         desktop_dir: desktop_dir.clone(),
         direct_listening: false,
+        tcp_media_listener: .None,
+        tcp_media_port: 0u16,
     }
 }
 
@@ -290,8 +378,12 @@ pub fn close_active_session(move sess: ActiveSession) needs { tr_macos.MacSys, s
 }
 
 pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
-    let HostState { sessions, power_asserted, .. } = move state
+    let HostState { sessions, power_asserted, tcp_media_listener, .. } = move state
     Vec.drain_with(move sessions) { move s => close_active_session(move s) }
+    match move tcp_media_listener {
+        .Some(lfd) => std.sys.Net.close_quiet(move lfd),
+        .None => {}
+    }
     if power_asserted {
         let _ = try tr_macos.power_prevent_sleep(false)
     }
@@ -394,6 +486,46 @@ priv fn take_json_or_empty(move jb: tr_json.JsonBuilder) -> str {
         .Ok(s) => s,
         .Err(_) => "{}",
     }
+}
+
+pub fn build_link_json(
+    port: u16,
+    tcp_media_port: u16,
+    token: str,
+    pid: u32,
+    ips: [str],
+    version: str,
+) -> str {
+    let jb = tr_json.JsonBuilder.with_capacity(256u64)
+    jb.obj_begin()
+    jb.kv_uint("port", port.to_u64())
+    jb.kv_uint("tcpMediaPort", tcp_media_port.to_u64())
+    jb.kv_str("token", token)
+    jb.kv_uint("pid", pid.to_u64())
+    jb.kv_arr_begin("ips")
+    let i: u64 = 0u64
+    while i < ips.len() {
+        jb.put_str(ips[i])
+        i = i + 1u64
+    }
+    jb.arr_end()
+    jb.kv_str("version", version)
+    jb.obj_end()
+    take_json_or_empty(move jb)
+}
+
+priv fn write_link_file(path: str, json_text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    match (try std.path.parent(path)) {
+        .Ok(dir) => {
+            if dir.len() > 0u64 {
+                std.sys.Fs.make_dir_all(dir)?
+            }
+        }
+        .Err(_) => {}
+    }
+    let tmp_path: str = "${path}.tmp"
+    std.sys.write_text(tmp_path, json_text)?
+    std.sys.Fs.rename(tmp_path, path)?
 }
 
 pub fn build_status_json(
@@ -923,11 +1055,16 @@ pub fn compute_adapted_bitrate_kbps(
 
 priv fn tick_one_session(
     mut sess: ActiveSession,
+    current_tick: u64,
     send_sr: bool,
     poll_cursor: bool,
     adapt_bwe: bool,
 ) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
     let payloads: Vec<Vec<u8>> = rtc_session_poll_udp(mut sess.rtc, 64u64)
+    if sess.rtc.stats.packets_recv > sess.last_recv_packets {
+        sess.last_recv_packets = sess.rtc.stats.packets_recv
+        sess.last_recv_tick = current_tick
+    }
     let pi: u64 = 0u64
     while pi < payloads.len() {
         let _ = dispatch_binary_input(payloads[pi].view_of(), sess.disp_w, sess.disp_h)
@@ -1013,18 +1150,78 @@ priv fn tick_one_session(
     }
 }
 
-pub fn host_tick(mut state: HostState) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+priv fn find_newest_session_index(sessions: Vec<ActiveSession>) -> Option<u64> {
+    if sessions.len_linear() == 0u64 {
+        return .None
+    }
+    let best_idx: u64 = 0u64
+    let best_seq: u64 = sessions[0].created_seq
+    let i: u64 = 1u64
+    while i < sessions.len_linear() {
+        if sessions[i].created_seq >= best_seq {
+            best_seq = sessions[i].created_seq
+            best_idx = i
+        }
+        i = i + 1u64
+    }
+    .Some(best_idx)
+}
+
+priv fn poll_tcp_media_accept(mut state: HostState) needs { std.sys.Net } {
+    match state.tcp_media_listener {
+        .Some(lfd) => {
+            loop {
+                match (try std.sys.Net.accept_nonblocking(lfd)) {
+                    .Ok(cfd) => {
+                        let nb_ok: bool = match (try std.sys.Net.set_nonblocking(cfd, true)) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        if !nb_ok {
+                            std.sys.Net.close_quiet(move cfd)
+                            continue
+                        }
+                        match find_newest_session_index(state.sessions) {
+                            .Some(idx) => {
+                                match (try Vec.swap_remove(mut state.sessions, idx)) {
+                                    .Ok(sess) => {
+                                        rtc_session_attach_tcp(mut sess.rtc, move cfd)
+                                        state.sessions.push_linear(move sess)
+                                    }
+                                    .Err(_) => std.sys.Net.close_quiet(move cfd),
+                                }
+                            }
+                            .None => std.sys.Net.close_quiet(move cfd),
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+        .None => {}
+    }
+}
+
+pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
     state.tick_count = state.tick_count + 1u64
-    let send_sr: bool = (state.tick_count % 500u64) == 0u64
-    let poll_cursor: bool = (state.tick_count % 8u64) == 0u64
-    let adapt_bwe: bool = (state.tick_count % BWE_ADAPT_TICKS) == 0u64
+    let current_tick: u64 = state.tick_count
+    let send_sr: bool = (current_tick % 500u64) == 0u64
+    let poll_cursor: bool = (current_tick % 8u64) == 0u64
+    let adapt_bwe: bool = (current_tick % BWE_ADAPT_TICKS) == 0u64
+
+    poll_tcp_media_accept(mut state)
 
     let next_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
     while state.sessions.len_linear() > 0u64 {
         match (try Vec.pop_linear(mut state.sessions)) {
             .Ok(sess) => {
-                tick_one_session(mut sess, send_sr, poll_cursor, adapt_bwe)
-                next_sessions.push_linear(move sess)
+                tick_one_session(mut sess, current_tick, send_sr, poll_cursor, adapt_bwe)
+                let stale: bool = current_tick >= sess.last_recv_tick && (current_tick - sess.last_recv_tick) >= 10000u64
+                if stale {
+                    close_active_session(move sess)
+                } else {
+                    next_sessions.push_linear(move sess)
+                }
             }
             .Err(_) => break,
         }
@@ -1032,7 +1229,16 @@ pub fn host_tick(mut state: HostState) needs { std.sys.Net, tr_macos.MacSys, Dtl
     let drained1: Vec<ActiveSession> = std.mem.replace(mut state.sessions, move next_sessions)
     Vec.drain_with(move drained1) { move s => close_active_session(move s) }
 
-    if (state.tick_count % CLIPBOARD_POLL_TICKS) == 0u64 && state.sessions.len_linear() > 0u64 {
+    if state.sessions.len_linear() == 0u64 && state.power_asserted {
+        let _ = try tr_macos.power_prevent_sleep(false)
+        state.power_asserted = false
+    }
+
+    if state.sessions.len_linear() > 0u64 {
+        state.last_active_tick = current_tick
+    }
+
+    if (current_tick % CLIPBOARD_POLL_TICKS) == 0u64 && state.sessions.len_linear() > 0u64 {
         match (try tr_macos.clipboard_get()) {
             .Ok(clip) => {
                 if clip.len() > 0u64 && clip != state.last_clipboard {
@@ -1056,9 +1262,16 @@ pub fn host_tick(mut state: HostState) needs { std.sys.Net, tr_macos.MacSys, Dtl
         }
     }
 
-    if (state.tick_count % MDNS_ANNOUNCE_TICKS) == 0u64 && state.direct_enabled && state.advertised_ip.len() > 0u64 {
+    if (current_tick % MDNS_ANNOUNCE_TICKS) == 0u64 && state.direct_enabled && state.advertised_ip.len() > 0u64 {
         let _ = tr_tailscale.announce_mdns_once("PicoFrame Mac", state.direct_port, state.advertised_ip)
     }
+
+    if state.idle_exit_secs > 0u64 && state.sessions.len_linear() == 0u64 {
+        if current_tick >= state.last_active_tick && (current_tick - state.last_active_tick) >= state.idle_exit_secs * 500u64 {
+            return false
+        }
+    }
+    true
 }
 
 // ---------- Wake-on-LAN UDP helper ----------
@@ -1372,13 +1585,48 @@ priv fn handle_offer_post(
         }
     }
 
-    let adv_ip: str = if state.advertised_ip.len() > 0u64 { state.advertised_ip } else { "127.0.0.1" }
-    let rtc_opt: Option<RtcSession> = try rtc_session_new("0.0.0.0", adv_ip)
+    let host_ips: Vec<str> = Vec.new()
+    if state.advertised_ip.len() > 0u64 {
+        host_ips.push(state.advertised_ip.clone())
+    }
+    let reachable_ips: Vec<str> = tr_tailscale.all_reachable_ipv4s()
+    let ri: u64 = 0u64
+    while ri < reachable_ips.len() {
+        let rip: str = reachable_ips[ri]
+        let dup: bool = false
+        let hi: u64 = 0u64
+        while hi < host_ips.len() {
+            if host_ips[hi] == rip {
+                dup = true
+                break
+            }
+            hi = hi + 1u64
+        }
+        if !dup {
+            host_ips.push(rip.clone())
+        }
+        ri = ri + 1u64
+    }
+    if host_ips.len() == 0u64 {
+        host_ips.push("127.0.0.1")
+    }
+
+    let req_tcp_port: i64 = json_get_i64(parsed, "tcpCandidatePort") ?? 0i64
+    let tcp_adv_port: u16 = if req_tcp_port > 0i64 && req_tcp_port <= 65535i64 {
+        req_tcp_port.to_u16()
+    } else if state.tcp_media_port > 0u16 {
+        state.tcp_media_port
+    } else {
+        0u16
+    }
+
+    let rtc_opt: Option<RtcSession> = try rtc_session_new_ex("0.0.0.0", host_ips, false, "", tcp_adv_port)
     let rtc: RtcSession = match move rtc_opt {
         .Some(s) => move s,
         .None => return json_error(500i64, "Failed to initialize WebRTC session.", "RTC_INIT_FAILED", false),
     }
-    let sid: str = "tr-${state.next_session_num}-${rtc.ice_ufrag}"
+    let seq_num: u64 = state.next_session_num
+    let sid: str = "tr-${seq_num}-${rtc.ice_ufrag}"
     let ans_res: Result<str, SdpError> = try rtc_session_handle_offer(mut rtc, offer_sdp)
     let answer_sdp: str = match ans_res {
         .Ok(s) => s,
@@ -1399,6 +1647,7 @@ priv fn handle_offer_post(
 
     let active = ActiveSession {
         id: sid.clone(),
+        created_seq: seq_num,
         rtc: move rtc,
         capture_handle: cap_handle,
         display_id: disp_id,
@@ -1417,6 +1666,8 @@ priv fn handle_offer_post(
         audio_rtp_ts: 48000u32,
         first_video_pts_us: -1i64,
         first_audio_pts_us: -1i64,
+        last_recv_packets: 0u64,
+        last_recv_tick: state.tick_count,
     }
     state.sessions.push_linear(move active)
     let _ = try tr_macos.power_prevent_sleep(true)
@@ -1942,6 +2193,7 @@ pub fn host_handle_request(
     body: [u8],
     is_direct: bool,
 ) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    state.last_active_tick = state.tick_count
     let enforce_auth: bool = is_direct && state.direct_token.len() > 0u64
 
     // 1. Direct auth bootstrap /T/<token> & /t/<token>
@@ -2516,9 +2768,11 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     msg.push("  picoframe displays\n")
     msg.push("  picoframe qr <text>\n")
     msg.push("  picoframe wake <mac> [broadcast_ip]\n")
+    msg.push("  picoframe view <url> [--title TITLE]\n")
     msg.push("  picoframe install-service | uninstall-service\n")
     msg.push("  picoframe [start] [--bind IP] [--port PORT] [--direct] [--direct-port PORT]\n")
     msg.push("                    [--tailscale] [--web-dir DIR] [--token TOK] [--max-requests N]\n")
+    msg.push("                    [--link-file PATH] [--idle-exit SECS] [--tcp-media-port PORT]\n")
     write_stdout(msg)?
 }
 
@@ -2598,6 +2852,17 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             write_stdout("Sent Wake-on-LAN magic packet to $norm via $bcast:${tr_wol.WOL_PORT}\n")?
             return ()
         }
+        if cli.cmd == "view" {
+            if cli.view_url.len() == 0u64 {
+                std.sys.Stdio.eprintln("view: missing URL")
+                return ()
+            }
+            let title: str = if cli.view_title.len() > 0u64 { cli.view_title } else { "PicoFrame" }
+            if !tr_macos.open_viewer(cli.view_url, title) {
+                std.sys.Stdio.eprintln("view: failed to open viewer for ${cli.view_url}")
+            }
+            return ()
+        }
 
         let settings_path: str = default_settings_path()
         let saved: Settings = load_settings_file(settings_path)
@@ -2662,6 +2927,14 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             }
         }
 
+        let (tcp_media_listener, tcp_media_port): (Option<std.os.Fd>, u16) = if cli.tcp_media_enabled {
+            let tl: std.os.Fd = tr_http_server.bind_listener("127.0.0.1", cli.tcp_media_port)?
+            let tp: u16 = std.sys.Net.local_port(tl) ?? cli.tcp_media_port
+            (.Some(move tl), tp)
+        } else {
+            (.None, 0u16)
+        }
+
         let init_state: HostState = host_state_new(
             web_dir,
             direct_en,
@@ -2674,6 +2947,39 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             default_desktop_dir(),
         )
         init_state.direct_listening = direct_listening
+        init_state.idle_exit_secs = cli.idle_exit_secs
+        let old_tl: Option<std.os.Fd> = std.mem.replace(mut init_state.tcp_media_listener, move tcp_media_listener)
+        match move old_tl {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => {}
+        }
+        init_state.tcp_media_port = tcp_media_port
+
+        if cli.link_file.len() > 0u64 {
+            let link_ips: Vec<str> = tr_tailscale.all_reachable_ipv4s()
+            let link_pid: u32 = std.sys.Process.pid()
+            let link_json: str = build_link_json(
+                actual_port,
+                tcp_media_port,
+                init_state.direct_token,
+                link_pid,
+                link_ips.view_of(),
+                HOST_VERSION,
+            )
+            match (try write_link_file(cli.link_file, link_json)) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    host_state_close(move init_state)
+                    fail e
+                }
+            }
+        }
+        defer {
+            if cli.link_file.len() > 0u64 {
+                let _ = try std.sys.Fs.remove(cli.link_file)
+            }
+        }
+
         match (try print_startup_banner(cli.bind_ip, actual_port, init_state)) {
             .Ok(_) => {}
             .Err(e) => {
@@ -2702,7 +3008,6 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             { =>
                 std.sync.Mutex.with(state_lock) { mut st =>
                     host_tick(mut st)
-                    true
                 }
             },
         )

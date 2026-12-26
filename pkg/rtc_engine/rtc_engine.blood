@@ -45,6 +45,13 @@ pub linear struct RtcSession {
     pub sock: std.os.Fd,
     pub local_port: u16,
     pub local_ip: str,
+    pub host_ips: Vec<str>,
+    pub tcp_listener: Option<std.os.Fd>,
+    pub tcp_conn: Option<std.os.Fd>,
+    pub tcp_local_port: u16,
+    pub tcp_adv_port: u16,
+    pub use_tcp_transport: bool,
+    priv tcp_rx_buf: std.bytes.Bytes,
     pub ice_ufrag: str,
     pub ice_pwd: str,
     pub remote_ufrag: str,
@@ -147,9 +154,65 @@ priv fn socket_addr_to_peer_addr(addr: std.sys.SocketAddr) -> PeerAddr {
     }
 }
 
+priv fn send_tcp_framed(mut sess: RtcSession, fd: std.os.Fd, data: [u8]) -> bool needs { std.sys.Net } {
+    if data.len() > 65535 {
+        return false
+    }
+    let total: u64 = 2 + data.len()
+    let hdr: [u8; 2] = [
+        ((data.len() >> 8) & 0xFF).to_u8(),
+        (data.len() & 0xFF).to_u8(),
+    ]
+    let first_sent: u64 = match (try std.sys.Net.send_vectored2(fd, hdr, data)) {
+        .Ok(n) => n,
+        .Err(_) => return false,
+    }
+    if first_sent == total {
+        sess.stats.packets_sent = sess.stats.packets_sent + 1
+        sess.stats.bytes_sent = sess.stats.bytes_sent + data.len()
+        return true
+    }
+    let tail: std.bytes.Bytes = std.bytes.Bytes.with_capacity(total - first_sent)
+    if first_sent == 0 {
+        tail.push_bytes(hdr)
+        tail.push_bytes(data)
+    } else if first_sent == 1 {
+        tail.push_byte(hdr[1])
+        tail.push_bytes(data)
+    } else {
+        tail.push_bytes(data[first_sent - 2..data.len()])
+    }
+    let off: u64 = 0
+    while off < tail.len() {
+        match (try std.sys.Net.send_from(fd, tail, off)) {
+            .Ok(n) => {
+                if n == 0 {
+                    return false
+                }
+                off = off + n
+            }
+            .Err(e) => {
+                if e.kind is .WouldBlock {
+                    continue
+                }
+                return false
+            }
+        }
+    }
+    sess.stats.packets_sent = sess.stats.packets_sent + 1
+    sess.stats.bytes_sent = sess.stats.bytes_sent + data.len()
+    true
+}
+
 priv fn send_udp(mut sess: RtcSession, addr: std.sys.SocketAddr, data: [u8]) -> bool needs { std.sys.Net } {
     if data.len() == 0 {
         return true
+    }
+    if sess.use_tcp_transport {
+        match sess.tcp_conn {
+            .Some(fd) => return send_tcp_framed(mut sess, fd, data),
+            .None => return false,
+        }
     }
     match (try std.sys.Net.send_to(sess.sock, addr, data)) {
         .Ok(sent) => {
@@ -290,7 +353,12 @@ priv fn parse_pre_offer_binding_request(pkt: [u8], local_ufrag: [u8]) -> Option<
     })
 }
 
-priv fn handle_stun_packet(mut sess: RtcSession, pkt: [u8], src_addr: std.sys.SocketAddr) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
+priv fn handle_stun_packet(
+    mut sess: RtcSession,
+    pkt: [u8],
+    src_addr: std.sys.SocketAddr,
+    from_tcp: bool,
+) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
     let local_ufrag_bytes: Vec<u8> = std.bytes.of_str(sess.ice_ufrag)
     let parsed_opt: Option<ParsedBindingRequest> = if sess.remote_ufrag.len() > 0 {
         let remote_ufrag_bytes: Vec<u8> = std.bytes.of_str(sess.remote_ufrag)
@@ -332,6 +400,7 @@ priv fn handle_stun_packet(mut sess: RtcSession, pkt: [u8], src_addr: std.sys.So
 
     sess.peer_addr = .Some(src_addr)
     sess.stats.ice_nominated = true
+    sess.use_tcp_transport = from_tcp
 
     let tx_id: [u8] = pkt[req.tx_off..req.tx_off + STUN_TX_ID_LEN]
     let mapped: PeerAddr = socket_addr_to_peer_addr(src_addr)
@@ -707,7 +776,31 @@ priv fn handle_rtcp_packet(mut sess: RtcSession, pkt: [u8]) needs { std.sys.Net,
 
 // ---- Public Session Engine API ----
 
-pub fn rtc_session_new(bind_ip: str, advertised_ip: str) -> RtcSession needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, DtlsError } {
+priv fn open_tcp_listener(tcp_bind_ip: str) -> (std.os.Fd, u16) needs { std.sys.Net } fails { std.sys.IoError } {
+    let tbind: str = if tcp_bind_ip.len() > 0 { tcp_bind_ip } else { "127.0.0.1" }
+    let tcp_addr: std.sys.SocketAddr = match (try std.sys.SocketAddr.parse_ip(tbind, 0)) {
+        .Ok(a) => a,
+        .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, tbind),
+    }
+    let opts = std.sys.ListenOptions {
+        reuse_addr: true,
+        reuse_port: false,
+        backlog: 16i32,
+    }
+    let lfd: std.os.Fd = std.sys.Net.listen(tcp_addr, opts)?
+    errdefer std.sys.Net.close_quiet(move lfd)
+    std.sys.Net.set_nonblocking(lfd, true)?
+    let lport: u16 = std.sys.Net.local_port(lfd)?
+    (move lfd, lport)
+}
+
+pub fn rtc_session_new_ex(
+    bind_ip: str,
+    host_ips: Vec<str>,
+    enable_tcp: bool,
+    tcp_bind_ip: str,
+    tcp_adv_port: u16,
+) -> RtcSession needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, DtlsError } {
     let bind_addr: std.sys.SocketAddr = match (try std.sys.SocketAddr.parse_ip(bind_ip, 0)) {
         .Ok(a) => a,
         .Err(_) => fail std.sys.io(std.sys.IoKind.Invalid, bind_ip),
@@ -720,6 +813,14 @@ pub fn rtc_session_new(bind_ip: str, advertised_ip: str) -> RtcSession needs { s
     std.sys.Net.bind(fd, bind_addr)?
     let bound_port: u16 = std.sys.Net.local_port(fd)?
     let dtls: DtlsServer = DtlsServer.new()?
+    errdefer dtls.free()
+
+    let (tcp_listener, tcp_local_port): (Option<std.os.Fd>, u16) = if enable_tcp {
+        let (lfd, lport) = open_tcp_listener(tcp_bind_ip)?
+        (.Some(move lfd), lport)
+    } else {
+        (.None, 0)
+    }
 
     let ice_ufrag: str = bytes_to_hex_lower(random_bytes(4).view_of())
     let ice_pwd: str = bytes_to_hex_lower(random_bytes(12).view_of())
@@ -730,11 +831,19 @@ pub fn rtc_session_new(bind_ip: str, advertised_ip: str) -> RtcSession needs { s
     } else {
         raw_audio_ssrc
     }
-    let local_ip: str = if advertised_ip.len() > 0 {
-        advertised_ip.clone()
-    } else {
-        bind_ip.clone()
+
+    let effective_ips: Vec<str> = Vec.new()
+    let hi: u64 = 0
+    while hi < host_ips.len() {
+        if host_ips[hi].len() > 0 {
+            effective_ips.push(host_ips[hi].clone())
+        }
+        hi = hi + 1
     }
+    if effective_ips.len() == 0 {
+        effective_ips.push(bind_ip.clone())
+    }
+    let local_ip: str = effective_ips[0].clone()
 
     let rtx_cache: Vec<Vec<u8>> = Vec.with_capacity(RTX_CACHE_CAP)
     let i: u64 = 0
@@ -752,6 +861,13 @@ pub fn rtc_session_new(bind_ip: str, advertised_ip: str) -> RtcSession needs { s
         sock: move fd,
         local_port: bound_port,
         local_ip: local_ip,
+        host_ips: effective_ips,
+        tcp_listener: move tcp_listener,
+        tcp_conn: .None,
+        tcp_local_port: tcp_local_port,
+        tcp_adv_port: tcp_adv_port,
+        use_tcp_transport: false,
+        tcp_rx_buf: std.bytes.Bytes.new(),
         ice_ufrag: ice_ufrag,
         ice_pwd: ice_pwd,
         remote_ufrag: "",
@@ -788,6 +904,17 @@ pub fn rtc_session_new(bind_ip: str, advertised_ip: str) -> RtcSession needs { s
         has_sdp_offer: false,
         sdp_version: 2,
     }
+}
+
+pub fn rtc_session_new(bind_ip: str, advertised_ip: str) -> RtcSession needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, DtlsError } {
+    let local_ip: str = if advertised_ip.len() > 0 {
+        advertised_ip.clone()
+    } else {
+        bind_ip.clone()
+    }
+    let host_ips: Vec<str> = Vec.new()
+    host_ips.push(local_ip)
+    rtc_session_new_ex(bind_ip, host_ips, false, "", 0)?
 }
 
 priv fn apply_sdp_offer(mut sess: RtcSession, offer_sdp: str, is_renegotiation: bool) -> str fails { SdpError } {
@@ -833,8 +960,17 @@ priv fn apply_sdp_offer(mut sess: RtcSession, offer_sdp: str, is_renegotiation: 
     }
     sess.has_sdp_offer = true
 
-    let host_ips: Vec<str> = Vec.new()
-    host_ips.push(sess.local_ip.clone())
+    let host_ips: Vec<str> = Vec.with_capacity(sess.host_ips.len())
+    let hi: u64 = 0
+    while hi < sess.host_ips.len() {
+        if sess.host_ips[hi].len() > 0 {
+            host_ips.push(sess.host_ips[hi].clone())
+        }
+        hi = hi + 1
+    }
+    if host_ips.len() == 0 {
+        host_ips.push(sess.local_ip.clone())
+    }
 
     let params: SdpAnswerParams = SdpAnswerParams {
         offer: offer,
@@ -851,7 +987,12 @@ priv fn apply_sdp_offer(mut sess: RtcSession, offer_sdp: str, is_renegotiation: 
         local_port: sess.local_port,
         host_ips: host_ips,
     }
-    generate_answer(params)?
+    if sess.tcp_adv_port > 0 || sess.tcp_local_port > 0 {
+        let tcp_port: u16 = if sess.tcp_adv_port > 0 { sess.tcp_adv_port } else { sess.tcp_local_port }
+        generate_answer_with_tcp(params, "127.0.0.1", tcp_port)?
+    } else {
+        generate_answer(params)?
+    }
 }
 
 pub fn rtc_session_handle_offer(mut sess: RtcSession, offer_sdp: str) -> str fails { SdpError } {
@@ -860,6 +1001,91 @@ pub fn rtc_session_handle_offer(mut sess: RtcSession, offer_sdp: str) -> str fai
 
 pub fn rtc_session_renegotiate_offer(mut sess: RtcSession, offer_sdp: str) -> str fails { SdpError } {
     apply_sdp_offer(mut sess, offer_sdp, true)?
+}
+
+priv fn dispatch_packet(
+    mut sess: RtcSession,
+    pkt: [u8],
+    src_addr: std.sys.SocketAddr,
+    from_tcp: bool,
+    mut out_payloads: Vec<Vec<u8>>,
+) needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
+    if pkt.len() < 2 {
+        return ()
+    }
+    let kind: PktKind = demux_packet(pkt)
+    match kind {
+        .Stun => {
+            handle_stun_packet(mut sess, pkt, src_addr, from_tcp)
+        }
+        .Dtls => {
+            handle_dtls_packet(mut sess, pkt, src_addr, mut out_payloads)
+        }
+        .Rtcp => {
+            handle_rtcp_packet(mut sess, pkt)
+        }
+        .Rtp => {}
+        .Unknown => {}
+    }
+}
+
+priv fn poll_tcp_accept_and_read(mut sess: RtcSession) -> bool needs { std.sys.Net } {
+    match sess.tcp_listener {
+        .Some(lfd) => {
+            loop {
+                match (try std.sys.Net.accept_nonblocking(lfd)) {
+                    .Ok(cfd) => {
+                        let nb_ok: bool = match (try std.sys.Net.set_nonblocking(cfd, true)) {
+                            .Ok(_) => true,
+                            .Err(_) => false,
+                        }
+                        if nb_ok {
+                            let old_conn: Option<std.os.Fd> = std.mem.replace(mut sess.tcp_conn, .Some(move cfd))
+                            match move old_conn {
+                                .Some(prev) => std.sys.Net.close_quiet(move prev),
+                                .None => {}
+                            }
+                            sess.tcp_rx_buf.clear()
+                        } else {
+                            std.sys.Net.close_quiet(move cfd)
+                        }
+                    }
+                    .Err(_) => break,
+                }
+            }
+        }
+        .None => {}
+    }
+
+    let tcp_peer_closed: bool = false
+    let read_more: bool = true
+    while read_more {
+        if sess.tcp_rx_buf.len() >= 65536 {
+            break
+        }
+        match sess.tcp_conn {
+            .Some(cfd) => {
+                match (try std.sys.Net.recv_upto(cfd, mut sess.tcp_rx_buf, 16384u64)) {
+                    .Ok(n) => {
+                        if n == 0 {
+                            tcp_peer_closed = true
+                            read_more = false
+                        }
+                    }
+                    .Err(e) => {
+                        if !(e.kind is .WouldBlock) {
+                            tcp_peer_closed = true
+                        }
+                        read_more = false
+                    }
+                }
+            }
+            .None => {
+                read_more = false
+            }
+        }
+    }
+    tcp_peer_closed
 }
 
 pub fn rtc_session_poll_udp(mut sess: RtcSession, max_packets: u64) -> Vec<Vec<u8>> needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
@@ -873,25 +1099,43 @@ pub fn rtc_session_poll_udp(mut sess: RtcSession, max_packets: u64) -> Vec<Vec<u
             .Err(_) => break,
         }
         sess.stats.packets_recv = sess.stats.packets_recv + 1
-        let pkt: [u8] = recv_buf.view_of()
-        if pkt.len() >= 2 {
-            let kind: PktKind = demux_packet(pkt)
-            match kind {
-                .Stun => {
-                    handle_stun_packet(mut sess, pkt, info.addr)
-                }
-                .Dtls => {
-                    handle_dtls_packet(mut sess, pkt, info.addr, mut out_payloads)
-                }
-                .Rtcp => {
-                    handle_rtcp_packet(mut sess, pkt)
-                }
-                .Rtp => {}
-                .Unknown => {}
-            }
-        }
+        dispatch_packet(mut sess, recv_buf.view_of(), info.addr, false, mut out_payloads)
         count = count + 1
     }
+
+    if sess.tcp_listener.is_some() || sess.tcp_conn.is_some() {
+        let tcp_peer_closed: bool = poll_tcp_accept_and_read(mut sess)
+        let tcp_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(
+            if sess.tcp_local_port > 0 { sess.tcp_local_port } else { 9 }
+        )
+        while count < max_packets && sess.tcp_rx_buf.len() >= 2 {
+            let hdr_view: [u8] = sess.tcp_rx_buf.view_of()
+            let frame_len: u64 = (hdr_view[0].to_u64() << 8) | hdr_view[1].to_u64()
+            if sess.tcp_rx_buf.len() < 2 + frame_len {
+                break
+            }
+            if frame_len == 0 {
+                sess.tcp_rx_buf.consume(2)
+                continue
+            }
+            let frame: std.bytes.Bytes = std.bytes.Bytes.with_capacity(frame_len)
+            frame.push_bytes(hdr_view[2..2 + frame_len])
+            sess.tcp_rx_buf.consume(2 + frame_len)
+
+            sess.stats.packets_recv = sess.stats.packets_recv + 1
+            dispatch_packet(mut sess, frame.view_of(), tcp_addr, true, mut out_payloads)
+            count = count + 1
+        }
+        if tcp_peer_closed {
+            let old_conn: Option<std.os.Fd> = std.mem.replace(mut sess.tcp_conn, .None)
+            match move old_conn {
+                .Some(c) => std.sys.Net.close_quiet(move c),
+                .None => {}
+            }
+            sess.tcp_rx_buf.clear()
+        }
+    }
+
     out_payloads
 }
 
@@ -1172,8 +1416,25 @@ pub fn rtc_session_stats(sess: RtcSession) -> RtcSessionStats {
     }
 }
 
+pub fn rtc_session_attach_tcp(mut sess: RtcSession, move cfd: std.os.Fd) needs { std.sys.Net } {
+    let old_conn: Option<std.os.Fd> = std.mem.replace(mut sess.tcp_conn, .Some(move cfd))
+    match move old_conn {
+        .Some(prev) => std.sys.Net.close_quiet(move prev),
+        .None => {}
+    }
+    sess.tcp_rx_buf.clear()
+}
+
 pub fn rtc_session_close(move sess: RtcSession) needs { std.sys.Net, DtlsCryptoSys } {
-    let RtcSession { sock, dtls, .. } = move sess
+    let RtcSession { sock, dtls, tcp_listener, tcp_conn, .. } = move sess
     dtls.free()
     std.sys.Net.close_quiet(move sock)
+    match move tcp_conn {
+        .Some(c) => std.sys.Net.close_quiet(move c),
+        .None => {}
+    }
+    match move tcp_listener {
+        .Some(l) => std.sys.Net.close_quiet(move l),
+        .None => {}
+    }
 }

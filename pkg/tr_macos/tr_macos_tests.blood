@@ -96,3 +96,10 @@ test "cursor_shape returns valid CSS cursor and capture_set_show_cursor handles 
         capture_set_show_cursor(-42, true)
     }
 }
+
+test "open_viewer returns false for empty or invalid URL without opening a window" {
+    provide { MacSys } {
+        assert !open_viewer("", "test")
+        assert !open_viewer("not a valid url", "test")
+    }
+}

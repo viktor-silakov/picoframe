@@ -12,6 +12,7 @@
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <VideoToolbox/VideoToolbox.h>
+#import <WebKit/WebKit.h>
 #include <dlfcn.h>
 #include <math.h>
 #include <os/lock.h>
@@ -1678,5 +1679,182 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
             os_unfair_lock_unlock(&s_cache_lock);
         }
         return tr_copy_cursor_shape(shape, buf, cap);
+    }
+}
+
+// ── Native WebKit Viewer ────────────────────────────────────────────────────
+
+@interface TrViewerWebView : WKWebView
+@end
+
+@implementation TrViewerWebView
+- (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (event.type == NSEventTypeKeyDown) {
+        NSEventModifierFlags mods =
+            event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        if ((mods & NSEventModifierFlagCommand) != 0) {
+            NSString *chars = [event.charactersIgnoringModifiers lowercaseString];
+            if ([chars isEqualToString:@"q"]
+                && (mods & (NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagShift)) == 0) {
+                return [super performKeyEquivalent:event];
+            }
+            if ([chars isEqualToString:@"w"]
+                || [chars isEqualToString:@"t"]
+                || [chars isEqualToString:@"l"]
+                || [chars isEqualToString:@"r"]
+                || [chars isEqualToString:@"n"]
+                || [chars isEqualToString:@"f"]) {
+                [self keyDown:event];
+                return YES;
+            }
+        }
+    }
+    return [super performKeyEquivalent:event];
+}
+@end
+
+@interface TrViewerDelegate : NSObject <NSWindowDelegate>
+@property(nonatomic, weak) NSWindow *window;
+- (void)quitViewer:(id)sender;
+@end
+
+@implementation TrViewerDelegate
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    [NSApp stop:nil];
+    NSEvent *wakeup = [NSEvent otherEventWithType:NSEventTypeApplicationDefined
+                                         location:NSZeroPoint
+                                    modifierFlags:0
+                                        timestamp:0
+                                     windowNumber:0
+                                          context:nil
+                                          subtype:0
+                                            data1:0
+                                            data2:0];
+    if (wakeup) {
+        [NSApp postEvent:wakeup atStart:YES];
+    }
+}
+
+- (void)quitViewer:(id)sender {
+    (void)sender;
+    NSWindow *win = self.window;
+    if (win) {
+        [win close];
+    } else {
+        [NSApp stop:nil];
+    }
+}
+@end
+
+static NSMenu *tr_viewer_build_menu(NSString *appTitle, TrViewerDelegate *delegate) {
+    NSMenu *mainMenu = [[NSMenu alloc] init];
+
+    NSMenuItem *appMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:appMenuItem];
+    NSMenu *appMenu = [[NSMenu alloc] init];
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:[NSString stringWithFormat:@"Quit %@", appTitle]
+                                                      action:@selector(quitViewer:)
+                                               keyEquivalent:@"q"];
+    quitItem.target = delegate;
+    [appMenu addItem:quitItem];
+    [appMenuItem setSubmenu:appMenu];
+
+    NSMenuItem *editMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:editMenuItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [editMenuItem setSubmenu:editMenu];
+
+    return mainMenu;
+}
+
+int32_t tr_mac_open_viewer(
+    const uint8_t *url_utf8,
+    size_t url_len,
+    const uint8_t *title_utf8,
+    size_t title_len
+) {
+    if (!url_utf8 || url_len == 0) return -1;
+
+    @autoreleasepool {
+        NSString *urlStr = [[NSString alloc] initWithBytes:url_utf8
+                                                    length:url_len
+                                                  encoding:NSUTF8StringEncoding];
+        if (!urlStr || urlStr.length == 0) return -1;
+
+        NSURL *url = [NSURL URLWithString:urlStr];
+        if (!url || !url.scheme || url.scheme.length == 0) return -1;
+        if (([url.scheme caseInsensitiveCompare:@"http"] == NSOrderedSame
+             || [url.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame)
+            && url.host.length == 0) {
+            return -1;
+        }
+
+        NSString *title = nil;
+        if (title_utf8 && title_len > 0) {
+            title = [[NSString alloc] initWithBytes:title_utf8
+                                             length:title_len
+                                           encoding:NSUTF8StringEncoding];
+        }
+        if (!title || title.length == 0) {
+            title = @"TailRemote";
+        }
+
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+
+        WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+        cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+        cfg.preferences.elementFullscreenEnabled = YES;
+
+        NSRect frame = NSMakeRect(0.0, 0.0, 1280.0, 820.0);
+        NSWindowStyleMask style = NSWindowStyleMaskTitled
+                                | NSWindowStyleMaskClosable
+                                | NSWindowStyleMaskMiniaturizable
+                                | NSWindowStyleMaskResizable;
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
+                                                    styleMask:style
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        NSColor *bg = [NSColor colorWithSRGBRed:(0x0b / 255.0)
+                                          green:(0x0c / 255.0)
+                                           blue:(0x10 / 255.0)
+                                          alpha:1.0];
+        [win center];
+        [win setTitle:title];
+        win.titleVisibility = NSWindowTitleVisible;
+        win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+        win.backgroundColor = bg;
+        win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
+        win.releasedWhenClosed = NO;
+
+        TrViewerDelegate *delegate = [[TrViewerDelegate alloc] init];
+        delegate.window = win;
+        [win setDelegate:delegate];
+        [app setMainMenu:tr_viewer_build_menu(title, delegate)];
+
+        TrViewerWebView *webView = [[TrViewerWebView alloc] initWithFrame:win.contentView.bounds
+                                                            configuration:cfg];
+        webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        if (@available(macOS 12.0, *)) {
+            webView.underPageBackgroundColor = bg;
+        }
+        [win setContentView:webView];
+        [win makeFirstResponder:webView];
+
+        NSURLRequest *req = [NSURLRequest requestWithURL:url];
+        [webView loadRequest:req];
+
+        [win makeKeyAndOrderFront:nil];
+        [app activateIgnoringOtherApps:YES];
+        [app run];
+
+        [win setDelegate:nil];
+        [app setMainMenu:nil];
+        return 0;
     }
 }

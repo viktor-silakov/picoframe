@@ -1383,6 +1383,8 @@ fn append_candidates_once(
     mut out: str,
     params: SdpAnswerParams,
     answer_port: u16,
+    tcp_ip: str,
+    tcp_port: u16,
     emitted: bool,
 ) -> bool {
     let now_emitted = emitted
@@ -1398,12 +1400,19 @@ fn append_candidates_once(
             }
             c = c + 1
         }
+        if tcp_port > 0 && tcp_ip.len() > 0 {
+            out.push("a=candidate:tcp1 1 tcp 1518280447 $tcp_ip $tcp_port typ host tcptype passive\r\n")
+        }
     }
     out.push("a=end-of-candidates\r\n")
     now_emitted
 }
 
 pub fn generate_answer(params: SdpAnswerParams) -> str fails { SdpError } {
+    generate_answer_with_tcp(params, "", 0)?
+}
+
+pub fn generate_answer_with_tcp(params: SdpAnswerParams, tcp_ip: str, tcp_port: u16) -> str fails { SdpError } {
     if params.host_ips.len() == 0 || params.host_ips[0].len() == 0 {
         fail SdpError.NoHostIp
     }
@@ -1559,7 +1568,7 @@ pub fn generate_answer(params: SdpAnswerParams) -> str fails { SdpError } {
                 out.push("a=extmap:${offer.twcc_ext_id} $TWCC_URI\r\n")
             }
 
-            emitted_candidates = append_candidates_once(mut out, params, answer_port, emitted_candidates)
+            emitted_candidates = append_candidates_once(mut out, params, answer_port, tcp_ip, tcp_port, emitted_candidates)
         } else if i.to_i32() == offer.audio_mline_idx && accept_audio {
             let afmtp = format_opus_fmtp(offer.audio_fmtp)
             out.push("m=audio $answer_port UDP/TLS/RTP/SAVPF ${offer.audio_pt}\r\n")
@@ -1571,7 +1580,7 @@ pub fn generate_answer(params: SdpAnswerParams) -> str fails { SdpError } {
             out.push("a=fmtp:${offer.audio_pt} $afmtp\r\n")
             out.push("a=ssrc:${params.audio_ssrc} cname:tailrtc\r\n")
             out.push("a=ssrc:${params.audio_ssrc} msid:desktop-video system-audio\r\n")
-            emitted_candidates = append_candidates_once(mut out, params, answer_port, emitted_candidates)
+            emitted_candidates = append_candidates_once(mut out, params, answer_port, tcp_ip, tcp_port, emitted_candidates)
         } else if i.to_i32() == offer.audio_mline_idx && audio_is_inactive_offer {
             if offer.audio_pt > 0 {
                 out.push("m=audio $answer_port ${ms.proto} ${offer.audio_pt}\r\n")
@@ -1588,14 +1597,14 @@ pub fn generate_answer(params: SdpAnswerParams) -> str fails { SdpError } {
             if offer.audio_pt > 0 {
                 out.push("a=rtpmap:${offer.audio_pt} opus/48000/2\r\n")
             }
-            emitted_candidates = append_candidates_once(mut out, params, answer_port, emitted_candidates)
+            emitted_candidates = append_candidates_once(mut out, params, answer_port, tcp_ip, tcp_port, emitted_candidates)
         } else if i.to_i32() == offer.app_mline_idx && accept_app {
             let sport: u16 = if offer.sctp_port > 0 { offer.sctp_port } else { SDP_SCTP_DEFAULT_PORT }
             out.push("m=application $answer_port UDP/DTLS/SCTP webrtc-datachannel\r\n")
             append_msection_transport(mut out, params, primary_addr_type, primary_ip, answer_port, setup_str, offer.app_mid, false)
             out.push("a=sctp-port:$sport\r\n")
             out.push("a=max-message-size:262144\r\n")
-            emitted_candidates = append_candidates_once(mut out, params, answer_port, emitted_candidates)
+            emitted_candidates = append_candidates_once(mut out, params, answer_port, tcp_ip, tcp_port, emitted_candidates)
         } else {
             out.push("m=${ms.kind} 0 ${ms.proto} ${ms.first_fmt}\r\n")
             out.push("c=IN IP4 0.0.0.0\r\n")

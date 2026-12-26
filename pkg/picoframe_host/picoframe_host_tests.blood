@@ -830,3 +830,198 @@ test "bwe adaptation updates session bitrate on 62nd host_tick and stream update
         assert state.sessions[0].bitrate_kbps == 6000u32
     }
 }
+
+test "parse_cli_args supports view and vSterm start flags" {
+    let v_args: Vec<str> = Vec.new()
+    v_args.push("view")
+    v_args.push("http://127.0.0.1:9999")
+    v_args.push("--title")
+    v_args.push("Demo")
+    let v_parsed = parse_cli_args(v_args)
+    assert v_parsed.cmd == "view"
+    assert v_parsed.view_url == "http://127.0.0.1:9999"
+    assert v_parsed.view_title == "Demo"
+
+    let v_def_args: Vec<str> = Vec.new()
+    v_def_args.push("view")
+    v_def_args.push("http://127.0.0.1:9999")
+    let v_def_parsed = parse_cli_args(v_def_args)
+    assert v_def_parsed.cmd == "view"
+    assert v_def_parsed.view_url == "http://127.0.0.1:9999"
+    assert v_def_parsed.view_title == "PicoFrame"
+
+    let s_args: Vec<str> = Vec.new()
+    s_args.push("start")
+    s_args.push("--port")
+    s_args.push("0")
+    s_args.push("--tcp-media-port")
+    s_args.push("0")
+    s_args.push("--idle-exit")
+    s_args.push("120")
+    s_args.push("--link-file")
+    s_args.push("/tmp/pf.json")
+    let s_parsed = parse_cli_args(s_args)
+    assert s_parsed.cmd == "start"
+    assert s_parsed.port == 0u16
+    assert s_parsed.tcp_media_enabled
+    assert s_parsed.tcp_media_port == 0u16
+    assert s_parsed.idle_exit_secs == 120u64
+    assert s_parsed.link_file == "/tmp/pf.json"
+}
+
+test "build_link_json formats expected fields and host_tick handles idle exit" {
+    let ips: Vec<str> = Vec.new()
+    ips.push("127.0.0.1")
+    ips.push("192.0.2.10")
+    let link_str: str = build_link_json(17581u16, 17582u16, "tok123", 4242u32, ips.view_of(), "0.1.0")
+    let link_val: tr_json.JsonValue = tr_json.parse(link_str)?
+    assert t_field_i64(link_val, "port") == 17581i64
+    assert t_field_i64(link_val, "tcpMediaPort") == 17582i64
+    assert t_field_str(link_val, "token") == "tok123"
+    assert t_field_i64(link_val, "pid") == 4242i64
+    assert t_field_str(link_val, "version") == "0.1.0"
+    match link_val.get_view("ips") {
+        .Some(arr) => {
+            assert arr.len() == 2u64
+            match arr.at_view(0u64) {
+                .Some(v0) => assert v0.as_str("") == "127.0.0.1",
+                .None => assert false,
+            }
+            match arr.at_view(1u64) {
+                .Some(v1) => assert v1.as_str("") == "192.0.2.10",
+                .None => assert false,
+            }
+        }
+        .None => assert false,
+    }
+
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_idle")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = host_state_new(
+            "",
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        state.idle_exit_secs = 1u64
+        let i: u64 = 0u64
+        while i < 499u64 {
+            assert host_tick(mut state)
+            i = i + 1u64
+        }
+        assert state.tick_count == 499u64
+        assert !host_tick(mut state)
+        assert state.tick_count == 500u64
+
+        // An HTTP request resets the idle timer
+        let empty_body: [u8; 0] = []
+        let cs_resp = host_handle_request(mut state, t_make_req("GET", "/api/control-state", "", ""), empty_body, false)
+        assert cs_resp.status == 200i64
+        let j: u64 = 0u64
+        while j < 499u64 {
+            assert host_tick(mut state)
+            j = j + 1u64
+        }
+        assert !host_tick(mut state)
+    }
+}
+
+test "dead-peer session reaper closes stale session after 10000 ticks and offer emits tcpCandidatePort" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_reap")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = host_state_new(
+            "",
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.kv_int("fps", 60i64)
+        offer_jb.kv_int("tcpCandidatePort", 54321i64)
+        offer_jb.obj_end()
+        let offer_bytes: Vec<u8> = std.bytes.of_str(offer_jb.take() ?? "{}")
+        let offer_resp = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert offer_resp.status == 200i64
+        let offer_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(offer_resp.body.view_of())?)?
+        let ans_sdp: str = t_field_str(offer_val, "sdp")
+        assert ans_sdp.contains("a=candidate:tcp1 1 tcp 1518280447 127.0.0.1 54321 typ host tcptype passive")
+        assert state.sessions.len_linear() == 1u64
+        assert state.power_asserted
+
+        let i: u64 = 0u64
+        while i < 9999u64 {
+            assert host_tick(mut state)
+            i = i + 1u64
+        }
+        assert state.sessions.len_linear() == 1u64
+
+        assert host_tick(mut state)
+        assert state.sessions.len_linear() == 0u64
+        assert !state.power_asserted
+    }
+}
+
+test "host_tick attaches accepted tcp_media_listener connection to newest session and falls back to tcp_media_port" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_tcpmedia")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state = host_state_new(
+            "",
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let tl: std.os.Fd = tr_http_server.bind_listener("127.0.0.1", 0u16)?
+        let tp: u16 = std.sys.Net.local_port(tl) ?? 0u16
+        let old_tl: Option<std.os.Fd> = std.mem.replace(mut state.tcp_media_listener, .Some(move tl))
+        match move old_tl {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => {}
+        }
+        assert tp > 0u16
+        state.tcp_media_port = tp
+
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.kv_int("fps", 60i64)
+        offer_jb.obj_end()
+        let offer_bytes: Vec<u8> = std.bytes.of_str(offer_jb.take() ?? "{}")
+        let offer_resp = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert offer_resp.status == 200i64
+        let offer_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(offer_resp.body.view_of())?)?
+        let ans_sdp: str = t_field_str(offer_val, "sdp")
+        assert ans_sdp.contains("a=candidate:tcp1 1 tcp 1518280447 127.0.0.1 ${tp} typ host tcptype passive")
+        assert state.sessions[0].rtc.tcp_conn.is_none()
+
+        let cfd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(tp), .None)?
+        defer std.sys.Net.close_quiet(move cfd)
+        assert host_tick(mut state)
+        assert state.sessions[0].rtc.tcp_conn.is_some()
+    }
+}

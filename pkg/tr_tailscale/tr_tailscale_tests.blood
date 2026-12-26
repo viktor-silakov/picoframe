@@ -83,3 +83,42 @@ test "announce_mdns_once rejects zero port and generate_short_token(0) is empty"
         assert generate_short_token(0u64) == ""
     }
 }
+
+test "all_reachable_ipv4s returns deduplicated valid IPv4s and collect_reachable_ipv4s orders and filters" {
+    provide { std.sys.Net.Live } {
+        let ips: Vec<str> = all_reachable_ipv4s()
+        assert ips.len() >= 1u64
+        let i: u64 = 0u64
+        while i < ips.len() {
+            let parsed: std.sys.Ipv4Addr = std.sys.Ipv4Addr.parse(ips[i])?
+            assert parsed.text() == ips[i]
+            let j: u64 = i + 1u64
+            while j < ips.len() {
+                assert ips[i] != ips[j]
+                j = j + 1u64
+            }
+            i = i + 1u64
+        }
+    }
+
+    // Synthetic ordering/filtering/dedup test using only RFC 5737, loopback, unspecified, and link-local addresses
+    let raw: Vec<std.sys.Ipv4Addr> = Vec.new()
+    raw.push(std.sys.Ipv4Addr.LOCALHOST)
+    raw.push(std.sys.Ipv4Addr.UNSPECIFIED)
+    raw.push(std.sys.Ipv4Addr.from_octets([169u8, 254u8, 1u8, 1u8]))
+    raw.push(std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 9u8]))
+    raw.push(std.sys.Ipv4Addr.from_octets([198u8, 51u8, 100u8, 2u8]))
+    raw.push(std.sys.Ipv4Addr.from_octets([203u8, 0u8, 113u8, 9u8]))
+    let filtered: Vec<str> = collect_reachable_ipv4s(raw)
+    assert filtered.len() == 2u64
+    assert filtered[0] == "203.0.113.9"
+    assert filtered[1] == "198.51.100.2"
+
+    // Fallback to ["127.0.0.1"] when only loopback/link-local are present
+    let only_local: Vec<std.sys.Ipv4Addr> = Vec.new()
+    only_local.push(std.sys.Ipv4Addr.LOCALHOST)
+    only_local.push(std.sys.Ipv4Addr.from_octets([169u8, 254u8, 10u8, 20u8]))
+    let fallback: Vec<str> = collect_reachable_ipv4s(only_local)
+    assert fallback.len() == 1u64
+    assert fallback[0] == "127.0.0.1"
+}

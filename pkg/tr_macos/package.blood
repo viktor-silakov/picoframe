@@ -17,6 +17,7 @@ Package {
                 "IOKit",
                 "AppKit",
                 "Foundation",
+                "WebKit",
             ]
         }
     }

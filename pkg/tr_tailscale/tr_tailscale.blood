@@ -302,6 +302,79 @@ pub fn primary_lan_ipv4() -> str needs { std.sys.Net } {
     }
 }
 
+priv fn reachable_ipv4_bucket(ip: std.sys.Ipv4Addr) -> Option<u8> {
+    let octets: [u8; 4] = ip.octets()
+    let a: u8 = octets[0]
+    let b: u8 = octets[1]
+    // Exclude loopback (127.0.0.0/8), unspecified (0.0.0.0/8), and link-local (169.254.0.0/16)
+    if a == 127u8 || a == 0u8 || (a == 169u8 && b == 254u8) {
+        return .None
+    }
+    // 0: RFC 1918 LAN IPs (192.168.0.0/16, 10.0.0.0/8, 172.16.0.0/12)
+    if (a == 192u8 && b == 168u8) || a == 10u8 || (a == 172u8 && b >= 16u8 && b <= 31u8) {
+        return .Some(0u8)
+    }
+    // 1: Tailscale CGNAT (100.64.0.0/10)
+    if a == 100u8 && b >= 64u8 && b <= 127u8 {
+        return .Some(1u8)
+    }
+    // 2: Other routable IPv4s
+    .Some(2u8)
+}
+
+priv fn push_unique_ip(mut list: Vec<str>, ip_str: str) {
+    let i: u64 = 0u64
+    while i < list.len() {
+        if list[i] == ip_str {
+            return ()
+        }
+        i = i + 1u64
+    }
+    list.push(ip_str.clone())
+}
+
+priv fn collect_reachable_ipv4s(addrs: Vec<std.sys.Ipv4Addr>) -> Vec<str> {
+    let lan: Vec<str> = Vec.new()
+    let cgnat: Vec<str> = Vec.new()
+    let other: Vec<str> = Vec.new()
+
+    for addr in addrs {
+        match reachable_ipv4_bucket(addr) {
+            .Some(0u8) => push_unique_ip(mut lan, addr.text()),
+            .Some(1u8) => push_unique_ip(mut cgnat, addr.text()),
+            .Some(_) => push_unique_ip(mut other, addr.text()),
+            .None => {}
+        }
+    }
+
+    let out: Vec<str> = Vec.new()
+    for ip in lan {
+        push_unique_ip(mut out, ip)
+    }
+    for ip in cgnat {
+        push_unique_ip(mut out, ip)
+    }
+    for ip in other {
+        push_unique_ip(mut out, ip)
+    }
+    if out.len() == 0u64 {
+        out.push("127.0.0.1")
+    }
+    out
+}
+
+pub fn all_reachable_ipv4s() -> Vec<str> needs { std.sys.Net } {
+    let addrs: Vec<std.sys.Ipv4Addr> = match (try std.sys.Net.local_addrs()) {
+        .Ok(list) => list,
+        .Err(_) => {
+            let fallback: Vec<str> = Vec.new()
+            fallback.push("127.0.0.1")
+            return fallback
+        }
+    }
+    collect_reachable_ipv4s(addrs)
+}
+
 pub fn announce_mdns_once(host_name: str, port: u16, ip_v4: str) -> bool needs { std.sys.Net } {
     let cfg = tr_mdns.MdnsConfig {
         display_name: host_name.clone(),
