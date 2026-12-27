@@ -2307,3 +2307,52 @@ test "twcc sequence stamping and rtcp twcc feedback update bwe acked rate and ow
         assert sess.bwe.ack_count >= 1
     }
 }
+
+test "rtcp sr carries synchronized video and audio rtp timestamps and octet counts" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+
+        let annexb: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+        ]
+        let sent_v: u64 = rtc_session_send_video_frame(mut sess, annexb, 90000, true)
+        assert sent_v == 2
+        let opus: [u8; 12] = [0xFC, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0B]
+        assert rtc_session_send_audio_packet(mut sess, opus, 48000)
+
+        // Drain the 2 video RTP + 1 audio RTP packets
+        let di: u64 = 0
+        while di < 3 {
+            let .Some(_) = t_recv_dgram(cli_fd) else { assert false; return () }
+            di = di + 1
+        }
+
+        assert rtc_session_send_rtcp_sr(mut sess)
+        let .Some(vsr_raw) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let .Some(asr_raw) = t_recv_dgram(cli_fd) else { assert false; return () }
+
+        let vb: std.bytes.Bytes = std.bytes.Bytes.from_vec(move vsr_raw)
+        unprotect_rtcp(mut peer.cli_srtp_rx, mut vb)?
+        let vsr: RtcpSr = rtcp_parse_sr(vb.view_of())?
+        assert vsr.ssrc == sess.video_ssrc
+        assert vsr.rtp_ts >= 90000
+        assert vsr.packets_sent == 2
+        assert vsr.octets_sent > 0
+
+        let ab: std.bytes.Bytes = std.bytes.Bytes.from_vec(move asr_raw)
+        unprotect_rtcp(mut peer.cli_srtp_rx, mut ab)?
+        let asr: RtcpSr = rtcp_parse_sr(ab.view_of())?
+        assert asr.ssrc == sess.audio_ssrc
+        assert asr.rtp_ts >= 48000
+        assert asr.packets_sent == 1
+        assert asr.octets_sent == 12
+    }
+}
