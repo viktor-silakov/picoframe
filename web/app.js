@@ -43,6 +43,7 @@ function measureViewerHz() {
 const DEFAULTS = {
   dataSaver: false,
   audio: true,
+  muteHostAudio: false,
   volume: 100,
   lastVolume: 100,
   codec: 'auto',
@@ -153,11 +154,13 @@ function startViewer() {
     const persistVol = prefs.audio
       ? normalizeVolume(prefs.volume, DEFAULTS.volume)
       : normalizeVolume(prefs.lastVolume ?? prefs.volume, DEFAULTS.volume);
+    const muteHost = Boolean(prefs.muteHostAudio);
     if (window.__picoframeNativeAudio?.initial && typeof window.__picoframeNativeAudio.initial === 'object') {
       window.__picoframeNativeAudio.initial.audio = Boolean(prefs.audio);
       window.__picoframeNativeAudio.initial.volume = persistVol;
+      window.__picoframeNativeAudio.initial.muteHost = muteHost;
     }
-    window.__picoframeNativeAudio?.save?.(Boolean(prefs.audio), persistVol);
+    window.__picoframeNativeAudio?.save?.(Boolean(prefs.audio), persistVol, muteHost);
   }
   const setLabel = (id, text) => {
     const el = $(id);
@@ -195,6 +198,90 @@ function startViewer() {
   }
 
   const effectiveAudio = (p = prefs) => Boolean(p?.audio) && normalizeVolume(p?.volume, DEFAULTS.volume) > 0;
+
+  let audioCtx = null;
+  let gainNode = null;
+  let compressorNode = null;
+  let mediaSource = null;
+  let boostTrackId = null;
+  let boostActive = false;
+
+  function teardownBoostSource() {
+    if (mediaSource) {
+      try { mediaSource.disconnect(); } catch {}
+      mediaSource = null;
+    }
+    boostTrackId = null;
+    boostActive = false;
+    if (gainNode) {
+      try { gainNode.gain.value = 0; } catch {}
+    }
+  }
+
+  function syncAudioOutput({ forceMute = false, teardown = false, resumeOnly = false } = {}) {
+    if (teardown) {
+      teardownBoostSource();
+      return;
+    }
+    const vol = normalizeVolume(prefs?.volume, DEFAULTS.volume);
+    const enabled = !forceMute && effectiveAudio(prefs);
+    if (resumeOnly && (boostActive || !enabled || vol <= 100)) return;
+    if (!enabled || vol <= 100) {
+      teardownBoostSource();
+      video.volume = Math.min(1, vol / 100);
+      video.muted = !enabled;
+      return;
+    }
+    const tracks = video.srcObject?.getAudioTracks?.() || [];
+    const liveTrack = tracks.find((tr) => tr.readyState !== 'ended') || null;
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    if (liveTrack && AudioCtx) {
+      try {
+        if (!audioCtx || audioCtx.state === 'closed') {
+          audioCtx = new AudioCtx();
+          gainNode = audioCtx.createGain();
+          compressorNode = audioCtx.createDynamicsCompressor();
+          compressorNode.threshold.value = -2;
+          compressorNode.knee.value = 6;
+          compressorNode.ratio.value = 12;
+          compressorNode.attack.value = 0.003;
+          compressorNode.release.value = 0.1;
+          gainNode.connect(compressorNode);
+          compressorNode.connect(audioCtx.destination);
+        }
+        if (boostTrackId !== liveTrack.id || !mediaSource) {
+          if (mediaSource) {
+            try { mediaSource.disconnect(); } catch {}
+            mediaSource = null;
+          }
+          mediaSource = audioCtx.createMediaStreamSource(new MediaStream([liveTrack]));
+          mediaSource.connect(gainNode);
+          boostTrackId = liveTrack.id;
+        }
+        gainNode.gain.value = vol / 100;
+        if (audioCtx.state === 'suspended') {
+          audioCtx.resume().then(() => {
+            if (getCurrent()?.isAutoplayBlocked?.()) return;
+            syncAudioOutput();
+            refreshSound();
+          }).catch(() => {});
+        }
+        if (audioCtx.state === 'running') {
+          boostActive = true;
+          video.volume = 1;
+          video.muted = true;
+          return;
+        }
+      } catch {
+        teardownBoostSource();
+      }
+    } else {
+      teardownBoostSource();
+    }
+    boostActive = false;
+    video.volume = 1;
+    video.muted = false;
+  }
 
   let audioSyncInFlight = false;
   let audioSyncInFlightTarget = null;
@@ -264,16 +351,26 @@ function startViewer() {
             activeSession.audio = true;
             activeSession.audioStreaming = true;
             if (getCurrent() === activeSession && effectiveAudio(prefs)) {
-              video.muted = false;
+              if (prefs?.muteHostAudio) {
+                api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/stream', 'POST', {
+                  muteHostAudio: true,
+                }).then(() => {
+                  if (getCurrent() === activeSession) activeSession.muteHostAudio = true;
+                }).catch(() => {});
+              }
+              syncAudioOutput();
               if (video.srcObject && video.paused) video.play().catch(() => {});
               refreshSound();
             }
           } else {
+            const muteHost = Boolean(prefs?.muteHostAudio);
             await api('/api/sessions/' + encodeURIComponent(activeSession.id) + '/stream', 'POST', {
               audio: targetEnabled,
+              muteHostAudio: muteHost,
             });
             if (getCurrent() === activeSession) {
               activeSession.audioStreaming = targetEnabled;
+              activeSession.muteHostAudio = muteHost;
             }
           }
         } catch (err) {
@@ -285,11 +382,11 @@ function startViewer() {
             status: err?.status || 0,
           });
           if (getCurrent() === activeSession && !audioSyncPending) {
-            video.muted = !lastConfirmedAudio;
             if (targetFromSound && prefs) {
               prefs.audio = lastConfirmedAudio;
               save();
             }
+            syncAudioOutput({ forceMute: !lastConfirmedAudio });
             refreshSound();
           }
         }
@@ -306,7 +403,7 @@ function startViewer() {
     const volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
     prefs.volume = volume;
     if (volume > 0) prefs.lastVolume = volume;
-    const active = Boolean(prefs.audio) && !video.muted && volume > 0;
+    const active = Boolean(prefs.audio) && volume > 0 && (!video.muted || boostActive);
     const displayedVolume = active ? volume : 0;
     const soundBtn = $('sound');
     soundBtn.setAttribute('aria-pressed', String(active));
@@ -319,7 +416,10 @@ function startViewer() {
       slider.value = String(displayedVolume);
       slider.setAttribute('aria-valuetext', `${displayedVolume}%`);
     }
-    if (valueEl) valueEl.textContent = `${displayedVolume}%`;
+    if (valueEl) {
+      valueEl.textContent = `${displayedVolume}%`;
+      valueEl.classList.toggle('is-boosted', displayedVolume > 100);
+    }
   }
 
   $('sound').onclick = async () => {
@@ -327,13 +427,13 @@ function startViewer() {
     if (!prefs || !activeSession?.id) return;
     const sound = $('sound');
     const volumeNow = normalizeVolume(prefs.volume, DEFAULTS.volume);
-    const active = Boolean(prefs.audio) && !video.muted && volumeNow > 0;
+    const active = Boolean(prefs.audio) && volumeNow > 0 && (!video.muted || boostActive);
     const enable = !active;
     if (!enable) {
       if (volumeNow > 0) prefs.lastVolume = volumeNow;
       prefs.audio = false;
       save();
-      video.muted = true;
+      syncAudioOutput();
       refreshSound();
       logAudioDiag('mute', {
         enabled: false,
@@ -350,8 +450,7 @@ function startViewer() {
     prefs.audio = true;
     save();
     activeSession.clearAutoplayBlocked?.();
-    video.volume = prefs.volume / 100;
-    video.muted = false;
+    syncAudioOutput();
     refreshSound();
     restoreStageFocus(sound);
     logAudioDiag('unmute', {
@@ -363,8 +462,8 @@ function startViewer() {
     await syncHostAudio(true, 'unmute', { fromSoundToggle: true });
     const playbackError = await playing;
     if (playbackError && getCurrent() === activeSession && effectiveAudio(prefs)) {
-      video.muted = true;
       prefs.audio = false;
+      syncAudioOutput();
       save();
       refreshSound();
       logAudioDiag('sync-error', {
@@ -393,16 +492,14 @@ function startViewer() {
         if (prefs.volume > 0) prefs.lastVolume = prefs.volume;
         prefs.audio = false;
         prefs.volume = 0;
-        video.muted = true;
       } else {
         prefs.audio = true;
         prefs.volume = nextVolume;
         prefs.lastVolume = nextVolume;
-        video.volume = nextVolume / 100;
         activeSession?.clearAutoplayBlocked?.();
-        video.muted = false;
-        if (video.srcObject && video.paused) video.play().catch(() => {});
       }
+      syncAudioOutput();
+      if (nextVolume > 0 && video.srcObject && video.paused) video.play().catch(() => {});
       save();
       const wantAudio = effectiveAudio(prefs);
       refreshSound();
@@ -473,8 +570,24 @@ function startViewer() {
 
   let hasPlayedFirstFrame = false;
   let initialHideUntil = 0;
-  let toolbarPinned = readStorage('localStorage', 'tailremote.pinBar') === '1';
+  const nativeToolbar = Boolean(window.__picoframeNativeToolbar);
+  let nativeToolbarOpen = false;
+  let toolbarPinned = nativeToolbar ? false : readStorage('localStorage', 'tailremote.pinBar') === '1';
+  if (nativeToolbar) {
+    document.body.classList.add('native-toolbar');
+  }
+  function syncNativeToolbar(open) {
+    if (!nativeToolbar) return;
+    nativeToolbarOpen = Boolean(open);
+    toolbar.classList.toggle('collapsed', !nativeToolbarOpen);
+    $('revealBar').classList.remove('visible');
+    window.__picoframeNativeToolbar?.setVisible?.(nativeToolbarOpen);
+  }
   function refreshPin() {
+    if (nativeToolbar) {
+      syncNativeToolbar(nativeToolbarOpen);
+      return;
+    }
     const btn = $('pinBarButton');
     btn.setAttribute('aria-pressed', String(toolbarPinned));
     btn.title = toolbarPinned ? t('toolbar.unpinTitle') : t('toolbar.pinTitle');
@@ -487,24 +600,35 @@ function startViewer() {
     }
   }
   $('pinBarButton').onclick = () => {
+    if (nativeToolbar) return;
     toolbarPinned = !toolbarPinned;
     writeStorage('localStorage', 'tailremote.pinBar', toolbarPinned ? '1' : '0');
     refreshPin();
     restoreStageFocus($('pinBarButton'));
   };
   function reveal(delay = 2400) {
+    if (nativeToolbar) {
+      if (nativeToolbarOpen) clearTimeout(hideTimer);
+      return;
+    }
     toolbar.classList.remove('collapsed');
     $('revealBar').classList.remove('visible');
     scheduleHide(delay);
   }
   function collapse() {
     clearTimeout(hideTimer);
+    if (nativeToolbar) {
+      if (panel.open) panel.close();
+      syncNativeToolbar(false);
+      return;
+    }
     if (!hasPlayedFirstFrame || toolbarPinned || panel.open || !$('connection').hidden) return;
     toolbar.classList.add('collapsed');
     $('revealBar').classList.add('visible');
   }
   function scheduleHide(delay = 2400) {
     clearTimeout(hideTimer);
+    if (nativeToolbar) return;
     if (!hasPlayedFirstFrame || toolbarPinned || panel.open || !$('connection').hidden) return;
     const baseMs = typeof delay === 'number' ? delay : 2400;
     const waitMs = Math.max(baseMs, initialHideUntil - performance.now());
@@ -512,6 +636,16 @@ function startViewer() {
       if (toolbarPinned || toolbar.matches(':focus-within') || panel.open) return;
       collapse();
     }, waitMs);
+  }
+  if (nativeToolbar) {
+    window.__picoframeToggleToolbar = () => {
+      if (nativeToolbarOpen) {
+        collapse();
+        stage.focus({ preventScroll: true });
+      } else {
+        syncNativeToolbar(true);
+      }
+    };
   }
   refreshPin();
 
@@ -602,9 +736,11 @@ function startViewer() {
     if (nativeAudio && typeof nativeAudio === 'object') {
       if (typeof nativeAudio.audio === 'boolean') prefs.audio = nativeAudio.audio;
       if (nativeAudio.volume !== undefined) prefs.volume = nativeAudio.volume;
+      if (typeof nativeAudio.muteHost === 'boolean') prefs.muteHostAudio = nativeAudio.muteHost;
     }
     nativeAudioBootstrapApplied = true;
     prefs.audio = Boolean(prefs.audio);
+    prefs.muteHostAudio = Boolean(prefs.muteHostAudio);
     prefs.volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
     prefs.lastVolume = normalizeVolume(saved.lastVolume ?? (prefs.volume > 0 ? prefs.volume : 50), 50);
     if (prefs.lastVolume <= 0) prefs.lastVolume = 50;
@@ -644,8 +780,7 @@ function startViewer() {
     displaySwitcher?.refresh();
     refreshBadges();
     refreshTouchMode();
-    video.volume = prefs.volume / 100;
-    video.muted = !effectiveAudio(prefs);
+    syncAudioOutput();
     refreshSound();
     overlay.resetWeakNetworkDetector();
     overlay.refreshHud();
@@ -680,9 +815,17 @@ function startViewer() {
         if (!isSelectionCurrent(generation) || getCurrent() !== prevSession) return;
         session.claimTab(display.id);
         prevSession.applyAudio?.();
+        syncAudioOutput();
         const want = effectiveAudio(prefs);
         if (prevSession.audioStreaming !== want || audioSyncInFlight) {
           syncHostAudio(want, 'display-switch');
+        } else if (Boolean(prevSession.muteHostAudio) !== Boolean(prefs.muteHostAudio)) {
+          const nextMuteHost = Boolean(prefs.muteHostAudio);
+          api('/api/sessions/' + encodeURIComponent(prevSession.id) + '/stream', 'POST', {
+            muteHostAudio: nextMuteHost,
+          }).then(() => {
+            if (getCurrent() === prevSession) prevSession.muteHostAudio = nextMuteHost;
+          }).catch(() => {});
         }
         prevSession.sendRaw?.('request-keyframe');
         return;
@@ -737,6 +880,7 @@ function startViewer() {
     getDisplay,
     getPrefs,
     refreshSound,
+    onAudioOutputSync: syncAudioOutput,
     scheduleHide,
     onFirstFrame: () => {
       if (!hasPlayedFirstFrame) {
@@ -755,7 +899,15 @@ function startViewer() {
         const wantAudio = effectiveAudio(prefs);
         if (cur.audioStreaming !== wantAudio) {
           syncHostAudio(wantAudio, 'session-ready');
+        } else if (prefs.muteHostAudio && !cur.muteHostAudio) {
+          api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', {
+            muteHostAudio: true,
+          }).then(() => {
+            if (getCurrent() === cur) cur.muteHostAudio = true;
+          }).catch(() => {});
         }
+        syncAudioOutput();
+        refreshSound();
       }
     },
     getInput: () => input,

@@ -217,6 +217,26 @@ export function renderStreamPanel({
   hudRow.append(el('span', t('panel.statsHud')), hudCheck);
   toggleGrid.append(hudRow);
 
+  const muteHostRow = el('label', null, 'field engCheckField');
+  muteHostRow.title = 'Mute speakers on the remote Mac while streaming audio to this viewer';
+  const muteHostCheck = document.createElement('input');
+  muteHostCheck.type = 'checkbox';
+  muteHostCheck.id = 'muteHostAudioToggle';
+  muteHostCheck.className = 'engCheckbox';
+  muteHostCheck.checked = Boolean(prefs.muteHostAudio);
+  muteHostCheck.addEventListener('change', () => {
+    const currentPrefs = getPrefs();
+    if (!currentPrefs) return;
+    const nextMuteHost = Boolean(muteHostCheck.checked);
+    currentPrefs.muteHostAudio = nextMuteHost;
+    save();
+    updateLiveStream?.({ muteHostAudio: nextMuteHost }, (session) => {
+      session.muteHostAudio = nextMuteHost;
+    });
+  });
+  muteHostRow.append(el('span', 'Mute host'), muteHostCheck);
+  toggleGrid.append(muteHostRow);
+
   if (canSwapCtrlCmd(host?.platform, touchViewer)) {
     segmentedField(
       toggleGrid,
@@ -488,7 +508,8 @@ export function renderStreamPanel({
           : `Opus · ${lastSender.audioPacketsSent ?? 0} pkts`;
         const aJbText = Number.isFinite(lastAudioJitterMs) ? `jb ${lastAudioJitterMs.toFixed(1)} ms` : '';
         const aLostText = Number.isFinite(lastAudioLost) && lastAudioLost > 0 ? `${lastAudioLost} lost` : '';
-        audioMain.textContent = join(rateText, aJbText, aLostText);
+        const hostMutedText = lastSender.hostAudioMuted ? 'host muted' : '';
+        audioMain.textContent = join(rateText, aJbText, aLostText, hostMutedText);
       }
     } else {
       audioMain.textContent = '—';

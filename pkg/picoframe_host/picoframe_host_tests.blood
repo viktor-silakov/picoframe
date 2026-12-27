@@ -1890,3 +1890,151 @@ test "remove_link_file_if_owned preserves newer host link file and removes own" 
         assert (try std.sys.Fs.read(path)) is .Err(_)
     }
 }
+
+test "ref-counted muteHostAudio lifecycle: offer, stream, audio renegotiation, multi-session delete, reap, and close" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_mutehost")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+        assert !state.host_audio_muted
+
+        // 1. POST /api/offer with audio=true, muteHostAudio=true sets host_audio_muted=true
+        let jb1 = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb1.obj_begin()
+        jb1.kv_str("sdp", t_offer_with_audio_sdp())
+        jb1.kv_int("fps", 60i64)
+        jb1.kv_bool("audio", true)
+        jb1.kv_bool("muteHostAudio", true)
+        jb1.obj_end()
+        let r1 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), std.bytes.of_str(jb1.take() ?? "{}").view_of(), false)
+        assert r1.status == 200i64
+        let s1: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r1.body.view_of())?)?, "sessionID")
+        assert state.host_audio_muted
+
+        let st1_a = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_a.status == 200i64
+        let st1_a_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st1_a.body.view_of())?)?
+        assert t_field_bool(st1_a_val, "muteHostAudio")
+        assert t_field_bool(st1_a_val, "hostAudioMuted")
+
+        // 2. POST /api/sessions/<id>/stream with audio=false automatically restores host_audio_muted=false
+        let r_aud_off = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"audio\":false}").view_of(), false)
+        assert r_aud_off.status == 200i64
+        assert !state.host_audio_muted
+
+        let st1_b = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_b.status == 200i64
+        let st1_b_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st1_b.body.view_of())?)?
+        assert t_field_bool(st1_b_val, "muteHostAudio")
+        assert !t_field_bool(st1_b_val, "hostAudioMuted")
+
+        // 3. POST /api/sessions/<id>/stream with audio=true re-enables host_audio_muted=true
+        let r_aud_on = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"audio\":true}").view_of(), false)
+        assert r_aud_on.status == 200i64
+        assert state.host_audio_muted
+
+        // 4. POST /api/sessions/<id>/stream with muteHostAudio=false restores host_audio_muted=false
+        let r_mh_off = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"muteHostAudio\":false}").view_of(), false)
+        assert r_mh_off.status == 200i64
+        assert !state.host_audio_muted
+
+        // Re-enable muteHostAudio=true on s1
+        let r_mh_on = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"muteHostAudio\":true}").view_of(), false)
+        assert r_mh_on.status == 200i64
+        assert state.host_audio_muted
+
+        // 5. Two sessions: s2 also wants muteHostAudio=true; deleting s1 keeps host_audio_muted=true; deleting s2 restores false
+        let jb2 = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb2.obj_begin()
+        jb2.kv_str("sdp", t_offer_with_audio_sdp())
+        jb2.kv_int("fps", 60i64)
+        jb2.kv_bool("audio", true)
+        jb2.kv_bool("muteHostAudio", true)
+        jb2.obj_end()
+        let r2 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), std.bytes.of_str(jb2.take() ?? "{}").view_of(), false)
+        assert r2.status == 200i64
+        let s2: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r2.body.view_of())?)?, "sessionID")
+        assert state.host_audio_muted
+
+        let del1 = host_handle_request(mut state, t_make_req("DELETE", "/api/sessions/$s1", "", ""), empty_body, false)
+        assert del1.status == 200i64
+        assert state.host_audio_muted
+
+        let del2 = host_handle_request(mut state, t_make_req("DELETE", "/api/sessions/$s2", "", ""), empty_body, false)
+        assert del2.status == 200i64
+        assert !state.host_audio_muted
+
+        // 6. Session starting with audio=false, muteHostAudio=true activates mute on POST /api/sessions/<id>/audio, and reaper restores on timeout
+        let jb3 = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb3.obj_begin()
+        jb3.kv_str("sdp", t_sample_offer_sdp())
+        jb3.kv_int("fps", 60i64)
+        jb3.kv_bool("audio", false)
+        jb3.kv_bool("muteHostAudio", true)
+        jb3.obj_end()
+        let r3 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), std.bytes.of_str(jb3.take() ?? "{}").view_of(), false)
+        assert r3.status == 200i64
+        let s3: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r3.body.view_of())?)?, "sessionID")
+        assert !state.host_audio_muted
+
+        let aud_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        aud_jb.obj_begin()
+        aud_jb.kv_str("sdp", t_offer_with_audio_sdp())
+        aud_jb.obj_end()
+        let r_aud = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s3/audio", "", ""), std.bytes.of_str(aud_jb.take() ?? "{}").view_of(), false)
+        assert r_aud.status == 200i64
+        assert state.host_audio_muted
+
+        let reap_start_ns: u64 = state.sessions[0].last_recv_ns
+        assert host_tick_at(mut state, reap_start_ns + SESSION_REAP_NS)
+        assert state.sessions.len_linear() == 0u64
+        assert !state.host_audio_muted
+
+        // 7. POST /api/control-state (clear_all_sessions) restores host_audio_muted=false
+        let jb4 = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb4.obj_begin()
+        jb4.kv_str("sdp", t_offer_with_audio_sdp())
+        jb4.kv_int("fps", 60i64)
+        jb4.kv_bool("audio", true)
+        jb4.kv_bool("muteHostAudio", true)
+        jb4.obj_end()
+        let offer_mute_bytes: Vec<u8> = std.bytes.of_str(jb4.take() ?? "{}")
+        let r4_ok = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_mute_bytes.view_of(), false)
+        assert r4_ok.status == 200i64
+        assert state.host_audio_muted
+        let cs_clear = host_handle_request(mut state, t_make_req("POST", "/api/control-state", "", ""), empty_body, false)
+        assert cs_clear.status == 200i64
+        assert !state.host_audio_muted
+
+        // 8. host_state_close restores host audio cleanly when closed while host_audio_muted=true
+        let state2: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        let r5 = host_handle_request(mut state2, t_make_req("POST", "/api/offer", "", ""), offer_mute_bytes.view_of(), false)
+        assert r5.status == 200i64
+        assert state2.host_audio_muted
+        host_state_close(move state2)
+    }
+}

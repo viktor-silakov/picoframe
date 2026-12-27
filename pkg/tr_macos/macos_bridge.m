@@ -5,6 +5,7 @@
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
 #import <AudioToolbox/AudioToolbox.h>
+#import <CoreAudio/CoreAudio.h>
 #import <CoreGraphics/CoreGraphics.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
@@ -659,6 +660,245 @@ void tr_mac_power_wake_display(void) {
         g_user_activity_assertion = aid;
     }
     os_unfair_lock_unlock(&g_power_lock);
+}
+
+// ── Host Audio Output Mute / Restore ────────────────────────────────────────
+
+static os_unfair_lock g_host_mute_lock = OS_UNFAIR_LOCK_INIT;
+static BOOL g_host_mute_active = NO;
+static AudioDeviceID g_saved_output_dev = kAudioObjectUnknown;
+static BOOL g_saved_used_mute_prop = NO;
+static UInt32 g_saved_mute_val = 0;
+static AudioObjectPropertyElement g_saved_vol_elem = kAudioObjectPropertyElementMain;
+static Float32 g_saved_vol_scalar = 0.0f;
+static Float32 g_saved_ch1_vol = 0.0f;
+static Float32 g_saved_ch2_vol = 0.0f;
+static BOOL g_saved_stereo_vol = NO;
+
+int32_t tr_mac_set_host_audio_muted(int32_t muted);
+
+static void tr_mac_restore_host_audio_atexit(void) {
+    (void)tr_mac_set_host_audio_muted(0);
+}
+
+static void tr_mac_register_host_audio_atexit(void) {
+    static dispatch_once_t s_host_mute_atexit_once;
+    dispatch_once(&s_host_mute_atexit_once, ^{
+        atexit(tr_mac_restore_host_audio_atexit);
+    });
+}
+
+int32_t tr_mac_set_host_audio_muted(int32_t muted) {
+    if (muted != 0) {
+        tr_mac_register_host_audio_atexit();
+        os_unfair_lock_lock(&g_host_mute_lock);
+        if (g_host_mute_active) {
+            os_unfair_lock_unlock(&g_host_mute_lock);
+            return 0;
+        }
+
+        AudioObjectPropertyAddress devAddr = {
+            kAudioHardwarePropertyDefaultOutputDevice,
+            kAudioObjectPropertyScopeGlobal,
+            kAudioObjectPropertyElementMain
+        };
+        AudioDeviceID devId = kAudioObjectUnknown;
+        UInt32 devSize = sizeof(devId);
+        OSStatus devErr = AudioObjectGetPropertyData(
+            kAudioObjectSystemObject, &devAddr, 0, NULL, &devSize, &devId
+        );
+        if (devErr != noErr || devId == kAudioObjectUnknown) {
+            os_unfair_lock_unlock(&g_host_mute_lock);
+            return -1;
+        }
+
+        // First try kAudioDevicePropertyMute on output main element (0).
+        AudioObjectPropertyAddress muteAddr = {
+            kAudioDevicePropertyMute,
+            kAudioDevicePropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        Boolean muteSettable = false;
+        if (AudioObjectHasProperty(devId, &muteAddr)
+            && AudioObjectIsPropertySettable(devId, &muteAddr, &muteSettable) == noErr
+            && muteSettable) {
+            UInt32 curMute = 0;
+            UInt32 muteSize = sizeof(curMute);
+            if (AudioObjectGetPropertyData(devId, &muteAddr, 0, NULL, &muteSize, &curMute) == noErr) {
+                UInt32 one = 1;
+                if (AudioObjectSetPropertyData(devId, &muteAddr, 0, NULL, sizeof(one), &one) == noErr) {
+                    g_saved_output_dev = devId;
+                    g_saved_used_mute_prop = YES;
+                    g_saved_mute_val = curMute;
+                    g_saved_vol_elem = kAudioObjectPropertyElementMain;
+                    g_saved_vol_scalar = 0.0f;
+                    g_saved_ch1_vol = 0.0f;
+                    g_saved_ch2_vol = 0.0f;
+                    g_saved_stereo_vol = NO;
+                    g_host_mute_active = YES;
+                    os_unfair_lock_unlock(&g_host_mute_lock);
+                    return 0;
+                }
+            }
+        }
+
+        // Fallback 1: kAudioDevicePropertyVolumeScalar on main element (0).
+        AudioObjectPropertyAddress volMainAddr = {
+            kAudioDevicePropertyVolumeScalar,
+            kAudioDevicePropertyScopeOutput,
+            kAudioObjectPropertyElementMain
+        };
+        Boolean mainVolSettable = false;
+        if (AudioObjectHasProperty(devId, &volMainAddr)
+            && AudioObjectIsPropertySettable(devId, &volMainAddr, &mainVolSettable) == noErr
+            && mainVolSettable) {
+            Float32 curVol = 0.0f;
+            UInt32 volSize = sizeof(curVol);
+            if (AudioObjectGetPropertyData(devId, &volMainAddr, 0, NULL, &volSize, &curVol) == noErr) {
+                Float32 zero = 0.0f;
+                if (AudioObjectSetPropertyData(devId, &volMainAddr, 0, NULL, sizeof(zero), &zero) == noErr) {
+                    g_saved_output_dev = devId;
+                    g_saved_used_mute_prop = NO;
+                    g_saved_mute_val = 0;
+                    g_saved_vol_elem = kAudioObjectPropertyElementMain;
+                    g_saved_vol_scalar = curVol;
+                    g_saved_ch1_vol = 0.0f;
+                    g_saved_ch2_vol = 0.0f;
+                    g_saved_stereo_vol = NO;
+                    g_host_mute_active = YES;
+                    os_unfair_lock_unlock(&g_host_mute_lock);
+                    return 0;
+                }
+            }
+        }
+
+        // Fallback 2: kAudioDevicePropertyVolumeScalar on stereo channels 1 & 2.
+        AudioObjectPropertyAddress ch1Addr = {
+            kAudioDevicePropertyVolumeScalar,
+            kAudioDevicePropertyScopeOutput,
+            1
+        };
+        AudioObjectPropertyAddress ch2Addr = {
+            kAudioDevicePropertyVolumeScalar,
+            kAudioDevicePropertyScopeOutput,
+            2
+        };
+        Boolean ch1Settable = false;
+        Boolean ch2Settable = false;
+        BOOL hasCh1 = AudioObjectHasProperty(devId, &ch1Addr)
+            && AudioObjectIsPropertySettable(devId, &ch1Addr, &ch1Settable) == noErr
+            && ch1Settable;
+        BOOL hasCh2 = AudioObjectHasProperty(devId, &ch2Addr)
+            && AudioObjectIsPropertySettable(devId, &ch2Addr, &ch2Settable) == noErr
+            && ch2Settable;
+        if (hasCh1 && hasCh2) {
+            Float32 v1 = 0.0f;
+            Float32 v2 = 0.0f;
+            UInt32 s1 = sizeof(v1);
+            UInt32 s2 = sizeof(v2);
+            if (AudioObjectGetPropertyData(devId, &ch1Addr, 0, NULL, &s1, &v1) == noErr
+                && AudioObjectGetPropertyData(devId, &ch2Addr, 0, NULL, &s2, &v2) == noErr) {
+                Float32 zero = 0.0f;
+                OSStatus e1 = AudioObjectSetPropertyData(devId, &ch1Addr, 0, NULL, sizeof(zero), &zero);
+                OSStatus e2 = AudioObjectSetPropertyData(devId, &ch2Addr, 0, NULL, sizeof(zero), &zero);
+                if (e1 == noErr && e2 == noErr) {
+                    g_saved_output_dev = devId;
+                    g_saved_used_mute_prop = NO;
+                    g_saved_mute_val = 0;
+                    g_saved_vol_elem = 1;
+                    g_saved_vol_scalar = 0.0f;
+                    g_saved_ch1_vol = v1;
+                    g_saved_ch2_vol = v2;
+                    g_saved_stereo_vol = YES;
+                    g_host_mute_active = YES;
+                    os_unfair_lock_unlock(&g_host_mute_lock);
+                    return 0;
+                }
+                if (e1 == noErr) {
+                    (void)AudioObjectSetPropertyData(devId, &ch1Addr, 0, NULL, sizeof(v1), &v1);
+                }
+            }
+        } else if (hasCh1) {
+            Float32 v1 = 0.0f;
+            UInt32 s1 = sizeof(v1);
+            if (AudioObjectGetPropertyData(devId, &ch1Addr, 0, NULL, &s1, &v1) == noErr) {
+                Float32 zero = 0.0f;
+                if (AudioObjectSetPropertyData(devId, &ch1Addr, 0, NULL, sizeof(zero), &zero) == noErr) {
+                    g_saved_output_dev = devId;
+                    g_saved_used_mute_prop = NO;
+                    g_saved_mute_val = 0;
+                    g_saved_vol_elem = 1;
+                    g_saved_vol_scalar = v1;
+                    g_saved_ch1_vol = 0.0f;
+                    g_saved_ch2_vol = 0.0f;
+                    g_saved_stereo_vol = NO;
+                    g_host_mute_active = YES;
+                    os_unfair_lock_unlock(&g_host_mute_lock);
+                    return 0;
+                }
+            }
+        }
+
+        os_unfair_lock_unlock(&g_host_mute_lock);
+        return -1;
+    }
+
+    os_unfair_lock_lock(&g_host_mute_lock);
+    if (!g_host_mute_active) {
+        os_unfair_lock_unlock(&g_host_mute_lock);
+        return 0;
+    }
+    AudioDeviceID devId = g_saved_output_dev;
+    BOOL usedMute = g_saved_used_mute_prop;
+    UInt32 savedMute = g_saved_mute_val;
+    AudioObjectPropertyElement volElem = g_saved_vol_elem;
+    Float32 savedVol = g_saved_vol_scalar;
+    Float32 savedCh1 = g_saved_ch1_vol;
+    Float32 savedCh2 = g_saved_ch2_vol;
+    BOOL stereoVol = g_saved_stereo_vol;
+
+    if (devId != kAudioObjectUnknown) {
+        if (usedMute) {
+            AudioObjectPropertyAddress muteAddr = {
+                kAudioDevicePropertyMute,
+                kAudioDevicePropertyScopeOutput,
+                kAudioObjectPropertyElementMain
+            };
+            (void)AudioObjectSetPropertyData(devId, &muteAddr, 0, NULL, sizeof(savedMute), &savedMute);
+        } else if (stereoVol) {
+            AudioObjectPropertyAddress ch1Addr = {
+                kAudioDevicePropertyVolumeScalar,
+                kAudioDevicePropertyScopeOutput,
+                1
+            };
+            AudioObjectPropertyAddress ch2Addr = {
+                kAudioDevicePropertyVolumeScalar,
+                kAudioDevicePropertyScopeOutput,
+                2
+            };
+            (void)AudioObjectSetPropertyData(devId, &ch1Addr, 0, NULL, sizeof(savedCh1), &savedCh1);
+            (void)AudioObjectSetPropertyData(devId, &ch2Addr, 0, NULL, sizeof(savedCh2), &savedCh2);
+        } else {
+            AudioObjectPropertyAddress volAddr = {
+                kAudioDevicePropertyVolumeScalar,
+                kAudioDevicePropertyScopeOutput,
+                volElem
+            };
+            (void)AudioObjectSetPropertyData(devId, &volAddr, 0, NULL, sizeof(savedVol), &savedVol);
+        }
+    }
+
+    g_host_mute_active = NO;
+    g_saved_output_dev = kAudioObjectUnknown;
+    g_saved_used_mute_prop = NO;
+    g_saved_mute_val = 0;
+    g_saved_vol_elem = kAudioObjectPropertyElementMain;
+    g_saved_vol_scalar = 0.0f;
+    g_saved_ch1_vol = 0.0f;
+    g_saved_ch2_vol = 0.0f;
+    g_saved_stereo_vol = NO;
+    os_unfair_lock_unlock(&g_host_mute_lock);
+    return 0;
 }
 
 // ── ScreenCaptureKit + VideoToolbox + AudioToolbox Opus encoder ─────────────
@@ -2056,16 +2296,24 @@ static BOOL tr_viewer_is_valid_session_id(NSString *sid) {
 @interface TrAudioPrefsHandler : NSObject <WKScriptMessageHandler>
 @property(nonatomic, copy, readonly) NSString *enabledKey;
 @property(nonatomic, copy, readonly) NSString *volumeKey;
+@property(nonatomic, copy, readonly) NSString *muteHostKey;
 @property(nonatomic, strong, readonly) NSURL *baseURL;
-- (instancetype)initWithEnabledKey:(NSString *)enabledKey volumeKey:(NSString *)volumeKey baseURL:(NSURL *)baseURL;
+- (instancetype)initWithEnabledKey:(NSString *)enabledKey
+                         volumeKey:(NSString *)volumeKey
+                       muteHostKey:(NSString *)muteHostKey
+                           baseURL:(NSURL *)baseURL;
 @end
 
 @implementation TrAudioPrefsHandler
-- (instancetype)initWithEnabledKey:(NSString *)enabledKey volumeKey:(NSString *)volumeKey baseURL:(NSURL *)baseURL {
+- (instancetype)initWithEnabledKey:(NSString *)enabledKey
+                         volumeKey:(NSString *)volumeKey
+                       muteHostKey:(NSString *)muteHostKey
+                           baseURL:(NSURL *)baseURL {
     self = [super init];
     if (self) {
         _enabledKey = [enabledKey copy];
         _volumeKey = [volumeKey copy];
+        _muteHostKey = [muteHostKey copy];
         _baseURL = baseURL;
     }
     return self;
@@ -2092,9 +2340,13 @@ static BOOL tr_viewer_is_valid_session_id(NSString *sid) {
         if (isfinite(rawVol)) {
             NSInteger vol = (NSInteger)llround(rawVol);
             if (vol < 0) vol = 0;
-            if (vol > 100) vol = 100;
+            if (vol > 150) vol = 150;
             [defaults setInteger:vol forKey:_volumeKey];
         }
+    }
+    id muteHostObj = dict[@"muteHost"];
+    if ([muteHostObj isKindOfClass:[NSNumber class]]) {
+        [defaults setBool:[(NSNumber *)muteHostObj boolValue] forKey:_muteHostKey];
     }
 }
 @end
@@ -2235,11 +2487,15 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
 @interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate>
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, weak) WKWebView *webView;
+@property(nonatomic, strong) NSButton *controlsButton;
+@property(nonatomic, assign) BOOL controlsVisible;
 @property(nonatomic, strong) id<NSObject> activityToken;
 @property(nonatomic, strong) id<NSObject> inputSourceObserver;
 @property(nonatomic, copy) NSString *activeSessionId;
 @property(nonatomic, strong) NSURL *baseURL;
 - (void)quitViewer:(id)sender;
+- (void)toggleControls:(id)sender;
+- (void)syncControlsButton:(BOOL)visible;
 @end
 
 @implementation TrSessionHandler
@@ -2290,6 +2546,13 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
                 if (up) [wv mouseUp:up];
             });
         }
+        return;
+    }
+    if ([action isKindOfClass:[NSString class]] && [(NSString *)action isEqualToString:@"toolbarState"]) {
+        BOOL vis = [dict[@"visible"] isKindOfClass:[NSNumber class]] && [(NSNumber *)dict[@"visible"] boolValue];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [del syncControlsButton:vis];
+        });
         return;
     }
     id rawId = dict[@"id"];
@@ -2415,6 +2678,22 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
         [NSApp stop:nil];
     }
 }
+
+- (void)toggleControls:(id)sender {
+    (void)sender;
+    WKWebView *wv = self.webView;
+    if (!wv) return;
+    [wv evaluateJavaScript:@"window.__picoframeToggleToolbar && window.__picoframeToggleToolbar();"
+         completionHandler:nil];
+}
+
+- (void)syncControlsButton:(BOOL)visible {
+    self.controlsVisible = visible;
+    NSButton *btn = self.controlsButton;
+    if (btn) {
+        btn.state = visible ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
 @end
 
 static NSMenu *tr_viewer_build_menu(NSString *appTitle, TrViewerDelegate *delegate) {
@@ -2438,6 +2717,17 @@ static NSMenu *tr_viewer_build_menu(NSString *appTitle, TrViewerDelegate *delega
     [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
     [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
     [editMenuItem setSubmenu:editMenu];
+
+    NSMenuItem *viewMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:viewMenuItem];
+    NSMenu *viewMenu = [[NSMenu alloc] initWithTitle:@"View"];
+    NSMenuItem *toggleItem = [[NSMenuItem alloc] initWithTitle:@"Toggle Controls"
+                                                        action:@selector(toggleControls:)
+                                                 keyEquivalent:@"m"];
+    toggleItem.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagOption;
+    toggleItem.target = delegate;
+    [viewMenu addItem:toggleItem];
+    [viewMenuItem setSubmenu:viewMenu];
 
     return mainMenu;
 }
@@ -2483,6 +2773,7 @@ int32_t tr_mac_open_viewer_ex(
         NSString *safeTitle = tr_audio_prefs_sanitize_title(title);
         NSString *enabledKey = [NSString stringWithFormat:@"picoframe.audio.enabled.%@", safeTitle];
         NSString *volumeKey = [NSString stringWithFormat:@"picoframe.audio.volume.%@", safeTitle];
+        NSString *muteHostKey = [NSString stringWithFormat:@"picoframe.audio.muteHost.%@", safeTitle];
 
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         BOOL initialAudio = YES;
@@ -2495,8 +2786,13 @@ int32_t tr_mac_open_viewer_ex(
         if ([volumeObj isKindOfClass:[NSNumber class]]) {
             NSInteger v = [(NSNumber *)volumeObj integerValue];
             if (v < 0) v = 0;
-            if (v > 100) v = 100;
+            if (v > 150) v = 150;
             initialVolume = v;
+        }
+        BOOL initialMuteHost = NO;
+        id muteHostObj = [defaults objectForKey:muteHostKey];
+        if ([muteHostObj isKindOfClass:[NSNumber class]]) {
+            initialMuteHost = [(NSNumber *)muteHostObj boolValue];
         }
 
         NSApplication *app = [NSApplication sharedApplication];
@@ -2509,7 +2805,10 @@ int32_t tr_mac_open_viewer_ex(
         cfg.preferences.elementFullscreenEnabled = NO;
 
         TrAudioPrefsHandler *audioHandler =
-            [[TrAudioPrefsHandler alloc] initWithEnabledKey:enabledKey volumeKey:volumeKey baseURL:url];
+            [[TrAudioPrefsHandler alloc] initWithEnabledKey:enabledKey
+                                                  volumeKey:volumeKey
+                                                muteHostKey:muteHostKey
+                                                    baseURL:url];
         [cfg.userContentController addScriptMessageHandler:audioHandler name:@"picoframeAudio"];
 
         TrViewerDiagHandler *diagHandler = [[TrViewerDiagHandler alloc] initWithBaseURL:url];
@@ -2520,20 +2819,35 @@ int32_t tr_mac_open_viewer_ex(
 
         NSString *audioScriptSrc = [NSString stringWithFormat:
             @"window.__picoframeNativeAudio = {\n"
-            @"  initial: { audio: %@, volume: %ld },\n"
-            @"  save: function(audio, volume) {\n"
+            @"  initial: { audio: %@, volume: %ld, muteHost: %@ },\n"
+            @"  save: function(audio, volume, muteHost) {\n"
             @"    try {\n"
             @"      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeAudio) {\n"
-            @"        window.webkit.messageHandlers.picoframeAudio.postMessage({\n"
+            @"        var payload = {\n"
             @"          audio: !!audio,\n"
-            @"          volume: Math.max(0, Math.min(100, Math.round(Number(volume))))\n"
+            @"          volume: Math.max(0, Math.min(150, Math.round(Number(volume))))\n"
+            @"        };\n"
+            @"        if (muteHost !== undefined) { payload.muteHost = !!muteHost; }\n"
+            @"        window.webkit.messageHandlers.picoframeAudio.postMessage(payload);\n"
+            @"      }\n"
+            @"    } catch (_) {}\n"
+            @"  }\n"
+            @"};\n"
+            @"window.__picoframeNativeToolbar = {\n"
+            @"  setVisible: function(visible) {\n"
+            @"    try {\n"
+            @"      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeSession) {\n"
+            @"        window.webkit.messageHandlers.picoframeSession.postMessage({\n"
+            @"          action: 'toolbarState',\n"
+            @"          visible: !!visible\n"
             @"        });\n"
             @"      }\n"
             @"    } catch (_) {}\n"
             @"  }\n"
             @"};",
             initialAudio ? @"true" : @"false",
-            (long)initialVolume];
+            (long)initialVolume,
+            initialMuteHost ? @"true" : @"false"];
         WKUserScript *audioScript =
             [[WKUserScript alloc] initWithSource:audioScriptSrc
                                    injectionTime:WKUserScriptInjectionTimeAtDocumentStart
@@ -2714,6 +3028,32 @@ int32_t tr_mac_open_viewer_ex(
         [win setDelegate:delegate];
         if (!isHeadless) {
             [app setMainMenu:tr_viewer_build_menu(title, delegate)];
+            NSTitlebarAccessoryViewController *acc = [[NSTitlebarAccessoryViewController alloc] init];
+            acc.layoutAttribute = NSLayoutAttributeRight;
+            NSView *accView = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 38.0, 24.0)];
+            NSButton *ctrlBtn = [[NSButton alloc] initWithFrame:NSMakeRect(4.0, 2.0, 28.0, 20.0)];
+            [ctrlBtn setButtonType:NSButtonTypePushOnPushOff];
+            ctrlBtn.bezelStyle = NSBezelStyleAccessoryBarAction;
+            ctrlBtn.bordered = YES;
+            ctrlBtn.focusRingType = NSFocusRingTypeNone;
+            ctrlBtn.refusesFirstResponder = YES;
+            ctrlBtn.toolTip = @"Toggle Controls (⌥⌘M)";
+            ctrlBtn.target = delegate;
+            ctrlBtn.action = @selector(toggleControls:);
+            NSImage *sym = [NSImage imageWithSystemSymbolName:@"slider.horizontal.3"
+                                     accessibilityDescription:@"Toggle Controls"];
+            if (sym) {
+                NSImageSymbolConfiguration *symCfg =
+                    [NSImageSymbolConfiguration configurationWithPointSize:12.0 weight:NSFontWeightMedium];
+                ctrlBtn.image = [sym imageWithSymbolConfiguration:symCfg] ?: sym;
+                ctrlBtn.imagePosition = NSImageOnly;
+            } else {
+                ctrlBtn.title = @"≡";
+            }
+            [accView addSubview:ctrlBtn];
+            acc.view = accView;
+            delegate.controlsButton = ctrlBtn;
+            [win addTitlebarAccessoryViewController:acc];
         }
 
         TrViewerWebView *webView = [[TrViewerWebView alloc] initWithFrame:win.contentView.bounds

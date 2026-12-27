@@ -10,6 +10,7 @@ Package {
                 "ScreenCaptureKit",
                 "VideoToolbox",
                 "AudioToolbox",
+                "CoreAudio",
                 "CoreMedia",
                 "CoreVideo",
                 "CoreGraphics",

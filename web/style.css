@@ -741,13 +741,16 @@ body.view-mode {
   cursor: default;
 }
 #toolbar #volumeValue {
-  min-width: 34px;
+  min-width: 38px;
   text-align: right;
   font-size: 11.5px;
   font-weight: 550;
   line-height: 1;
   font-variant-numeric: tabular-nums;
   color: rgba(244, 244, 245, 0.78);
+}
+#toolbar #volumeValue.is-boosted {
+  color: #fbbf24;
 }
 #statsHud {
   position: absolute;
@@ -1596,6 +1599,10 @@ body.view-mode {
 }
 #revealBar.visible:active {
   transform: translateX(-50%) translateY(1px) scale(1.04);
+}
+body.native-toolbar #revealBar,
+body.native-toolbar #pinBarButton {
+  display: none !important;
 }
 #softKeyboard {
   position: fixed;

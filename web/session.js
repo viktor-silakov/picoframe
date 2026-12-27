@@ -32,7 +32,7 @@ export function normalizeVolume(value, fallback = 100) {
   if (value === null || value === undefined || value === '') return fallback;
   const n = Number(value);
   if (!Number.isFinite(n)) return fallback;
-  return Math.max(0, Math.min(100, Math.round(n)));
+  return Math.max(0, Math.min(150, Math.round(n)));
 }
 
 export function logAudioDiag(event, { enabled, volume, hasSession = false, reason, status } = {}) {
@@ -54,6 +54,7 @@ export function initSession({
   getPrefs,
   getOfferFps,
   refreshSound,
+  onAudioOutputSync,
   scheduleHide,
   onFirstFrame,
   onDisplayChange,
@@ -233,6 +234,7 @@ export function initSession({
       clearTimeout(pauseResumeTimer);
       pauseResumeTimer = null;
       pauseResumeAttempts = 0;
+      onAudioOutputSync?.({ teardown: true });
       getInput().releaseAll();
       getTransfer?.()?.resetSession?.();
     }
@@ -257,6 +259,7 @@ export function initSession({
     current = null;
     resetRemoteCursor();
     video.srcObject = null;
+    onAudioOutputSync?.({ teardown: true });
     setAudioControlsDisabled(true);
   }
   const retireOnPageHide = () => {
@@ -325,6 +328,7 @@ export function initSession({
       let inputFailed = false;
       const mouseChannel = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
       const wantAudioInitial = Boolean(prefs.audio) && normalizeVolume(prefs.volume, 100) > 0;
+      const wantMuteHostInitial = Boolean(prefs.muteHostAudio && wantAudioInitial);
       const session = {
         pc,
         isInputHealthy: () => !inputFailed && channel.readyState === 'open',
@@ -340,6 +344,7 @@ export function initSession({
         },
         audio: wantAudioInitial,
         audioStreaming: wantAudioInitial,
+        muteHostAudio: wantMuteHostInitial,
         id: null,
         offerMaxSize: null,
       };
@@ -531,8 +536,9 @@ export function initSession({
         const p = getPrefs();
         const enabled = Boolean(p?.audio);
         const vol = normalizeVolume(p?.volume);
-        video.volume = vol / 100;
+        video.volume = Math.min(1, vol / 100);
         video.muted = autoplayBlocked || !enabled || vol === 0;
+        onAudioOutputSync?.({ forceMute: autoplayBlocked });
         return { enabled, vol };
       };
       let nativeUnlockRequested = false;
@@ -547,6 +553,8 @@ export function initSession({
         const shouldResumeWatchdog = wasAwaiting || awaitingUserPlay;
         awaitingUserPlay = false;
         clearStartVideoFallback();
+        onAudioOutputSync?.({ forceMute: autoplayBlocked });
+        refreshSound();
         if (!checkFirstFrame() && shouldResumeWatchdog) {
           restoreConnectingTitle();
           scheduleFirstFrameWatchdog();
@@ -577,6 +585,7 @@ export function initSession({
           }).catch(() => {
             if (current !== session) return;
             autoplayBlocked = true;
+            onAudioOutputSync?.({ forceMute: true });
             video.muted = true;
             refreshSound();
             video.play().then(() => {
@@ -608,6 +617,7 @@ export function initSession({
           if (current !== session) return;
           if (!video.muted) {
             autoplayBlocked = true;
+            onAudioOutputSync?.({ forceMute: true });
             video.muted = true;
             refreshSound();
             video.play().then(() => {
@@ -626,22 +636,31 @@ export function initSession({
       session.clearAutoplayBlocked = () => {
         autoplayBlocked = false;
       };
+      session.isAutoplayBlocked = () => autoplayBlocked;
       session.applyAudio = () => {
         autoplayBlocked = false;
         ensureVideoPlaying();
+        onAudioOutputSync?.();
         refreshSound();
       };
       session.tryAutoUnmute = () => {
         const p = getPrefs();
         const vol = normalizeVolume(p?.volume);
-        if (!autoplayBlocked || current !== session || !p?.audio || vol === 0 || !video.muted || !video.srcObject) return;
+        if (current !== session || !p?.audio || vol === 0 || !video.srcObject) return;
+        if (!autoplayBlocked) {
+          if (vol > 100) onAudioOutputSync?.({ resumeOnly: true });
+          return;
+        }
+        if (!video.muted) return;
         autoplayBlocked = false;
-        video.volume = vol / 100;
+        video.volume = Math.min(1, vol / 100);
         video.muted = false;
+        onAudioOutputSync?.();
         refreshSound();
         video.play().catch(() => {
           if (current === session) {
             autoplayBlocked = true;
+            onAudioOutputSync?.({ forceMute: true });
             video.muted = true;
             refreshSound();
           }
@@ -713,6 +732,16 @@ export function initSession({
           track.onunmute = () => {
             if (current === session && video.paused) ensureVideoPlaying();
           };
+        } else if (track.kind === 'audio') {
+          if (!video.srcObject) video.srcObject = stream;
+          track.onended = () => {
+            if (current === session) {
+              onAudioOutputSync?.({ forceMute: autoplayBlocked });
+              refreshSound();
+            }
+          };
+          onAudioOutputSync?.({ forceMute: autoplayBlocked });
+          refreshSound();
         }
       };
       pc.oniceconnectionstatechange = () => {
@@ -789,6 +818,7 @@ export function initSession({
         displayID: display.id,
         fps: requestFps,
         audio: wantAudioInitial,
+        muteHostAudio: wantMuteHostInitial,
         showCursor: !touchViewer && prefs.cursorMode === 'baked',
         clientId: getClientId(),
       };
@@ -823,8 +853,9 @@ export function initSession({
       if (generation !== version) return;
       const restoredVolume = normalizeVolume(prefs.volume);
       const wantAudioNow = Boolean(prefs.audio) && restoredVolume > 0;
-      video.volume = restoredVolume / 100;
+      video.volume = Math.min(1, restoredVolume / 100);
       video.muted = !wantAudioNow;
+      onAudioOutputSync?.();
       logAudioDiag('reconnect-restore', {
         enabled: wantAudioNow,
         volume: restoredVolume,

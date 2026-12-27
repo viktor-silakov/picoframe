@@ -46,6 +46,7 @@ pub extern service MacSys {
 
     fn power_prevent_sleep(enable: i32) -> i32 = "tr_mac_power_prevent_sleep";
     fn power_wake_display() = "tr_mac_power_wake_display";
+    fn set_host_audio_muted(muted: i32) -> i32 = "tr_mac_set_host_audio_muted";
 
     fn capture_start(
         display_id: u32,
@@ -296,6 +297,10 @@ pub fn power_prevent_sleep(enable: bool) needs { MacSys } fails { MacError } {
 
 pub fn power_wake_display() needs { MacSys } {
     MacSys.power_wake_display()
+}
+
+pub fn set_host_audio_muted(muted: bool) -> bool needs { MacSys } {
+    MacSys.set_host_audio_muted(if muted { 1 } else { 0 }) == 0
 }
 
 pub fn capture_start(

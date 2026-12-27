@@ -62,6 +62,7 @@ pub linear struct ActiveSession {
     pub max_bitrate_kbps: u32,
     pub audio_enabled: bool,
     pub audio_capture_active: bool,
+    pub mute_host_audio: bool,
     pub hevc: bool,
     pub show_cursor: bool,
     pub cursor_embedded_sent: bool,
@@ -100,6 +101,7 @@ pub linear struct HostState {
     pub next_mdns_ns: u64,
     pub idle_exit_secs: u64,
     pub power_asserted: bool,
+    pub host_audio_muted: bool,
     pub download_tokens: Map<str, DownloadEntry>,
     pub download_token_order: std.VecDeque<str>,
     pub virtual_displays: Vec<u32>,
@@ -432,6 +434,7 @@ pub fn host_state_new(
         next_mdns_ns: now_ns + MDNS_ANNOUNCE_INTERVAL_NS,
         idle_exit_secs: 0u64,
         power_asserted: false,
+        host_audio_muted: false,
         download_tokens: Map.new<str, DownloadEntry>(),
         download_token_order: std.VecDeque.new<str>(),
         virtual_displays: Vec.new<u32>(),
@@ -453,11 +456,14 @@ pub fn close_active_session(move sess: ActiveSession) needs { tr_macos.MacSys, s
 }
 
 pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
-    let HostState { sessions, power_asserted, tcp_media_listener, .. } = move state
+    let HostState { sessions, power_asserted, host_audio_muted, tcp_media_listener, .. } = move state
     Vec.drain_with(move sessions) { move s => close_active_session(move s) }
     match move tcp_media_listener {
         .Some(lfd) => std.sys.Net.close_quiet(move lfd),
         .None => {}
+    }
+    if host_audio_muted {
+        let _ = tr_macos.set_host_audio_muted(false)
     }
     if power_asserted {
         let _ = try tr_macos.power_prevent_sleep(false)
@@ -467,9 +473,29 @@ pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, std.sys.
 priv fn clear_all_sessions(mut state: HostState) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
     let old: Vec<ActiveSession> = std.mem.replace(mut state.sessions, Vec.new_linear<ActiveSession>())
     Vec.drain_with(move old) { move s => close_active_session(move s) }
+    if state.host_audio_muted {
+        let _ = tr_macos.set_host_audio_muted(false)
+        state.host_audio_muted = false
+    }
     if state.power_asserted {
         let _ = try tr_macos.power_prevent_sleep(false)
         state.power_asserted = false
+    }
+}
+
+priv fn sync_host_audio_mute(mut state: HostState) needs { tr_macos.MacSys } {
+    let want_mute: bool = false
+    let i: u64 = 0u64
+    while i < state.sessions.len_linear() {
+        if state.sessions[i].audio_enabled && state.sessions[i].mute_host_audio {
+            want_mute = true
+            break
+        }
+        i = i + 1u64
+    }
+    if want_mute != state.host_audio_muted {
+        let _ = tr_macos.set_host_audio_muted(want_mute)
+        state.host_audio_muted = want_mute
     }
 }
 
@@ -1389,6 +1415,7 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
     poll_tcp_media_accept(mut state)
 
     let next_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
+    let reaped_any: bool = false
     while state.sessions.len_linear() > 0u64 {
         match (try Vec.pop_linear(mut state.sessions)) {
             .Ok(sess) => {
@@ -1399,6 +1426,7 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
                     let idle_ms: u64 = (now_ns - sess.last_recv_ns) / 1_000_000u64
                     std.sys.Stdio.eprintln("[diag] session_reaped idle_ms=${idle_ms} packetsRecv=${sess.rtc.stats.packets_recv}")
                     close_active_session(move sess)
+                    reaped_any = true
                 } else {
                     next_sessions.push_linear(move sess)
                 }
@@ -1408,6 +1436,10 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
     }
     let drained1: Vec<ActiveSession> = std.mem.replace(mut state.sessions, move next_sessions)
     Vec.drain_with(move drained1) { move s => close_active_session(move s) }
+
+    if reaped_any {
+        sync_host_audio_mute(mut state)
+    }
 
     if state.sessions.len_linear() == 0u64 && state.power_asserted {
         let _ = try tr_macos.power_prevent_sleep(false)
@@ -1767,6 +1799,7 @@ priv fn handle_offer_post(
     }
     let fps: u32 = fps_i64.to_u32()
     let audio_enabled: bool = json_get_bool(parsed, "audio") ?? false
+    let mute_host_audio: bool = json_get_bool(parsed, "muteHostAudio") ?? false
     let max_mbps: i64 = json_get_i64(parsed, "maxBitrateMbps") ?? 8i64
     let bitrate_kbps: u32 = if max_mbps > 0i64 {
         let clamped_mbps: i64 = if max_mbps > 200i64 { 200i64 } else { max_mbps }
@@ -1779,7 +1812,10 @@ priv fn handle_offer_post(
         match find_oldest_unestablished_session_index(state.sessions) {
             .Some(evict_idx) => {
                 match (try Vec.swap_remove(mut state.sessions, evict_idx)) {
-                    .Ok(evicted) => close_active_session(move evicted),
+                    .Ok(evicted) => {
+                        close_active_session(move evicted)
+                        sync_host_audio_mute(mut state)
+                    }
                     .Err(_) => {}
                 }
             }
@@ -1880,6 +1916,7 @@ priv fn handle_offer_post(
         max_bitrate_kbps: bitrate_kbps,
         audio_enabled: audio_enabled,
         audio_capture_active: cap_handle > 0i64 && audio_enabled,
+        mute_host_audio: mute_host_audio,
         hevc: want_hevc,
         show_cursor: show_cursor,
         cursor_embedded_sent: false,
@@ -1892,6 +1929,7 @@ priv fn handle_offer_post(
         last_recv_ns: std.perf.now_ns(),
     }
     state.sessions.push_linear(move active)
+    sync_host_audio_mute(mut state)
     let _ = try tr_macos.power_prevent_sleep(true)
     tr_macos.power_wake_display()
     state.power_asserted = true
@@ -1943,6 +1981,7 @@ priv fn handle_session_request(
             .Ok(sess) => close_active_session(move sess),
             .Err(_) => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
         }
+        sync_host_audio_mute(mut state)
         if state.sessions.len_linear() == 0u64 && state.power_asserted {
             let _ = try tr_macos.power_prevent_sleep(false)
             state.power_asserted = false
@@ -1962,6 +2001,8 @@ priv fn handle_session_request(
         }
         let st: RtcSessionStats = rtc_session_stats(state.sessions[idx].rtc)
         let audio_en: bool = state.sessions[idx].audio_enabled
+        let sess_mute_host: bool = state.sessions[idx].mute_host_audio
+        let host_muted: bool = state.host_audio_muted
         let sess_hevc: bool = state.sessions[idx].hevc
         let sess_fps: u64 = state.sessions[idx].fps.to_u64()
         let sess_max_kbps: u64 = state.sessions[idx].max_bitrate_kbps.to_u64()
@@ -1975,6 +2016,8 @@ priv fn handle_session_request(
         jb.kv_uint("framesSent", st.frames_sent)
         jb.kv_uint("audioPacketsSent", st.audio_packets_sent)
         jb.kv_bool("audioEnabled", audio_en)
+        jb.kv_bool("muteHostAudio", sess_mute_host)
+        jb.kv_bool("hostAudioMuted", host_muted)
         jb.kv_bool("dtlsEstablished", st.dtls_established)
         jb.kv_bool("iceNominated", st.ice_nominated)
         jb.kv_uint("targetBitrateBps", st.target_bitrate_bps)
@@ -2022,6 +2065,7 @@ priv fn handle_session_request(
                 }
                 std.sys.Stdio.eprintln("[diag] audio_renegotiate session=${sess.id} enabled=true")
                 state.sessions.push_linear(move sess)
+                sync_host_audio_mute(mut state)
                 let jb = tr_json.JsonBuilder.with_capacity(256u64 + ans.len())
                 jb.obj_begin()
                 jb.kv_str("sdp", ans)
@@ -2096,6 +2140,10 @@ priv fn handle_session_request(
             }
             .None => {}
         }
+        let mute_host_touched: bool = json_has_key(parsed, "muteHostAudio")
+        if mute_host_touched {
+            sess.mute_host_audio = json_get_bool(parsed, "muteHostAudio") ?? sess.mute_host_audio
+        }
         if fps_changed && sess.capture_handle > 0i64 {
             restart_session_capture(mut sess)
         }
@@ -2123,6 +2171,9 @@ priv fn handle_session_request(
         }
         let resp_audio: bool = sess.audio_enabled
         state.sessions.push_linear(move sess)
+        if (audio_opt is .Some(_)) || mute_host_touched {
+            sync_host_audio_mute(mut state)
+        }
         let jb = tr_json.JsonBuilder.with_capacity(96u64)
         jb.obj_begin()
         jb.kv_bool("audio", resp_audio)

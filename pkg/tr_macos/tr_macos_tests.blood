@@ -70,6 +70,13 @@ test "power_prevent_sleep(false) is safe and idempotent" {
     }
 }
 
+test "set_host_audio_muted(false) is safe and idempotent" {
+    provide { MacSys } {
+        assert set_host_audio_muted(false)
+        assert set_host_audio_muted(false)
+    }
+}
+
 test "AudioToolbox Opus encodes 440 Hz stereo sine frame" {
     provide { MacSys } {
         let pkt = test_opus_encode_sine()?
