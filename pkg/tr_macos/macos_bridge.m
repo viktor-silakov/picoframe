@@ -2586,12 +2586,15 @@ static void tr_viewer_diag_write_line(BOOL allowFileLog, const char *line) {
         long pres = tr_diag_long(dict, @"pres", -1);
         long luma = tr_diag_long(dict, @"luma", -1);
         int focus = tr_diag_bool(dict, @"focus");
-        char line[384];
+        char dcBuf[24];
+        tr_diag_copy_token(dict, @"dc", dcBuf, sizeof(dcBuf), "none");
+        long dcQueued = tr_diag_long(dict, @"dcBuf", -1);
+        char line[448];
         snprintf(
             line,
             sizeof(line),
-            "[viewer-diag] event=%s w=%ld ready=%ld paused=%d muted=%d trkMuted=%d dec=%ld kf=%ld drop=%ld frz=%ld pres=%ld luma=%ld focus=%d",
-            evBuf, w, ready, paused, muted, trackMuted, dec, kf, drop, frz, pres, luma, focus
+            "[viewer-diag] event=%s w=%ld ready=%ld paused=%d muted=%d trkMuted=%d dec=%ld kf=%ld drop=%ld frz=%ld pres=%ld luma=%ld focus=%d dc=%s dcBuf=%ld",
+            evBuf, w, ready, paused, muted, trackMuted, dec, kf, drop, frz, pres, luma, focus, dcBuf, dcQueued
         );
         tr_viewer_diag_write_line(_logToFile, line);
         return;
@@ -2916,6 +2919,9 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     }
     WKWebView *wv = self.webView;
     if (wv) {
+        if (self.window && self.window.firstResponder != wv) {
+            [self.window makeFirstResponder:wv];
+        }
         [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowBecomeKey && window.__picoframeNativeActions.onWindowBecomeKey();"
              completionHandler:nil];
     }

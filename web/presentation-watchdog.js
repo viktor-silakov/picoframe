@@ -1,5 +1,6 @@
-const DEFAULT_CHECK_INTERVAL_MS = 2500;
-const DEFAULT_MIN_DECODED_DELTA = 3;
+const DEFAULT_CHECK_INTERVAL_MS = 3000;
+const DEFAULT_MIN_DECODED_DELTA = 15;
+const DEFAULT_REQUIRED_STALL_CHECKS = 2;
 
 export function createPresentationWatchdog({
   video,
@@ -8,25 +9,22 @@ export function createPresentationWatchdog({
   readDiag,
   onResumeVideo,
   onRequestKeyframe,
-  onRebindVideo,
+  onNudge,
   onReconnect,
   checkIntervalMs = DEFAULT_CHECK_INTERVAL_MS,
   minDecodedDelta = DEFAULT_MIN_DECODED_DELTA,
+  requiredStallChecks = DEFAULT_REQUIRED_STALL_CHECKS,
   getVisibilityState = () => (typeof document !== 'undefined' ? document.visibilityState : 'visible'),
-  scheduleFrame = (cb) => (typeof requestAnimationFrame === 'function' ? requestAnimationFrame(cb) : setTimeout(cb, 16)),
-  cancelFrame = (id) => (typeof cancelAnimationFrame === 'function' ? cancelAnimationFrame(id) : clearTimeout(id)),
 }) {
   let running = false;
   let checking = false;
-  let rebinding = false;
-  let pendingRebindStream = null;
   let checkTimer = null;
   let rvfcHandle = null;
-  let rebindRaf = null;
   let presentedFrames = 0;
   let prevDecoded = null;
   let prevPresented = null;
   let stalledDecoded = 0;
+  let stalledChecks = 0;
   let stage = 0;
 
   const hasRvfc = () => typeof video?.requestVideoFrameCallback === 'function';
@@ -49,29 +47,19 @@ export function createPresentationWatchdog({
     rvfcHandle = null;
     if (!running || !isSessionActive()) return;
     presentedFrames++;
-    stalledDecoded = 0;
-    stage = 0;
+    if (video.videoWidth > 0 && video.readyState >= 2) {
+      stalledDecoded = 0;
+      stalledChecks = 0;
+      stage = 0;
+    }
     scheduleRvfc();
   };
 
-  const restorePendingStream = () => {
-    const stream = pendingRebindStream;
-    pendingRebindStream = null;
-    rebinding = false;
-    if (rebindRaf !== null) {
-      cancelFrame(rebindRaf);
-      rebindRaf = null;
-    }
-    if (stream && running && isSessionActive() && !video.srcObject) {
-      video.srcObject = stream;
-    }
-  };
-
   const reset = () => {
-    restorePendingStream();
     prevDecoded = null;
     prevPresented = null;
     stalledDecoded = 0;
+    stalledChecks = 0;
     stage = 0;
   };
 
@@ -87,7 +75,7 @@ export function createPresentationWatchdog({
 
   const check = async () => {
     if (!isEligible()) {
-      if (!rebinding) reset();
+      reset();
       return;
     }
     if (checking) return;
@@ -95,7 +83,7 @@ export function createPresentationWatchdog({
     try {
       const diag = await readDiag();
       if (!isEligible()) {
-        if (!rebinding) reset();
+        reset();
         return;
       }
       if (!diag || typeof diag.framesDecoded !== 'number') return;
@@ -110,26 +98,34 @@ export function createPresentationWatchdog({
       const deltaPresented = afterPresented - prevPresented;
       prevDecoded = afterDecoded;
       prevPresented = afterPresented;
-      if (deltaPresented > 0) {
+      const videoBroken = !(video.videoWidth > 0) || video.readyState < 2;
+      if (!videoBroken && deltaPresented > 0) {
         stalledDecoded = 0;
+        stalledChecks = 0;
         stage = 0;
         return;
       }
       if (deltaDecoded > 0) {
         stalledDecoded += deltaDecoded;
+        stalledChecks++;
       }
-      if (stalledDecoded >= minDecodedDelta && deltaPresented === 0) {
+      const brokenStall = videoBroken && stalledDecoded >= 3;
+      const presentationStall = deltaPresented === 0 && stalledDecoded >= minDecodedDelta && stalledChecks >= requiredStallChecks;
+      if (brokenStall || presentationStall) {
         stalledDecoded = 0;
+        stalledChecks = 0;
         if (stage === 0) {
           stage = 1;
-          if (typeof onRebindVideo === 'function') {
-            cancelRvfc();
-            onRebindVideo(afterDecoded, afterPresented);
-            scheduleRvfc();
+          // Non-destructive nudge only: never clear video.srcObject in WKWebView,
+          // which collapses an active WebRTC <video> to w=0 ready=0 (black screen).
+          if (typeof onNudge === 'function') {
+            onNudge(afterDecoded, afterPresented);
           } else {
             onRequestKeyframe?.();
             onResumeVideo?.();
           }
+          cancelRvfc();
+          scheduleRvfc();
         } else if (stage === 1) {
           stage = 2;
           stop();
@@ -144,7 +140,6 @@ export function createPresentationWatchdog({
   const start = () => {
     if (running || !hasRvfc()) return;
     running = true;
-    rebinding = false;
     reset();
     scheduleRvfc();
     checkTimer = setInterval(check, checkIntervalMs);
@@ -152,22 +147,16 @@ export function createPresentationWatchdog({
 
   const stop = () => {
     running = false;
-    pendingRebindStream = null;
-    rebinding = false;
     if (checkTimer !== null) {
       clearInterval(checkTimer);
       checkTimer = null;
-    }
-    if (rebindRaf !== null) {
-      cancelFrame(rebindRaf);
-      rebindRaf = null;
     }
     cancelRvfc();
     reset();
   };
 
   const onPause = () => {
-    if (!rebinding) reset();
+    reset();
   };
 
   const onPlaying = () => {
