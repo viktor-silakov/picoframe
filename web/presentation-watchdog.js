@@ -26,6 +26,7 @@ export function createPresentationWatchdog({
   let prevPackets = null;
   let stalledChecks = 0;
   let stalledPackets = 0;
+  let lumaTick = 0;
   let stage = 0;
 
   const hasRvfc = () => typeof video?.requestVideoFrameCallback === 'function';
@@ -56,6 +57,7 @@ export function createPresentationWatchdog({
     prevPackets = null;
     stalledChecks = 0;
     stalledPackets = 0;
+    lumaTick = 0;
     stage = 0;
   };
 
@@ -98,8 +100,14 @@ export function createPresentationWatchdog({
       // WebRTC <video> elements even while decoding and rendering at 30-60 fps.
       // Only trigger recovery on real video/decoder failures (collapsed dimensions,
       // solid black pixels, or packets arriving with zero decoded frames).
+      // Throttle GPU->CPU canvas luma readbacks to every 10th check (30s) while healthy,
+      // sampling immediately whenever decode stalls or recovery is already in progress.
       const videoCollapsed = !(video.videoWidth > 0) || video.readyState < 2;
-      const luma = !videoCollapsed && typeof sampleLuma === 'function' ? sampleLuma() : -1;
+      const shouldProbeLuma = !videoCollapsed && typeof sampleLuma === 'function' && (
+        stage > 0 || stalledChecks > 0 || deltaDecoded === 0 || (lumaTick % 10) === 0
+      );
+      lumaTick++;
+      const luma = shouldProbeLuma ? sampleLuma() : -1;
       const videoBlack = !videoCollapsed && luma === 0;
       const hasTraffic = deltaPackets > 0 || deltaDecoded > 0;
       const decoderStalled = deltaPackets >= minPacketsStall && deltaDecoded === 0;

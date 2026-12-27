@@ -777,7 +777,7 @@ export function initSession({
           } catch {}
           const luma = sampleVideoLuma();
           emitDiagEvent(luma === 0 ? 'hb_black' : 'hb', { dec, kf, drop, frz, luma });
-        }, 15000);
+        }, 30000);
       };
       session.stopDiagHb = stopDiagHb;
       const presentationWatchdog = createPresentationWatchdog({
@@ -1083,6 +1083,7 @@ export function initSession({
   document.addEventListener('visibilitychange', recoverConnection);
   window.addEventListener('online', recoverConnection);
 
+  let lastFocusRefreshAt = 0;
   const onWindowFocus = (fromOcclusion = false) => {
     if (ov()?.hostUpdating || suppressAutoReconnect || !getDisplay()) return;
     const state = current?.pc?.connectionState;
@@ -1093,9 +1094,13 @@ export function initSession({
     }
     if (state === 'connected' && video.srcObject) {
       if (!panel.open) stage.focus({ preventScroll: true });
-      current.sendRaw('request-keyframe');
       if (video.paused) current.resumeVideo?.();
-      current.emitDiagEvent?.(fromOcclusion ? 'occlusion_return' : 'focus_return');
+      const now = performance.now();
+      if (now - lastFocusRefreshAt >= 500) {
+        lastFocusRefreshAt = now;
+        current.sendRaw('request-keyframe');
+        current.emitDiagEvent?.(fromOcclusion ? 'occlusion_return' : 'focus_return');
+      }
     }
   };
 

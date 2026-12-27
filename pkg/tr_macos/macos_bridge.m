@@ -979,6 +979,7 @@ typedef struct {
     int64_t _pcm_pts_us;
     uint8_t *_opus_out_buf;
     UInt32 _opus_max_pkt;
+    UInt32 _audio_silent_frames;
     BOOL _hevc;
     BOOL _capture_audio;
     BOOL _forceKeyframe;
@@ -1382,6 +1383,27 @@ static void tr_vt_output_cb(
 
     UInt32 outPacketCount = 1;
     AudioStreamPacketDescription outDesc = {0};
+    // Opus DTX silence suppression: after a 500 ms (25-frame) hangover of
+    // digital silence, transmit 1 keepalive frame per second (every 50 frames)
+    // instead of 50 full SRTP packets/sec, resuming instantly on any sound.
+    BOOL isSilent = YES;
+    const UInt32 totalSamples = TR_OPUS_FRAME_SAMPLES * TR_AUDIO_CHANNELS;
+    for (UInt32 i = 0; i < totalSamples; i++) {
+        int32_t s = (int32_t)_pcm_accum[i];
+        if (s > 2 || s < -2) {
+            isSilent = NO;
+            break;
+        }
+    }
+    if (isSilent) {
+        _audio_silent_frames++;
+        if (_audio_silent_frames > 25 && ((_audio_silent_frames - 25) % 50) != 0) {
+            return;
+        }
+    } else {
+        _audio_silent_frames = 0;
+    }
+
     AudioBufferList outList;
     outList.mNumberBuffers = 1;
     outList.mBuffers[0].mNumberChannels = TR_AUDIO_CHANNELS;
@@ -1815,8 +1837,8 @@ int64_t tr_mac_capture_start_ex(
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(kbps * 1000u));
         NSArray *dataRateLimits = @[@(((double)kbps * 1000.0 / 8.0) * 2.5), @(1.0)];
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
-        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(targetFps * 15));
-        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@(10.0));
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(targetFps * 30));
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@(30.0));
         VTSessionSetProperty(
             vt,
             kVTCompressionPropertyKey_ProfileLevel,
@@ -2893,6 +2915,11 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     }
 }
 
+- (void)pollLocalPasteboardIfKey {
+    if (self.cleanedUp || !self.window || !self.window.isKeyWindow) return;
+    [self pollLocalPasteboard];
+}
+
 - (void)pollLocalPasteboard {
     if (self.cleanedUp) return;
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
@@ -3646,7 +3673,7 @@ int32_t tr_mac_open_viewer_ex(
             delegate.lastPasteboardChangeCount = [[NSPasteboard generalPasteboard] changeCount];
             delegate.clipboardTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
                                                                        target:delegate
-                                                                     selector:@selector(pollLocalPasteboard)
+                                                                     selector:@selector(pollLocalPasteboardIfKey)
                                                                      userInfo:nil
                                                                       repeats:YES];
             delegate.inputSourceObserver = [[NSNotificationCenter defaultCenter]
