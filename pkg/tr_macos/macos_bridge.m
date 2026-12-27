@@ -1769,7 +1769,7 @@ int64_t tr_mac_capture_start_ex(
         cfg.width = w;
         cfg.height = h;
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
-        cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)targetFps);
+        cfg.minimumFrameInterval = CMTimeMake(95, (int32_t)(targetFps * 100));
         cfg.queueDepth = 5;
         cfg.showsCursor = (show_cursor != 0);
         if (wantAudio) {

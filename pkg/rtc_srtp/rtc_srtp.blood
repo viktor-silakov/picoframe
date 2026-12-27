@@ -62,6 +62,13 @@ pub extern service CryptoSys {
         count: std.ffi.CSize,
         @ptr mut out: [u8],
     ) -> i32 = "SecRandomCopyBytes";
+
+    fn srtp_aes_cm_xor(
+        @ptr key: [u8],
+        @ptr iv16: [u8],
+        @ptr mut buf: [u8],
+        len: std.ffi.CSize,
+    ) -> i32 = "tr_srtp_aes_cm_xor";
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -219,58 +226,24 @@ fn aes_cm_crypt_bytes(
     if n_blocks > 65536 {
         fail SrtpError.InvalidPacket
     }
-    let total_bytes: u64 = n_blocks * 16
 
     let iv: [u8; 16] = [0; 16]
     build_aes_cm_iv(salt, ssrc, index, mut iv)
 
-    let ctr_buf: Vec<u8> = Vec.filled(total_bytes, 0u8)
-    let ctr_slice: [u8] = ctr_buf.items.slice_mut(0, total_bytes)
-    let blk: u64 = 0
-    while blk < n_blocks {
-        let base: u64 = blk * 16
-        let k: u64 = 0
-        while k < 14 {
-            ctr_slice[base + k] = iv[k]
-            k = k + 1
-        }
-        ctr_slice[base + 14] = ((blk >> 8) & 0xFF).to_u8()
-        ctr_slice[base + 15] = (blk & 0xFF).to_u8()
-        blk = blk + 1
-    }
-
-    let ks_buf: Vec<u8> = Vec.filled(total_bytes, 0u8)
-    let ks_slice: [u8] = ks_buf.items.slice_mut(0, total_bytes)
-    let moved: [u64; 1] = [0]
-    let rc: i32 = CryptoSys.cccrypt(
-        CC_ENCRYPT,
-        CC_ALG_AES,
-        CC_OPT_ECB,
+    let moved_pkt: std.bytes.Bytes = std.mem.replace(mut pkt, std.bytes.Bytes.new())
+    let vec: Vec<u8> = std.bytes.Bytes.into_vec(move moved_pkt)
+    let slice: [u8] = vec.items.slice_mut(start, end)
+    let rc: i32 = CryptoSys.srtp_aes_cm_xor(
         enc_key,
-        std.ffi.CSize.from_u64(SRTP_MASTER_KEY_LEN),
-        .None,
-        ctr_slice,
-        std.ffi.CSize.from_u64(total_bytes),
-        mut ks_slice,
-        std.ffi.CSize.from_u64(total_bytes),
-        mut moved,
+        iv,
+        mut slice,
+        std.ffi.CSize.from_u64(data_len),
     )
-    if rc != CC_SUCCESS || moved[0] != total_bytes {
-        zeroize(mut iv)
-        zeroize(mut ctr_slice)
-        zeroize(mut ks_slice)
+    pkt = std.bytes.Bytes.from_vec(move vec)
+    zeroize(mut iv)
+    if rc != 0 {
         fail SrtpError.CryptoFailed
     }
-
-    let i: u64 = 0
-    while i < data_len {
-        let b: u8 = pkt.byte(start + i) ^ ks_slice[i]
-        pkt.set(start + i, b)
-        i = i + 1
-    }
-    zeroize(mut iv)
-    zeroize(mut ctr_slice)
-    zeroize(mut ks_slice)
 }
 
 fn hmac_sha1(auth_key: [u8], data: [u8], mut mac_out: [u8]) needs { CryptoSys } {
