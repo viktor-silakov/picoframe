@@ -988,6 +988,20 @@ export function initSession({
   document.addEventListener('visibilitychange', recoverConnection);
   window.addEventListener('online', recoverConnection);
 
+  const onWindowFocus = () => {
+    if (ov()?.hostUpdating || suppressAutoReconnect || !getDisplay()) return;
+    const state = current?.pc?.connectionState;
+    if (pendingReconnect || !current || state === 'disconnected' || state === 'failed' || state === 'closed') {
+      clearAutoReconnect(true);
+      connect();
+      return;
+    }
+    if (state === 'connected' && video.srcObject) {
+      current.sendRaw('request-keyframe');
+      if (video.paused) current.resumeVideo?.();
+    }
+  };
+
   return {
     get current() { return current; },
     getConnStates: () => ({ ice: lastIceState, conn: lastConnState }),
@@ -1002,6 +1016,7 @@ export function initSession({
     claimTab,
     stopSession,
     connect,
+    onWindowFocus,
     retireOnPageHide,
   };
 }

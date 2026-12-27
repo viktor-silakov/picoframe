@@ -979,6 +979,10 @@ typedef struct {
     BOOL _capture_audio;
     BOOL _forceKeyframe;
     BOOL _stopped;
+    uint64_t _kfReqGen;
+    int64_t _lastFramePtsUs;
+    uint8_t *_lastIdrData;
+    size_t _lastIdrLen;
 }
 - (instancetype)initWithHevc:(BOOL)hevc captureAudio:(BOOL)captureAudio;
 - (BOOL)setupOpusEncoder;
@@ -1260,6 +1264,18 @@ static void tr_vt_output_cb(
     size_t idx = (_head + _count) % TR_RING_CAP;
     _ring[idx] = (TrFrameSlot){ .data = data, .len = len, .pts_us = ptsUs, .keyframe = kf };
     _count++;
+    if (ptsUs > _lastFramePtsUs) {
+        _lastFramePtsUs = ptsUs;
+    }
+    if (kf != 0 && data && len > 0 && len <= (size_t)(4 * 1024 * 1024)) {
+        uint8_t *idrCopy = (uint8_t *)malloc(len);
+        if (idrCopy) {
+            memcpy(idrCopy, data, len);
+            free(_lastIdrData);
+            _lastIdrData = idrCopy;
+            _lastIdrLen = len;
+        }
+    }
     os_unfair_lock_unlock(&_lock);
 }
 
@@ -1510,8 +1526,45 @@ static void tr_vt_output_cb(
 
 - (void)requestKeyframe {
     os_unfair_lock_lock(&_lock);
+    if (_stopped) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
     _forceKeyframe = YES;
+    uint64_t gen = ++_kfReqGen;
+    SCStream *stream = _stream;
+    SCStreamConfiguration *cfg = _stream_cfg;
+    dispatch_queue_t q = _queue;
     os_unfair_lock_unlock(&_lock);
+
+    if (stream && cfg) {
+        [stream updateConfiguration:cfg completionHandler:^(NSError *e) { (void)e; }];
+    }
+    if (q) {
+        __weak TrCaptureSession *weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), q, ^{
+            TrCaptureSession *strongSelf = weakSelf;
+            if (!strongSelf) return;
+            os_unfair_lock_lock(&strongSelf->_lock);
+            if (strongSelf->_stopped || !strongSelf->_forceKeyframe || strongSelf->_kfReqGen != gen
+                || !strongSelf->_lastIdrData || strongSelf->_lastIdrLen == 0) {
+                os_unfair_lock_unlock(&strongSelf->_lock);
+                return;
+            }
+            size_t copyLen = strongSelf->_lastIdrLen;
+            uint8_t *copy = (uint8_t *)malloc(copyLen);
+            if (!copy) {
+                os_unfair_lock_unlock(&strongSelf->_lock);
+                return;
+            }
+            memcpy(copy, strongSelf->_lastIdrData, copyLen);
+            int64_t nextPts = strongSelf->_lastFramePtsUs + 33333;
+            strongSelf->_lastFramePtsUs = nextPts;
+            strongSelf->_forceKeyframe = NO;
+            os_unfair_lock_unlock(&strongSelf->_lock);
+            [strongSelf pushAnnexB:copy len:copyLen ptsUs:nextPts keyframe:1];
+        });
+    }
 }
 
 - (void)setBitrateKbps:(uint32_t)kbps {
@@ -1643,6 +1696,9 @@ static void tr_vt_output_cb(
     }
     _head = 0;
     _count = 0;
+    free(_lastIdrData);
+    _lastIdrData = NULL;
+    _lastIdrLen = 0;
     os_unfair_lock_unlock(&_lock);
 
     os_unfair_lock_lock(&_audio_lock);
@@ -1755,7 +1811,8 @@ int64_t tr_mac_capture_start_ex(
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(kbps * 1000u));
         NSArray *dataRateLimits = @[@(((double)kbps * 1000.0 / 8.0) * 2.5), @(1.0)];
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
-        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(targetFps * 60));
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(targetFps * 15));
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameIntervalDuration, (__bridge CFNumberRef)@(10.0));
         VTSessionSetProperty(
             vt,
             kVTCompressionPropertyKey_ProfileLevel,
@@ -2778,8 +2835,14 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     (void)notification;
+    if (self.cleanedUp) return;
     if (self.clipboardTimer != nil) {
         [self pollLocalPasteboard];
+    }
+    WKWebView *wv = self.webView;
+    if (wv) {
+        [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowBecomeKey && window.__picoframeNativeActions.onWindowBecomeKey();"
+             completionHandler:nil];
     }
 }
 

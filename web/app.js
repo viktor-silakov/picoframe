@@ -704,6 +704,9 @@ function startViewer() {
       toggleStream: () => {
         panels?.openStreamPanel?.($('qualityButton'));
       },
+      onWindowBecomeKey: () => {
+        session?.onWindowFocus?.();
+      },
     };
   }
   refreshPin();

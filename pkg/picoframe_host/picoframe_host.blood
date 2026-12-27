@@ -1210,6 +1210,16 @@ priv fn drain_audio_packets(handle: i64, mut buf: Vec<u8>, max_packets: u64) nee
     }
 }
 
+pub fn is_request_keyframe_payload(frame: [u8]) -> bool {
+    if frame.len() != 16u64 {
+        return false
+    }
+    match (try std.text.from_utf8_slice(frame)) {
+        .Ok(s) => s == "request-keyframe",
+        .Err(_) => false,
+    }
+}
+
 priv fn tick_one_session(
     mut sess: ActiveSession,
     now_ns: u64,
@@ -1224,7 +1234,12 @@ priv fn tick_one_session(
     }
     let pi: u64 = 0u64
     while pi < payloads.len() {
-        let _ = dispatch_binary_input(payloads[pi].view_of(), sess.disp_w, sess.disp_h)
+        let pview: [u8] = payloads[pi].view_of()
+        if is_request_keyframe_payload(pview) {
+            sess.rtc.keyframe_requested = true
+        } else {
+            let _ = dispatch_binary_input(pview, sess.disp_w, sess.disp_h)
+        }
         pi = pi + 1u64
     }
 

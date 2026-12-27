@@ -2102,3 +2102,11 @@ test "per-session clipboardSync defaults true and updates via offer and stream" 
         assert !t_field_bool(tr_json.parse(std.text.from_utf8_slice(st2_init.body.view_of())?)?, "clipboardSync")
     }
 }
+
+test "is_request_keyframe_payload recognizes exact DataChannel keyframe request" {
+    assert is_request_keyframe_payload(std.bytes.of_str("request-keyframe").view_of())
+    assert !is_request_keyframe_payload(std.bytes.of_str("video-ready").view_of())
+    assert !is_request_keyframe_payload(std.bytes.of_str("request-keyframe!").view_of())
+    let bin: [u8; 5] = [0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
+    assert !is_request_keyframe_payload(bin)
+}
