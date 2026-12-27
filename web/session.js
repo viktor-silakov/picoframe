@@ -401,7 +401,7 @@ export function initSession({
         if (data === 'session-locked') { stopSession(); ov()?.showLocked(); return; }
         if (data === 'direction-switched' || data === 'session-replaced') directionSwitched(data === 'session-replaced' ? t('conn.lost') : t('conn.directionSwitched'));
       };
-      const stream = new MediaStream();
+      let stream = new MediaStream();
       let firstFrameReady = false;
       let awaitingUserPlay = false;
       const isStreamReady = () => video.srcObject === stream && video.videoWidth > 0 && video.readyState >= 2;
@@ -707,6 +707,32 @@ export function initSession({
         }, 4000);
       };
       session.stopLiveness = stopLiveness;
+      const emitDiagEvent = (event, dec = -1, pres = -1) => {
+        try {
+          window.webkit?.messageHandlers?.picoframeDiag?.postMessage({
+            event: String(event || 'event'),
+            w: video.videoWidth || 0,
+            ready: video.readyState || 0,
+            paused: Boolean(video.paused),
+            muted: Boolean(video.muted),
+            dec,
+            pres,
+          });
+        } catch {}
+      };
+      const rebindVideoStream = (reason, dec = -1, pres = -1) => {
+        if (current !== session || !stream) return false;
+        const tracks = stream.getTracks().filter((tr) => tr.readyState !== 'ended');
+        if (!tracks.length) return false;
+        const fresh = new MediaStream(tracks);
+        stream = fresh;
+        video.srcObject = fresh;
+        ensureVideoPlaying();
+        session.sendRaw('request-keyframe');
+        emitDiagEvent(reason, dec, pres);
+        return true;
+      };
+      session.rebindVideo = rebindVideoStream;
       const presentationWatchdog = createPresentationWatchdog({
         video,
         isSessionActive: () => current === session && session.pc?.connectionState === 'connected',
@@ -714,7 +740,9 @@ export function initSession({
         readDiag: () => readSessionVideoDiag(pc),
         onResumeVideo: () => session.resumeVideo?.(),
         onRequestKeyframe: () => session.sendRaw('request-keyframe'),
-        onReconnect: () => {
+        onRebindVideo: (dec, pres) => rebindVideoStream('watchdog_rebind', dec, pres),
+        onReconnect: (dec, pres) => {
+          emitDiagEvent('watchdog_reconnect', dec, pres);
           clearAutoReconnect(true);
           connect();
         },
@@ -723,6 +751,7 @@ export function initSession({
       session.resetPresentationWatchdog = presentationWatchdog.reset;
       session.onPresentationPause = presentationWatchdog.onPause;
       session.onPresentationPlaying = presentationWatchdog.onPlaying;
+      session.getPresentedFrames = presentationWatchdog.getPresentedFrames;
       pc.ontrack = ({ track, receiver }) => {
         if (current !== session) return;
         stream.addTrack(track);
@@ -990,7 +1019,8 @@ export function initSession({
   document.addEventListener('visibilitychange', recoverConnection);
   window.addEventListener('online', recoverConnection);
 
-  const onWindowFocus = () => {
+  let focusCheckTimer = null;
+  const onWindowFocus = (fromOcclusion = false) => {
     if (ov()?.hostUpdating || suppressAutoReconnect || !getDisplay()) return;
     const state = current?.pc?.connectionState;
     if (pendingReconnect || !current || state === 'disconnected' || state === 'failed' || state === 'closed') {
@@ -999,8 +1029,26 @@ export function initSession({
       return;
     }
     if (state === 'connected' && video.srcObject) {
-      current.sendRaw('request-keyframe');
-      if (video.paused) current.resumeVideo?.();
+      const session = current;
+      const presBefore = session.getPresentedFrames?.() ?? -1;
+      const diagBeforePromise = readSessionVideoDiag(session.pc);
+      session.sendRaw('request-keyframe');
+      if (video.paused) session.resumeVideo?.();
+      clearTimeout(focusCheckTimer);
+      focusCheckTimer = setTimeout(async () => {
+        focusCheckTimer = null;
+        if (current !== session || session.pc?.connectionState !== 'connected') return;
+        const presAfter = session.getPresentedFrames?.() ?? -1;
+        const diagBefore = await diagBeforePromise;
+        const diagAfter = await readSessionVideoDiag(session.pc);
+        if (current !== session || session.pc?.connectionState !== 'connected') return;
+        const decodedGrew = diagBefore?.framesDecoded != null && diagAfter?.framesDecoded != null
+          && diagAfter.framesDecoded > diagBefore.framesDecoded;
+        const noPresent = presBefore >= 0 && presAfter === presBefore;
+        if (video.paused || video.readyState < 2 || (noPresent && (fromOcclusion || decodedGrew))) {
+          session.rebindVideo?.(fromOcclusion ? 'occlusion_rebind' : 'focus_rebind', diagAfter?.framesDecoded ?? -1, presAfter);
+        }
+      }, 650);
     }
   };
 

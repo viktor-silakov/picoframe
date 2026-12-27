@@ -705,7 +705,10 @@ function startViewer() {
         panels?.openStreamPanel?.($('qualityButton'));
       },
       onWindowBecomeKey: () => {
-        session?.onWindowFocus?.();
+        session?.onWindowFocus?.(false);
+      },
+      onWindowVisible: (wasOccluded) => {
+        session?.onWindowFocus?.(Boolean(wasOccluded));
       },
     };
   }

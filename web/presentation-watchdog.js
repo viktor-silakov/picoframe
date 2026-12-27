@@ -1,5 +1,5 @@
-const DEFAULT_CHECK_INTERVAL_MS = 3000;
-const DEFAULT_MIN_DECODED_DELTA = 10;
+const DEFAULT_CHECK_INTERVAL_MS = 2500;
+const DEFAULT_MIN_DECODED_DELTA = 3;
 
 export function createPresentationWatchdog({
   video,
@@ -8,6 +8,7 @@ export function createPresentationWatchdog({
   readDiag,
   onResumeVideo,
   onRequestKeyframe,
+  onRebindVideo,
   onReconnect,
   checkIntervalMs = DEFAULT_CHECK_INTERVAL_MS,
   minDecodedDelta = DEFAULT_MIN_DECODED_DELTA,
@@ -25,6 +26,7 @@ export function createPresentationWatchdog({
   let presentedFrames = 0;
   let prevDecoded = null;
   let prevPresented = null;
+  let stalledDecoded = 0;
   let stage = 0;
 
   const hasRvfc = () => typeof video?.requestVideoFrameCallback === 'function';
@@ -47,6 +49,7 @@ export function createPresentationWatchdog({
     rvfcHandle = null;
     if (!running || !isSessionActive()) return;
     presentedFrames++;
+    stalledDecoded = 0;
     stage = 0;
     scheduleRvfc();
   };
@@ -68,6 +71,7 @@ export function createPresentationWatchdog({
     restorePendingStream();
     prevDecoded = null;
     prevPresented = null;
+    stalledDecoded = 0;
     stage = 0;
   };
 
@@ -107,37 +111,29 @@ export function createPresentationWatchdog({
       prevDecoded = afterDecoded;
       prevPresented = afterPresented;
       if (deltaPresented > 0) {
+        stalledDecoded = 0;
         stage = 0;
         return;
       }
-      if (deltaDecoded >= minDecodedDelta && deltaPresented === 0) {
+      if (deltaDecoded > 0) {
+        stalledDecoded += deltaDecoded;
+      }
+      if (stalledDecoded >= minDecodedDelta && deltaPresented === 0) {
+        stalledDecoded = 0;
         if (stage === 0) {
           stage = 1;
-          onRequestKeyframe?.();
-          onResumeVideo?.();
+          if (typeof onRebindVideo === 'function') {
+            cancelRvfc();
+            onRebindVideo(afterDecoded, afterPresented);
+            scheduleRvfc();
+          } else {
+            onRequestKeyframe?.();
+            onResumeVideo?.();
+          }
         } else if (stage === 1) {
           stage = 2;
-          const activeStream = video.srcObject;
-          pendingRebindStream = activeStream;
-          rebinding = true;
-          video.srcObject = null;
-          cancelRvfc();
-          rebindRaf = scheduleFrame(() => {
-            rebindRaf = null;
-            const stream = pendingRebindStream;
-            pendingRebindStream = null;
-            rebinding = false;
-            if (!running || !isSessionActive()) return;
-            if (stream && !video.srcObject) video.srcObject = stream;
-            if (getVisibilityState() !== 'visible') return;
-            scheduleRvfc();
-            onResumeVideo?.();
-          });
-          onRequestKeyframe?.();
-        } else if (stage === 2) {
-          stage = 3;
           stop();
-          onReconnect?.();
+          onReconnect?.(afterDecoded, afterPresented);
         }
       }
     } finally {
@@ -180,11 +176,14 @@ export function createPresentationWatchdog({
     scheduleRvfc();
   };
 
+  const getPresentedFrames = () => presentedFrames;
+
   return {
     start,
     stop,
     reset,
     onPause,
     onPlaying,
+    getPresentedFrames,
   };
 }

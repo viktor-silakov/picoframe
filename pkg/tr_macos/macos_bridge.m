@@ -2525,6 +2525,24 @@ static void tr_diag_copy_err(NSDictionary *dict, NSString *key, char *out, size_
         return;
     }
     NSDictionary *dict = (NSDictionary *)message.body;
+    id rawEvent = dict[@"event"];
+    if ([rawEvent isKindOfClass:[NSString class]] && [(NSString *)rawEvent length] > 0) {
+        char evBuf[48];
+        tr_diag_copy_token(dict, @"event", evBuf, sizeof(evBuf), "event");
+        long w = tr_diag_long(dict, @"w", 0);
+        long ready = tr_diag_long(dict, @"ready", 0);
+        int paused = tr_diag_bool(dict, @"paused");
+        int muted = tr_diag_bool(dict, @"muted");
+        long dec = tr_diag_long(dict, @"dec", -1);
+        long pres = tr_diag_long(dict, @"pres", -1);
+        fprintf(
+            stderr,
+            "[viewer-diag] event=%s w=%ld ready=%ld paused=%d muted=%d dec=%ld pres=%ld\n",
+            evBuf, w, ready, paused, muted, dec, pres
+        );
+        fflush(stderr);
+        return;
+    }
     long w = tr_diag_long(dict, @"w", 0);
     long h = tr_diag_long(dict, @"h", 0);
     long ready = tr_diag_long(dict, @"ready", 0);
@@ -2607,6 +2625,7 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 @property(nonatomic, copy) NSString *activeSessionId;
 @property(nonatomic, strong) NSURL *baseURL;
 @property(nonatomic, assign) BOOL cleanedUp;
+@property(nonatomic, assign) BOOL wasOccluded;
 - (void)cleanupViewerState;
 - (void)pollLocalPasteboard;
 - (void)quitViewer:(id)sender;
@@ -2843,6 +2862,24 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     if (wv) {
         [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowBecomeKey && window.__picoframeNativeActions.onWindowBecomeKey();"
              completionHandler:nil];
+    }
+}
+
+- (void)windowDidChangeOcclusionState:(NSNotification *)notification {
+    (void)notification;
+    if (self.cleanedUp || !self.window) return;
+    BOOL isVisible = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    if (!isVisible) {
+        self.wasOccluded = YES;
+        return;
+    }
+    if (self.wasOccluded) {
+        self.wasOccluded = NO;
+        WKWebView *wv = self.webView;
+        if (wv) {
+            [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowVisible && window.__picoframeNativeActions.onWindowVisible(true);"
+                 completionHandler:nil];
+        }
     }
 }
 
