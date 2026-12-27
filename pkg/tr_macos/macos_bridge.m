@@ -391,9 +391,61 @@ int32_t tr_mac_clipboard_set(const uint8_t *buf, size_t len) {
 
 // ── Input injection ─────────────────────────────────────────────────────────
 
+static os_unfair_lock g_input_lock = OS_UNFAIR_LOCK_INIT;
+static uint32_t g_mouse_buttons_mask = 0;
+static uint64_t g_last_click_time_ns = 0;
+static double g_last_click_x = 0.0;
+static double g_last_click_y = 0.0;
+static int32_t g_last_click_btn = -1;
+static int64_t g_click_state = 1;
+static CGEventFlags g_active_mod_flags = 0;
+
+static CGEventFlags tr_mac_modifier_mask_for_keycode(uint16_t keycode) {
+    switch (keycode) {
+        case 0x38: // ShiftLeft
+        case 0x3C: // ShiftRight
+            return kCGEventFlagMaskShift;
+        case 0x3B: // ControlLeft
+        case 0x3E: // ControlRight
+            return kCGEventFlagMaskControl;
+        case 0x3A: // AltLeft
+        case 0x3D: // AltRight
+            return kCGEventFlagMaskAlternate;
+        case 0x37: // MetaLeft
+        case 0x36: // MetaRight
+            return kCGEventFlagMaskCommand;
+        default:
+            return 0;
+    }
+}
+
+static uint64_t tr_mac_double_click_interval_ns(void) {
+    NSTimeInterval sec = [NSEvent doubleClickInterval];
+    if (!(sec >= 0.15 && sec <= 1.5)) sec = 0.5;
+    return (uint64_t)(sec * 1e9);
+}
+
 void tr_mac_mouse_move(double x, double y) {
-    CGEventRef ev = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, CGPointMake(x, y), kCGMouseButtonLeft);
+    os_unfair_lock_lock(&g_input_lock);
+    uint32_t btns = g_mouse_buttons_mask;
+    CGEventFlags modFlags = g_active_mod_flags;
+    os_unfair_lock_unlock(&g_input_lock);
+
+    CGEventType type = kCGEventMouseMoved;
+    CGMouseButton btn = kCGMouseButtonLeft;
+    if ((btns & 1u) != 0) {
+        type = kCGEventLeftMouseDragged;
+        btn = kCGMouseButtonLeft;
+    } else if ((btns & 2u) != 0) {
+        type = kCGEventRightMouseDragged;
+        btn = kCGMouseButtonRight;
+    } else if ((btns & 4u) != 0) {
+        type = kCGEventOtherMouseDragged;
+        btn = kCGMouseButtonCenter;
+    }
+    CGEventRef ev = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), btn);
     if (ev) {
+        CGEventSetFlags(ev, modFlags);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
@@ -402,15 +454,48 @@ void tr_mac_mouse_move(double x, double y) {
 void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
     CGMouseButton btn = kCGMouseButtonLeft;
     CGEventType type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+    uint32_t btnBit = 1u;
     if (button == 1) {
         btn = kCGMouseButtonRight;
         type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+        btnBit = 2u;
     } else if (button != 0) {
         btn = kCGMouseButtonCenter;
         type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+        btnBit = 4u;
     }
+
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t dblNs = tr_mac_double_click_interval_ns();
+    int64_t clickState = 1;
+    CGEventFlags modFlags = 0;
+
+    os_unfair_lock_lock(&g_input_lock);
+    if (down) {
+        BOOL withinTime = (g_last_click_time_ns > 0 && nowNs >= g_last_click_time_ns && (nowNs - g_last_click_time_ns) <= dblNs);
+        BOOL withinDist = (fabs(x - g_last_click_x) <= 5.0 && fabs(y - g_last_click_y) <= 5.0);
+        if (withinTime && withinDist && g_last_click_btn == button) {
+            g_click_state = (g_click_state < 3) ? (g_click_state + 1) : 1;
+        } else {
+            g_click_state = 1;
+        }
+        g_last_click_time_ns = nowNs;
+        g_last_click_x = x;
+        g_last_click_y = y;
+        g_last_click_btn = button;
+        g_mouse_buttons_mask |= btnBit;
+        clickState = g_click_state;
+    } else {
+        g_mouse_buttons_mask &= ~btnBit;
+        clickState = (g_last_click_btn == button && g_click_state >= 1) ? g_click_state : 1;
+    }
+    modFlags = g_active_mod_flags;
+    os_unfair_lock_unlock(&g_input_lock);
+
     CGEventRef ev = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), btn);
     if (ev) {
+        CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clickState);
+        CGEventSetFlags(ev, modFlags);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
@@ -555,9 +640,27 @@ void tr_mac_key_event(uint16_t keycode, int32_t down, uint64_t flags) {
         }
         return;
     }
+    CGEventFlags modMask = tr_mac_modifier_mask_for_keycode(keycode);
+    CGEventFlags effectiveFlags = (CGEventFlags)flags;
+    if (modMask != 0) {
+        if (down != 0) {
+            effectiveFlags |= modMask;
+        } else {
+            effectiveFlags &= ~modMask;
+        }
+    }
+    os_unfair_lock_lock(&g_input_lock);
+    g_active_mod_flags = effectiveFlags;
+    os_unfair_lock_unlock(&g_input_lock);
+
     CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)keycode, down != 0);
     if (ev) {
-        if (flags != 0) CGEventSetFlags(ev, (CGEventFlags)flags);
+        if (modMask != 0) {
+            // Modifier keys on macOS must post FlagsChanged with explicit flags
+            // (including 0 on release) so Shift/Ctrl/Opt/Cmd never latch stuck in HID state.
+            CGEventSetType(ev, kCGEventFlagsChanged);
+        }
+        CGEventSetFlags(ev, effectiveFlags);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
@@ -2005,16 +2108,35 @@ void tr_mac_capture_stop(int64_t handle) {
     if (handle <= 0) return;
     os_unfair_lock_lock(&g_reg_lock);
     TrCaptureSession *sess = nil;
+    BOOL anyActive = NO;
     for (int i = 0; i < TR_MAX_SESSIONS; i++) {
         if (g_sessions[i].handle == handle) {
             sess = g_sessions[i].session;
             g_sessions[i].handle = 0;
             g_sessions[i].session = nil;
-            break;
+        } else if (g_sessions[i].handle != 0) {
+            anyActive = YES;
         }
     }
     os_unfair_lock_unlock(&g_reg_lock);
     if (sess) [sess stopSession];
+    if (!anyActive) {
+        os_unfair_lock_lock(&g_input_lock);
+        CGEventFlags staleMods = g_active_mod_flags;
+        g_active_mod_flags = 0;
+        g_mouse_buttons_mask = 0;
+        g_click_state = 1;
+        os_unfair_lock_unlock(&g_input_lock);
+        if (staleMods != 0) {
+            CGEventRef ev = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)0x38, false);
+            if (ev) {
+                CGEventSetType(ev, kCGEventFlagsChanged);
+                CGEventSetFlags(ev, 0);
+                CGEventPost(kCGHIDEventTap, ev);
+                CFRelease(ev);
+            }
+        }
+    }
 }
 
 int32_t tr_mac_test_opus_encode_sine(uint8_t *out_buf, size_t out_cap) {

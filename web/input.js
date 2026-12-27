@@ -479,6 +479,27 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     { passive: false },
   );
 
+  const reconcilePhysicalModifiers = (event, mods) => {
+    const checks = [
+      [event.shiftKey, 'ShiftLeft', 'ShiftRight'],
+      [event.ctrlKey, 'ControlLeft', 'ControlRight'],
+      [event.altKey, 'AltLeft', 'AltRight'],
+      [event.metaKey, 'MetaLeft', 'MetaRight'],
+    ];
+    for (const [active, left, right] of checks) {
+      if (active) continue;
+      for (const phys of [left, right]) {
+        const wire = physicalToWire.get(phys) || mapWireCode(phys);
+        if (latched.has(phys) || latched.has(wire)) continue;
+        const hadPhys = held.delete(phys);
+        physicalToWire.delete(phys);
+        if (hadPhys || wireHeld.has(wire)) {
+          key('up', wire, mods, false);
+        }
+      }
+    }
+  };
+
   function hardwareKey(event) {
     const down = event.type === 'keydown';
     const code = keyResolver.resolveEvent(event, (prev) => {
@@ -491,6 +512,8 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     if (!code) return;
     const rawMods = rawEventModifiers(event);
     const mods = swapEnabled() ? swapModBits(rawMods) : rawMods;
+    const isMod = Boolean(modifierBits[code]);
+    if (down && !isMod) reconcilePhysicalModifiers(event, mods);
     if (down && getHost?.()?.platform === 'windows' &&
         (mods & 2) && (mods & 4) && !(mods & 8) &&
         (code === 'End' || code === 'Delete')) {
@@ -498,7 +521,6 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
       if (!event.repeat) sendSas();
       return;
     }
-    const isMod = Boolean(modifierBits[code]);
     if (down && isAppleClient) {
       if (!isMod && !event.repeat && metaChordKeys.size) flushMetaChordKeys(mods);
       if (!isMod && !held.has(code) && (event.metaKey || hasPhysicalMeta())) {
