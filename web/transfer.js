@@ -96,7 +96,7 @@ async function collectDroppedItems(entries, fallbackFiles) {
   return { items, topLevelNames };
 }
 
-export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostName, restoreStageFocus }) {
+export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostName, restoreStageFocus, isClipboardEnabled }) {
   let toastTimer = null;
   let toastHideTimer = null;
   let stageInteractionSeq = 0;
@@ -266,6 +266,7 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     hideTransferToast,
     showClipboardSurface,
     restoreStageFocus: restoreToastFocus,
+    isClipboardEnabled,
   });
   const enqueueDropJob = createTransferQueue(showTransferToast, (files, autoPaste) =>
     clipboard.commitDroppedFiles(files, autoPaste, stageInteractionSeq));
@@ -647,5 +648,6 @@ export function installTransfer({ stage, zoom, getCurrent, getDisplay, getHostNa
     syncClipboardBeforePaste: clipboard.syncClipboardBeforePaste,
     noteRemoteClipboardAction: clipboard.noteRemoteClipboardAction,
     handleRemoteMessage: clipboard.handleRemoteMessage,
+    setClipboardEnabled: clipboard.setClipboardEnabled,
   };
 }

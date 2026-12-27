@@ -63,6 +63,7 @@ pub linear struct ActiveSession {
     pub audio_enabled: bool,
     pub audio_capture_active: bool,
     pub mute_host_audio: bool,
+    pub clipboard_sync: bool,
     pub hevc: bool,
     pub show_cursor: bool,
     pub cursor_embedded_sent: bool,
@@ -1453,26 +1454,39 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
     }
 
     if poll_clip && state.sessions.len_linear() > 0u64 {
-        match (try tr_macos.clipboard_get()) {
-            .Ok(clip) => {
-                if clip.len() > 0u64 && clip != state.last_clipboard {
-                    state.last_clipboard = clip.clone()
-                    let frame: Vec<u8> = build_clipboard_text_frame(clip)
-                    let broadcast_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
-                    while state.sessions.len_linear() > 0u64 {
-                        match (try Vec.pop_linear(mut state.sessions)) {
-                            .Ok(sess) => {
-                                let _ = rtc_session_send_datachannel(mut sess.rtc, frame.view_of(), true)
-                                broadcast_sessions.push_linear(move sess)
-                            }
-                            .Err(_) => break,
-                        }
-                    }
-                    let drained2: Vec<ActiveSession> = std.mem.replace(mut state.sessions, move broadcast_sessions)
-                    Vec.drain_with(move drained2) { move s => close_active_session(move s) }
-                }
+        let any_clip_sync: bool = false
+        let ci: u64 = 0u64
+        while ci < state.sessions.len_linear() {
+            if state.sessions[ci].clipboard_sync {
+                any_clip_sync = true
+                break
             }
-            .Err(_) => {}
+            ci = ci + 1u64
+        }
+        if any_clip_sync {
+            match (try tr_macos.clipboard_get()) {
+                .Ok(clip) => {
+                    if clip.len() > 0u64 && clip != state.last_clipboard {
+                        state.last_clipboard = clip.clone()
+                        let frame: Vec<u8> = build_clipboard_text_frame(clip)
+                        let broadcast_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
+                        while state.sessions.len_linear() > 0u64 {
+                            match (try Vec.pop_linear(mut state.sessions)) {
+                                .Ok(sess) => {
+                                    if sess.clipboard_sync {
+                                        let _ = rtc_session_send_datachannel(mut sess.rtc, frame.view_of(), true)
+                                    }
+                                    broadcast_sessions.push_linear(move sess)
+                                }
+                                .Err(_) => break,
+                            }
+                        }
+                        let drained2: Vec<ActiveSession> = std.mem.replace(mut state.sessions, move broadcast_sessions)
+                        Vec.drain_with(move drained2) { move s => close_active_session(move s) }
+                    }
+                }
+                .Err(_) => {}
+            }
         }
     }
 
@@ -1802,6 +1816,7 @@ priv fn handle_offer_post(
     let fps: u32 = fps_i64.to_u32()
     let audio_enabled: bool = json_get_bool(parsed, "audio") ?? false
     let mute_host_audio: bool = json_get_bool(parsed, "muteHostAudio") ?? false
+    let clipboard_sync: bool = json_get_bool(parsed, "clipboardSync") ?? true
     let max_mbps: i64 = json_get_i64(parsed, "maxBitrateMbps") ?? 0i64
     let bitrate_kbps: u32 = if max_mbps > 0i64 {
         let clamped_mbps: i64 = if max_mbps > 200i64 { 200i64 } else { max_mbps }
@@ -1920,6 +1935,7 @@ priv fn handle_offer_post(
         audio_enabled: audio_enabled,
         audio_capture_active: cap_handle > 0i64 && audio_enabled,
         mute_host_audio: mute_host_audio,
+        clipboard_sync: clipboard_sync,
         hevc: want_hevc,
         show_cursor: show_cursor,
         cursor_embedded_sent: false,
@@ -2013,6 +2029,7 @@ priv fn handle_session_request(
         let sess_max_kbps: u64 = state.sessions[idx].max_bitrate_kbps.to_u64()
         let sess_applied_kbps: u64 = state.sessions[idx].applied_bitrate_kbps.to_u64()
         let sess_show_cursor: bool = state.sessions[idx].show_cursor
+        let sess_clip_sync: bool = state.sessions[idx].clipboard_sync
         let jb = tr_json.JsonBuilder.with_capacity(384u64)
         jb.obj_begin()
         jb.kv_uint("packetsSent", st.packets_sent)
@@ -2031,6 +2048,7 @@ priv fn handle_session_request(
         jb.kv_uint("maxBitrateKbps", sess_max_kbps)
         jb.kv_uint("appliedBitrateKbps", sess_applied_kbps)
         jb.kv_bool("showCursor", sess_show_cursor)
+        jb.kv_bool("clipboardSync", sess_clip_sync)
         jb.obj_end()
         return json_response(200i64, take_json_or_empty(move jb), "")
     }
@@ -2148,6 +2166,9 @@ priv fn handle_session_request(
         let mute_host_touched: bool = json_has_key(parsed, "muteHostAudio")
         if mute_host_touched {
             sess.mute_host_audio = json_get_bool(parsed, "muteHostAudio") ?? sess.mute_host_audio
+        }
+        if json_has_key(parsed, "clipboardSync") {
+            sess.clipboard_sync = json_get_bool(parsed, "clipboardSync") ?? sess.clipboard_sync
         }
         if fps_changed && sess.capture_handle > 0i64 {
             restart_session_capture(mut sess)

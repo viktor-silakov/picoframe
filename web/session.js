@@ -329,6 +329,7 @@ export function initSession({
       const mouseChannel = pc.createDataChannel('mouse', { ordered: false, maxRetransmits: 0 });
       const wantAudioInitial = Boolean(prefs.audio) && normalizeVolume(prefs.volume, 100) > 0;
       const wantMuteHostInitial = Boolean(prefs.muteHostAudio && wantAudioInitial);
+      const wantClipboardInitial = prefs.sharedClipboard !== false;
       const session = {
         pc,
         isInputHealthy: () => !inputFailed && channel.readyState === 'open',
@@ -345,6 +346,7 @@ export function initSession({
         audio: wantAudioInitial,
         audioStreaming: wantAudioInitial,
         muteHostAudio: wantMuteHostInitial,
+        clipboardSync: wantClipboardInitial,
         id: null,
         offerMaxSize: null,
       };
@@ -819,6 +821,7 @@ export function initSession({
         fps: requestFps,
         audio: wantAudioInitial,
         muteHostAudio: wantMuteHostInitial,
+        clipboardSync: wantClipboardInitial,
         showCursor: !touchViewer && prefs.cursorMode === 'baked',
         clientId: getClientId(),
       };

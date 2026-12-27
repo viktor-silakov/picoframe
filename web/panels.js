@@ -63,6 +63,7 @@ export function installPanels({
   showToast,
   restoreStageFocus,
   onPanelChange,
+  onClipboardToggle,
 }) {
   const content = $('panelContent');
   const panelCloseBtn = $('panelClose');
@@ -521,6 +522,7 @@ export function installPanels({
       getLatestRtcStats,
       closePanel,
       showToast,
+      onClipboardToggle,
     });
     syncDataSaverUi = streamPanel.syncDataSaverUi;
     disposeStream = streamPanel.dispose;

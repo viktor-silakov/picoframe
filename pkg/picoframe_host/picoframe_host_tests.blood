@@ -2038,3 +2038,67 @@ test "ref-counted muteHostAudio lifecycle: offer, stream, audio renegotiation, m
         host_state_close(move state2)
     }
 }
+
+test "per-session clipboardSync defaults true and updates via offer and stream" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_clipsync")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+
+        // 1. Offer without clipboardSync defaults clipboardSync to true in stats
+        let jb1 = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb1.obj_begin()
+        jb1.kv_str("sdp", t_sample_offer_sdp())
+        jb1.kv_int("fps", 60i64)
+        jb1.obj_end()
+        let r1 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), std.bytes.of_str(jb1.take() ?? "{}").view_of(), false)
+        assert r1.status == 200i64
+        let s1: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r1.body.view_of())?)?, "sessionID")
+
+        let st1_def = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_def.status == 200i64
+        assert t_field_bool(tr_json.parse(std.text.from_utf8_slice(st1_def.body.view_of())?)?, "clipboardSync")
+
+        // 2. POST /api/sessions/<id>/stream {"clipboardSync":false} sets false, {"clipboardSync":true} restores true
+        let off_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"clipboardSync\":false}").view_of(), false)
+        assert off_resp.status == 200i64
+        let st1_off = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_off.status == 200i64
+        assert !t_field_bool(tr_json.parse(std.text.from_utf8_slice(st1_off.body.view_of())?)?, "clipboardSync")
+
+        let on_resp = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"clipboardSync\":true}").view_of(), false)
+        assert on_resp.status == 200i64
+        let st1_on = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_on.status == 200i64
+        assert t_field_bool(tr_json.parse(std.text.from_utf8_slice(st1_on.body.view_of())?)?, "clipboardSync")
+
+        // 3. Offer with {"clipboardSync":false} initializes clipboardSync to false
+        let jb2 = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb2.obj_begin()
+        jb2.kv_str("sdp", t_sample_offer_sdp())
+        jb2.kv_int("fps", 60i64)
+        jb2.kv_bool("clipboardSync", false)
+        jb2.obj_end()
+        let r2 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), std.bytes.of_str(jb2.take() ?? "{}").view_of(), false)
+        assert r2.status == 200i64
+        let s2: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r2.body.view_of())?)?, "sessionID")
+
+        let st2_init = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s2/stats", "", ""), empty_body, false)
+        assert st2_init.status == 200i64
+        assert !t_field_bool(tr_json.parse(std.text.from_utf8_slice(st2_init.body.view_of())?)?, "clipboardSync")
+    }
+}

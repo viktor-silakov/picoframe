@@ -2321,10 +2321,12 @@ static BOOL tr_viewer_is_valid_session_id(NSString *sid) {
 @property(nonatomic, copy, readonly) NSString *enabledKey;
 @property(nonatomic, copy, readonly) NSString *volumeKey;
 @property(nonatomic, copy, readonly) NSString *muteHostKey;
+@property(nonatomic, copy, readonly) NSString *clipboardKey;
 @property(nonatomic, strong, readonly) NSURL *baseURL;
 - (instancetype)initWithEnabledKey:(NSString *)enabledKey
                          volumeKey:(NSString *)volumeKey
                        muteHostKey:(NSString *)muteHostKey
+                      clipboardKey:(NSString *)clipboardKey
                            baseURL:(NSURL *)baseURL;
 @end
 
@@ -2332,12 +2334,14 @@ static BOOL tr_viewer_is_valid_session_id(NSString *sid) {
 - (instancetype)initWithEnabledKey:(NSString *)enabledKey
                          volumeKey:(NSString *)volumeKey
                        muteHostKey:(NSString *)muteHostKey
+                      clipboardKey:(NSString *)clipboardKey
                            baseURL:(NSURL *)baseURL {
     self = [super init];
     if (self) {
         _enabledKey = [enabledKey copy];
         _volumeKey = [volumeKey copy];
         _muteHostKey = [muteHostKey copy];
+        _clipboardKey = [clipboardKey copy];
         _baseURL = baseURL;
     }
     return self;
@@ -2371,6 +2375,10 @@ static BOOL tr_viewer_is_valid_session_id(NSString *sid) {
     id muteHostObj = dict[@"muteHost"];
     if ([muteHostObj isKindOfClass:[NSNumber class]]) {
         [defaults setBool:[(NSNumber *)muteHostObj boolValue] forKey:_muteHostKey];
+    }
+    id clipboardObj = dict[@"clipboard"];
+    if ([clipboardObj isKindOfClass:[NSNumber class]]) {
+        [defaults setBool:[(NSNumber *)clipboardObj boolValue] forKey:_clipboardKey];
     }
 }
 @end
@@ -2502,6 +2510,20 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
     return sanitized.length > 0 ? sanitized : @"TailRemote";
 }
 
+static NSString *tr_viewer_json_string_literal(NSString *s) {
+    NSArray *arr = @[s ?: @""];
+    NSError *err = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:arr options:0 error:&err];
+    if (!data || err) return @"\"\"";
+    NSString *json = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!json || json.length < 2) return @"\"\"";
+    if (![json hasPrefix:@"["] || ![json hasSuffix:@"]"]) return @"\"\"";
+    NSString *inner = [json substringWithRange:NSMakeRange(1, json.length - 2)];
+    inner = [inner stringByReplacingOccurrencesOfString:@"\u2028" withString:@"\\u2028"];
+    inner = [inner stringByReplacingOccurrencesOfString:@"\u2029" withString:@"\\u2029"];
+    return inner;
+}
+
 @interface TrSessionHandler : NSObject <WKScriptMessageHandler>
 @property(nonatomic, weak) id delegate;
 @property(nonatomic, strong, readonly) NSURL *baseURL;
@@ -2523,10 +2545,13 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
 @property(nonatomic, assign) NSInteger lastSliderSent;
 @property(nonatomic, strong) id<NSObject> activityToken;
 @property(nonatomic, strong) id<NSObject> inputSourceObserver;
+@property(nonatomic, assign) NSInteger lastPasteboardChangeCount;
+@property(nonatomic, strong) NSTimer *clipboardTimer;
 @property(nonatomic, copy) NSString *activeSessionId;
 @property(nonatomic, strong) NSURL *baseURL;
 @property(nonatomic, assign) BOOL cleanedUp;
 - (void)cleanupViewerState;
+- (void)pollLocalPasteboard;
 - (void)quitViewer:(id)sender;
 - (void)toggleControls:(id)sender;
 - (void)toggleMute:(id)sender;
@@ -2698,6 +2723,10 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     if (sid && sid.length > 0) {
         tr_viewer_delete_session_sync(self.baseURL, sid);
     }
+    if (self.clipboardTimer) {
+        [self.clipboardTimer invalidate];
+        self.clipboardTimer = nil;
+    }
     if (self.inputSourceObserver) {
         [[NSNotificationCenter defaultCenter] removeObserver:self.inputSourceObserver];
         self.inputSourceObserver = nil;
@@ -2710,6 +2739,7 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     if (webView) {
         webView.navigationDelegate = nil;
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeAudio"];
+        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeClipboard"];
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeDiag"];
         [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeSession"];
     }
@@ -2725,6 +2755,31 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
                                             data2:0];
     if (wakeup) {
         [NSApp postEvent:wakeup atStart:YES];
+    }
+}
+
+- (void)pollLocalPasteboard {
+    if (self.cleanedUp) return;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSInteger cc = [pb changeCount];
+    if (cc == self.lastPasteboardChangeCount) return;
+    self.lastPasteboardChangeCount = cc;
+    NSString *str = [pb stringForType:NSPasteboardTypeString];
+    if (!str || str.length == 0) return;
+    NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8 || utf8.length > 65536) return;
+    WKWebView *wv = self.webView;
+    if (!wv) return;
+    NSString *js = [NSString stringWithFormat:
+        @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._dispatchLocalChange(%@);",
+        tr_viewer_json_string_literal(str)];
+    [wv evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)windowDidBecomeKey:(NSNotification *)notification {
+    (void)notification;
+    if (self.clipboardTimer != nil) {
+        [self pollLocalPasteboard];
     }
 }
 
@@ -2869,6 +2924,54 @@ static void tr_viewer_update_volume_ui(NSButton *muteBtn, NSTextField *volLbl, B
 }
 @end
 
+@interface TrClipboardHandler : NSObject <WKScriptMessageHandler>
+@property(nonatomic, weak) TrViewerDelegate *delegate;
+@property(nonatomic, strong, readonly) NSURL *baseURL;
+- (instancetype)initWithBaseURL:(NSURL *)baseURL;
+@end
+
+@implementation TrClipboardHandler
+- (instancetype)initWithBaseURL:(NSURL *)baseURL {
+    self = [super init];
+    if (self) {
+        _baseURL = baseURL;
+    }
+    return self;
+}
+
+- (void)userContentController:(WKUserContentController *)userContentController
+      didReceiveScriptMessage:(WKScriptMessage *)message {
+    (void)userContentController;
+    if (!tr_viewer_is_allowed_main_frame_message(message, _baseURL)) return;
+    if (![message.body isKindOfClass:[NSDictionary class]]) return;
+    NSDictionary *dict = (NSDictionary *)message.body;
+    id action = dict[@"action"];
+    if (![action isKindOfClass:[NSString class]] || ![(NSString *)action isEqualToString:@"write"]) {
+        return;
+    }
+    id rawText = dict[@"text"];
+    if (![rawText isKindOfClass:[NSString class]]) return;
+    NSString *text = (NSString *)rawText;
+    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8 || utf8.length > 65536) return;
+
+    __weak TrViewerDelegate *weakDel = self.delegate;
+    void (^applyWrite)(void) = ^{
+        TrViewerDelegate *del = weakDel;
+        if (!del || del.cleanedUp || !del.clipboardTimer) return;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:text forType:NSPasteboardTypeString];
+        del.lastPasteboardChangeCount = [pb changeCount];
+    };
+    if ([NSThread isMainThread]) {
+        applyWrite();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), applyWrite);
+    }
+}
+@end
+
 static NSMenu *tr_viewer_build_menu(NSString *appTitle, TrViewerDelegate *delegate) {
     NSMenu *mainMenu = [[NSMenu alloc] init];
 
@@ -2947,6 +3050,7 @@ int32_t tr_mac_open_viewer_ex(
         NSString *enabledKey = [NSString stringWithFormat:@"picoframe.audio.enabled.%@", safeTitle];
         NSString *volumeKey = [NSString stringWithFormat:@"picoframe.audio.volume.%@", safeTitle];
         NSString *muteHostKey = [NSString stringWithFormat:@"picoframe.audio.muteHost.%@", safeTitle];
+        NSString *clipboardKey = [NSString stringWithFormat:@"picoframe.audio.clipboard.%@", safeTitle];
 
         NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
         BOOL initialAudio = YES;
@@ -2967,6 +3071,11 @@ int32_t tr_mac_open_viewer_ex(
         if ([muteHostObj isKindOfClass:[NSNumber class]]) {
             initialMuteHost = [(NSNumber *)muteHostObj boolValue];
         }
+        BOOL initialClipboard = YES;
+        id clipboardObj = [defaults objectForKey:clipboardKey];
+        if ([clipboardObj isKindOfClass:[NSNumber class]]) {
+            initialClipboard = [(NSNumber *)clipboardObj boolValue];
+        }
 
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:isHeadless
@@ -2981,8 +3090,12 @@ int32_t tr_mac_open_viewer_ex(
             [[TrAudioPrefsHandler alloc] initWithEnabledKey:enabledKey
                                                   volumeKey:volumeKey
                                                 muteHostKey:muteHostKey
+                                               clipboardKey:clipboardKey
                                                     baseURL:url];
         [cfg.userContentController addScriptMessageHandler:audioHandler name:@"picoframeAudio"];
+
+        TrClipboardHandler *clipboardHandler = [[TrClipboardHandler alloc] initWithBaseURL:url];
+        [cfg.userContentController addScriptMessageHandler:clipboardHandler name:@"picoframeClipboard"];
 
         TrViewerDiagHandler *diagHandler = [[TrViewerDiagHandler alloc] initWithBaseURL:url];
         [cfg.userContentController addScriptMessageHandler:diagHandler name:@"picoframeDiag"];
@@ -2992,13 +3105,14 @@ int32_t tr_mac_open_viewer_ex(
 
         NSString *audioScriptSrc = [NSString stringWithFormat:
             @"window.__picoframeNativeAudio = {\n"
-            @"  initial: { audio: %@, volume: %ld, muteHost: %@ },\n"
-            @"  save: function(audio, volume, muteHost) {\n"
+            @"  initial: { audio: %@, volume: %ld, muteHost: %@, clipboard: %@ },\n"
+            @"  save: function(audio, volume, muteHost, clipboard) {\n"
             @"    try {\n"
             @"      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeAudio) {\n"
             @"        var payload = {\n"
             @"          audio: !!audio,\n"
-            @"          volume: Math.max(0, Math.min(150, Math.round(Number(volume))))\n"
+            @"          volume: Math.max(0, Math.min(150, Math.round(Number(volume)))),\n"
+            @"          clipboard: (clipboard === undefined ? true : !!clipboard)\n"
             @"        };\n"
             @"        if (muteHost !== undefined) { payload.muteHost = !!muteHost; }\n"
             @"        window.webkit.messageHandlers.picoframeAudio.postMessage(payload);\n"
@@ -3034,12 +3148,53 @@ int32_t tr_mac_open_viewer_ex(
             @"};",
             initialAudio ? @"true" : @"false",
             (long)initialVolume,
-            initialMuteHost ? @"true" : @"false"];
+            initialMuteHost ? @"true" : @"false",
+            initialClipboard ? @"true" : @"false"];
         WKUserScript *audioScript =
             [[WKUserScript alloc] initWithSource:audioScriptSrc
                                    injectionTime:WKUserScriptInjectionTimeAtDocumentStart
                                 forMainFrameOnly:YES];
         [cfg.userContentController addUserScript:audioScript];
+
+        NSString *initialClipText = @"";
+        if (!isHeadless) {
+            NSString *pbStr = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+            if (pbStr && pbStr.length > 0) {
+                NSData *pbUtf8 = [pbStr dataUsingEncoding:NSUTF8StringEncoding];
+                if (pbUtf8 && pbUtf8.length <= 65536) {
+                    initialClipText = pbStr;
+                }
+            }
+        }
+        NSString *clipScriptSrc = [NSString stringWithFormat:
+            @"window.__picoframeNativeClipboard = {\n"
+            @"  available: %@,\n"
+            @"  lastText: %@,\n"
+            @"  onLocalChange: null,\n"
+            @"  readText: function() { return typeof this.lastText === 'string' ? this.lastText : ''; },\n"
+            @"  writeText: function(text) {\n"
+            @"    var s = String(text || '');\n"
+            @"    this.lastText = s;\n"
+            @"    try {\n"
+            @"      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeClipboard;\n"
+            @"      if (!h) return false;\n"
+            @"      h.postMessage({ action: 'write', text: s });\n"
+            @"      return true;\n"
+            @"    } catch (_) { return false; }\n"
+            @"  },\n"
+            @"  _dispatchLocalChange: function(text) {\n"
+            @"    var s = String(text || '');\n"
+            @"    this.lastText = s;\n"
+            @"    try { if (typeof this.onLocalChange === 'function') this.onLocalChange(s); } catch (_) {}\n"
+            @"  }\n"
+            @"};",
+            isHeadless ? @"false" : @"true",
+            tr_viewer_json_string_literal(initialClipText)];
+        WKUserScript *clipScript =
+            [[WKUserScript alloc] initWithSource:clipScriptSrc
+                                   injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                forMainFrameOnly:YES];
+        [cfg.userContentController addUserScript:clipScript];
 
         NSString *diagScriptSrc =
             @"(function(){\n"
@@ -3209,6 +3364,7 @@ int32_t tr_mac_open_viewer_ex(
         delegate.window = win;
         delegate.baseURL = url;
         sessionHandler.delegate = delegate;
+        clipboardHandler.delegate = delegate;
         delegate.activityToken = [[NSProcessInfo processInfo]
             beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
                               reason:@"PicoFrame live remote desktop viewer"];
@@ -3321,6 +3477,12 @@ int32_t tr_mac_open_viewer_ex(
         delegate.webView = webView;
         __weak TrViewerDelegate *weakDelegate = delegate;
         if (!isHeadless) {
+            delegate.lastPasteboardChangeCount = [[NSPasteboard generalPasteboard] changeCount];
+            delegate.clipboardTimer = [NSTimer scheduledTimerWithTimeInterval:0.25
+                                                                       target:delegate
+                                                                     selector:@selector(pollLocalPasteboard)
+                                                                     userInfo:nil
+                                                                      repeats:YES];
             delegate.inputSourceObserver = [[NSNotificationCenter defaultCenter]
                 addObserverForName:NSTextInputContextKeyboardSelectionDidChangeNotification
                             object:nil

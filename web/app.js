@@ -44,6 +44,7 @@ const DEFAULTS = {
   dataSaver: false,
   audio: true,
   muteHostAudio: false,
+  sharedClipboard: true,
   volume: 100,
   lastVolume: 100,
   codec: 'auto',
@@ -155,12 +156,14 @@ function startViewer() {
       ? normalizeVolume(prefs.volume, DEFAULTS.volume)
       : normalizeVolume(prefs.lastVolume ?? prefs.volume, DEFAULTS.volume);
     const muteHost = Boolean(prefs.muteHostAudio);
+    const sharedClip = Boolean(prefs.sharedClipboard);
     if (window.__picoframeNativeAudio?.initial && typeof window.__picoframeNativeAudio.initial === 'object') {
       window.__picoframeNativeAudio.initial.audio = Boolean(prefs.audio);
       window.__picoframeNativeAudio.initial.volume = persistVol;
       window.__picoframeNativeAudio.initial.muteHost = muteHost;
+      window.__picoframeNativeAudio.initial.clipboard = sharedClip;
     }
-    window.__picoframeNativeAudio?.save?.(Boolean(prefs.audio), persistVol, muteHost);
+    window.__picoframeNativeAudio?.save?.(Boolean(prefs.audio), persistVol, muteHost, sharedClip);
     syncNativeQuickState();
   }
   const setLabel = (id, text) => {
@@ -788,15 +791,18 @@ function startViewer() {
       if (parsed && typeof parsed === 'object') saved = parsed;
     } catch {}
     prefs = Object.fromEntries(Object.entries(DEFAULTS).map(([key, value]) => [key, saved[key] ?? value]));
+    prefs.sharedClipboard = saved.sharedClipboard !== undefined ? Boolean(saved.sharedClipboard) : true;
     const nativeAudio = !nativeAudioBootstrapApplied ? window.__picoframeNativeAudio?.initial : null;
     if (nativeAudio && typeof nativeAudio === 'object') {
       if (typeof nativeAudio.audio === 'boolean') prefs.audio = nativeAudio.audio;
       if (nativeAudio.volume !== undefined) prefs.volume = nativeAudio.volume;
       if (typeof nativeAudio.muteHost === 'boolean') prefs.muteHostAudio = nativeAudio.muteHost;
+      if (typeof nativeAudio.clipboard === 'boolean') prefs.sharedClipboard = nativeAudio.clipboard;
     }
     nativeAudioBootstrapApplied = true;
     prefs.audio = Boolean(prefs.audio);
     prefs.muteHostAudio = Boolean(prefs.muteHostAudio);
+    prefs.sharedClipboard = Boolean(prefs.sharedClipboard);
     prefs.volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
     prefs.lastVolume = normalizeVolume(saved.lastVolume ?? (prefs.volume > 0 ? prefs.volume : 50), 50);
     if (prefs.lastVolume <= 0) prefs.lastVolume = 50;
@@ -838,6 +844,7 @@ function startViewer() {
     refreshTouchMode();
     syncAudioOutput();
     refreshSound();
+    transfer?.setClipboardEnabled?.(prefs.sharedClipboard);
     overlay.resetWeakNetworkDetector();
     overlay.refreshHud();
     if (
@@ -881,6 +888,14 @@ function startViewer() {
             muteHostAudio: nextMuteHost,
           }).then(() => {
             if (getCurrent() === prevSession) prevSession.muteHostAudio = nextMuteHost;
+          }).catch(() => {});
+        }
+        if (Boolean(prevSession.clipboardSync) !== Boolean(prefs.sharedClipboard)) {
+          const nextClip = Boolean(prefs.sharedClipboard);
+          api('/api/sessions/' + encodeURIComponent(prevSession.id) + '/stream', 'POST', {
+            clipboardSync: nextClip,
+          }).then(() => {
+            if (getCurrent() === prevSession) prevSession.clipboardSync = nextClip;
           }).catch(() => {});
         }
         prevSession.sendRaw?.('request-keyframe');
@@ -1047,6 +1062,7 @@ function startViewer() {
     getDisplay,
     getHostName: () => host?.name || 'host',
     restoreStageFocus,
+    isClipboardEnabled: () => Boolean(prefs?.sharedClipboard ?? DEFAULTS.sharedClipboard),
   });
   input = installInput({
     zoom,
@@ -1098,6 +1114,7 @@ function startViewer() {
     showToast: (msg, ms) => transfer.showToast(msg, ms),
     restoreStageFocus,
     onPanelChange: (kind) => syncNativeQuickState(kind),
+    onClipboardToggle: (enabled) => transfer?.setClipboardEnabled?.(enabled),
   });
   displaySwitcher = installDisplaySwitcher({
     toolbar,

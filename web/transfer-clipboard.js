@@ -38,7 +38,9 @@ export function installClipboard({
   hideTransferToast,
   showClipboardSurface,
   restoreStageFocus,
+  isClipboardEnabled,
 }) {
+  const isEnabled = () => (typeof isClipboardEnabled === 'function' ? Boolean(isClipboardEnabled()) : true);
   let lastLocalSig = null;
   let remoteOwnsClipboard = false;
   let leftSinceRemoteOwnership = false;
@@ -200,6 +202,18 @@ export function installClipboard({
     resetClipboardState(null);
   }
 
+  function setClipboardEnabled(enabled) {
+    if (!enabled) {
+      cancelPendingClipboardWrite();
+      clearActiveClipboardToast();
+      abortClipboardGet();
+      pendingRemoteAfterPost = false;
+      pendingRemoteAfterPostSessionKey = null;
+      remoteOwnsClipboard = false;
+      leftSinceRemoteOwnership = false;
+    }
+  }
+
   window.addEventListener('blur', () => {
     pasteHintShown = false;
     if (remoteOwnsClipboard) leftSinceRemoteOwnership = true;
@@ -226,6 +240,14 @@ export function installClipboard({
   }
 
   async function readLocalClipboard() {
+    if (typeof window !== 'undefined' && window.__picoframeNativeClipboard?.available) {
+      try {
+        const text = window.__picoframeNativeClipboard.readText();
+        return text ? { kind: 'text', text, sig: textSig(text) } : { kind: 'empty', sig: '' };
+      } catch {
+        return { kind: 'empty', sig: '' };
+      }
+    }
     if (!navigator.clipboard) return null;
     try {
       if (navigator.clipboard.read) {
@@ -331,6 +353,7 @@ export function installClipboard({
   }
 
   async function syncClipboardBeforePaste(pastedPayload, { force = false, signal, keepAlive } = {}) {
+    if (!isEnabled()) return true;
     const sessKey = activeSessionKey();
     if (!sessKey || signal?.aborted) return false;
     if (typeof pastedPayload?.then === 'function') {
@@ -517,6 +540,7 @@ export function installClipboard({
   }
 
   async function applyRemoteClipboardText(text, version, sessKey, fromUserGesture = false) {
+    if (!isEnabled()) return;
     const cur = activeSessionKey();
     if (!cur || (sessKey && cur !== sessKey)) return;
     if (version !== remoteClipboardVersion || typeof text !== 'string') return;
@@ -528,6 +552,14 @@ export function installClipboard({
       leftSinceRemoteOwnership = false;
       lastLocalSig = sig;
     };
+    if (typeof window !== 'undefined' && window.__picoframeNativeClipboard?.available) {
+      window.__picoframeNativeClipboard.writeText(text);
+      if (activeSessionKey() === cur && version === remoteClipboardVersion) {
+        markCopied();
+        clearActiveClipboardToast(false);
+      }
+      return;
+    }
     const openCopySurface = () => {
       if (!showClipboardSurface || !text) return;
       clipboardToastActive = true;
@@ -653,6 +685,7 @@ export function installClipboard({
   }
 
   async function handleRemoteMessage(msg) {
+    if (!isEnabled()) return;
     const sessKey = activeSessionKey();
     if (!sessKey) return;
     if (msg.type === 'clipboard-rich') {
@@ -712,9 +745,19 @@ export function installClipboard({
   }
 
   function noteRemoteClipboardAction() {
+    if (!isEnabled()) return;
     if (!activeSessionKey()) return;
     claimRemoteOwnership();
   }
 
-  return { activeSessionKey, resetSession, commitDroppedFiles, syncClipboardBeforePaste, noteRemoteClipboardAction, handleRemoteMessage };
+  if (typeof window !== 'undefined' && window.__picoframeNativeClipboard?.available) {
+    window.__picoframeNativeClipboard.onLocalChange = (text) => {
+      if (!isEnabled() || !activeSessionKey() || typeof text !== 'string' || !text) return;
+      const sig = textSig(text);
+      if (sig === lastLocalSig) return;
+      void syncClipboardBeforePaste({ kind: 'text', text }, { force: true });
+    };
+  }
+
+  return { activeSessionKey, resetSession, commitDroppedFiles, syncClipboardBeforePaste, noteRemoteClipboardAction, handleRemoteMessage, setClipboardEnabled };
 }

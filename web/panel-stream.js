@@ -73,6 +73,7 @@ export function renderStreamPanel({
   getLatestRtcStats,
   closePanel,
   showToast,
+  onClipboardToggle,
 }) {
   const prefs = getPrefs();
   const host = getHost();
@@ -236,6 +237,27 @@ export function renderStreamPanel({
   });
   muteHostRow.append(el('span', 'Mute host'), muteHostCheck);
   toggleGrid.append(muteHostRow);
+
+  const clipRow = el('label', null, 'field engCheckField');
+  clipRow.title = 'Sync clipboard text automatically between this device and the remote Mac';
+  const clipCheck = document.createElement('input');
+  clipCheck.type = 'checkbox';
+  clipCheck.id = 'sharedClipboardToggle';
+  clipCheck.className = 'engCheckbox';
+  clipCheck.checked = prefs.sharedClipboard !== false;
+  clipCheck.addEventListener('change', () => {
+    const currentPrefs = getPrefs();
+    if (!currentPrefs) return;
+    const nextClip = Boolean(clipCheck.checked);
+    currentPrefs.sharedClipboard = nextClip;
+    save();
+    onClipboardToggle?.(nextClip);
+    updateLiveStream?.({ clipboardSync: nextClip }, (session) => {
+      session.clipboardSync = nextClip;
+    });
+  });
+  clipRow.append(el('span', 'Shared clipboard'), clipCheck);
+  toggleGrid.append(clipRow);
 
   if (canSwapCtrlCmd(host?.platform, touchViewer)) {
     segmentedField(
