@@ -239,11 +239,81 @@ export function installClipboard({
     return `image:${type}:${blob.size}:${hex}`;
   }
 
+  const MAX_CLIPBOARD_PNG_BYTES = 4 * 1024 * 1024;
+  function base64ToBytes(b64) {
+    const bin = atob(b64);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  function bytesToBase64(bytes) {
+    let bin = '';
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + chunk));
+    }
+    return btoa(bin);
+  }
+  function pngSig(bytes) {
+    let hex = '';
+    const headLen = Math.min(bytes.length, 16);
+    for (let i = 0; i < headLen; i++) hex += bytes[i].toString(16).padStart(2, '0');
+    hex += ':';
+    const tailStart = Math.max(0, bytes.length - 16);
+    for (let i = tailStart; i < bytes.length; i++) hex += bytes[i].toString(16).padStart(2, '0');
+    return `png:${bytes.length}:${hex}`;
+  }
+  async function postClipboardImage(pngBytes, { signal, timeoutMs = CLIPBOARD_POST_TIMEOUT_MS } = {}) {
+    const { controller, isTimedOut, cleanup } = linkAbort(signal, timeoutMs);
+    try {
+      const res = await fetch('/api/clipboard/image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'image/png' },
+        body: pngBytes,
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error(`Clipboard image HTTP ${res.status}`);
+      return true;
+    } catch (err) {
+      if (isTimedOut()) {
+        const te = new Error('Clipboard image upload timed out');
+        te.timedOut = true;
+        throw te;
+      }
+      throw err;
+    } finally {
+      cleanup();
+    }
+  }
+  async function pullRemoteClipboardImage(sessKey) {
+    if (!isEnabled() || activeSessionKey() !== sessKey) return;
+    if (typeof window === 'undefined' || !window.__picoframeNativeClipboard?.available) return;
+    try {
+      const res = await fetch('/api/clipboard/image', { method: 'GET', cache: 'no-store' });
+      if (res.status !== 200 || activeSessionKey() !== sessKey || !isEnabled()) return;
+      const buf = await res.arrayBuffer();
+      if (!buf || buf.byteLength < 8 || buf.byteLength > MAX_CLIPBOARD_PNG_BYTES) return;
+      const bytes = new Uint8Array(buf);
+      const sig = pngSig(bytes);
+      if (sig === lastLocalSig || consumeExpectedEcho(sig, sessKey)) return;
+      lastLocalSig = sig;
+      window.__picoframeNativeClipboard.writeImage(bytesToBase64(bytes));
+    } catch {}
+  }
+
   async function readLocalClipboard() {
     if (typeof window !== 'undefined' && window.__picoframeNativeClipboard?.available) {
       try {
         const text = window.__picoframeNativeClipboard.readText();
-        return text ? { kind: 'text', text, sig: textSig(text) } : { kind: 'empty', sig: '' };
+        if (text) return { kind: 'text', text, sig: textSig(text) };
+        const imgB64 = window.__picoframeNativeClipboard.readImageBase64?.();
+        if (imgB64) {
+          const pngBytes = base64ToBytes(imgB64);
+          if (pngBytes.length >= 8 && pngBytes.length <= MAX_CLIPBOARD_PNG_BYTES) {
+            return { kind: 'image', pngBytes, sig: pngSig(pngBytes) };
+          }
+        }
+        return { kind: 'empty', sig: '' };
       } catch {
         return { kind: 'empty', sig: '' };
       }
@@ -371,7 +441,10 @@ export function installClipboard({
     cancelPendingClipboardWrite();
     let local;
     if (pastedPayload !== undefined) {
-      if (pastedPayload?.kind === 'files' && pastedPayload.files?.length > 0) {
+      if (pastedPayload?.kind === 'image' && pastedPayload.pngBytes?.length >= 8) {
+        const sig = pastedPayload.sig || pngSig(pastedPayload.pngBytes);
+        local = { kind: 'image', pngBytes: pastedPayload.pngBytes, sig };
+      } else if (pastedPayload?.kind === 'files' && pastedPayload.files?.length > 0) {
         const { files } = pastedPayload;
         const sig =
           files.length === 1 && files[0].type?.startsWith('image/')
@@ -457,7 +530,18 @@ export function installClipboard({
       clipboardPostSessionKey = sessKey;
       clipboardPostInFlight++;
       try {
-        if (local.kind === 'files') {
+        if (local.kind === 'image' && local.pngBytes) {
+          await postClipboardImage(local.pngBytes, { signal: postCtrl.signal, timeoutMs: CLIPBOARD_POST_TIMEOUT_MS });
+        } else if (
+          local.kind === 'files' &&
+          local.files?.length === 1 &&
+          local.files[0].type === 'image/png' &&
+          local.files[0].size >= 8 &&
+          local.files[0].size <= MAX_CLIPBOARD_PNG_BYTES
+        ) {
+          const pngBytes = new Uint8Array(await local.files[0].arrayBuffer());
+          await postClipboardImage(pngBytes, { signal: postCtrl.signal, timeoutMs: CLIPBOARD_POST_TIMEOUT_MS });
+        } else if (local.kind === 'files') {
           await uploadPastedFiles(local.files, { signal: postCtrl.signal, timeoutMs: PASTE_UPLOAD_STALL_TIMEOUT_MS, keepAlive });
         } else if (local.kind === 'html') {
           await fetchClipboardJson('POST', { html: local.html, text: local.text }, { signal: postCtrl.signal, timeoutMs: CLIPBOARD_POST_TIMEOUT_MS });
@@ -690,6 +774,7 @@ export function installClipboard({
     if (!sessKey) return;
     if (msg.type === 'clipboard-rich') {
       claimRemoteOwnership({ clearEchoes: true });
+      void pullRemoteClipboardImage(sessKey);
       return;
     }
     if (msg.type === 'clipboard-text') {
@@ -756,6 +841,16 @@ export function installClipboard({
       const sig = textSig(text);
       if (sig === lastLocalSig) return;
       void syncClipboardBeforePaste({ kind: 'text', text }, { force: true });
+    };
+    window.__picoframeNativeClipboard.onLocalImage = (b64) => {
+      if (!isEnabled() || !activeSessionKey() || typeof b64 !== 'string' || !b64) return;
+      try {
+        const pngBytes = base64ToBytes(b64);
+        if (pngBytes.length < 8 || pngBytes.length > MAX_CLIPBOARD_PNG_BYTES) return;
+        const sig = pngSig(pngBytes);
+        if (sig === lastLocalSig) return;
+        void syncClipboardBeforePaste({ kind: 'image', pngBytes, sig }, { force: true });
+      } catch {}
     };
   }
 

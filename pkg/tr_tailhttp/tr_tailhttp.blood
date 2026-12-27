@@ -395,6 +395,11 @@ pub fn is_json_content_type(ct_hdr: str) -> bool {
     eq_ignore_case(base, "application/json")
 }
 
+pub fn is_png_content_type(ct_hdr: str) -> bool {
+    let base: str = media_type_base(ct_hdr)
+    eq_ignore_case(base, "image/png")
+}
+
 pub fn is_valid_header_name(name: str) -> bool {
     if name.len() == 0 {
         return false

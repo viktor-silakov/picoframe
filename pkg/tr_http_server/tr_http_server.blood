@@ -422,6 +422,10 @@ priv fn effective_max_body_bytes(method: str, path: str, max_body_bytes: u64) ->
     if method == "POST" && path == "/api/files/upload" {
         return max_body_bytes
     }
+    if method == "POST" && (path == "/api/clipboard" || path == "/api/clipboard/image") {
+        let clip_cap: u64 = 4194304u64
+        return if max_body_bytes < clip_cap { max_body_bytes } else { clip_cap }
+    }
     if max_body_bytes < DEFAULT_NON_UPLOAD_MAX_BODY_BYTES {
         max_body_bytes
     } else {

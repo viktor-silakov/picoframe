@@ -14,6 +14,11 @@ pub extern service MacSys {
         @ptr mut hz_out: [u32],
         @ptr mut primary_out: [u32],
     ) -> i32 = "tr_mac_display_info";
+    fn display_origin(
+        display_id: u32,
+        @ptr mut x_out: [f64],
+        @ptr mut y_out: [f64],
+    ) -> i32 = "tr_mac_display_origin";
 
     fn virtual_display_create(
         width: u32,
@@ -34,12 +39,16 @@ pub extern service MacSys {
     fn has_screen_recording() -> i32 = "tr_mac_has_screen_recording";
     fn has_accessibility() -> i32 = "tr_mac_has_accessibility";
 
+    fn clipboard_change_count() -> i64 = "tr_mac_clipboard_change_count";
     fn clipboard_get(@ptr mut buf: [u8], cap: std.ffi.CSize) -> i32 = "tr_mac_clipboard_get";
     fn clipboard_set(@ptr buf: [u8], len: std.ffi.CSize) -> i32 = "tr_mac_clipboard_set";
+    fn clipboard_get_png(@ptr mut buf: [u8], cap: std.ffi.CSize) -> i32 = "tr_mac_clipboard_get_png";
+    fn clipboard_set_png(@ptr buf: [u8], len: std.ffi.CSize) -> i32 = "tr_mac_clipboard_set_png";
 
     fn mouse_move(x: f64, y: f64) = "tr_mac_mouse_move";
     fn mouse_button(x: f64, y: f64, button: i32, down: i32) = "tr_mac_mouse_button";
     fn mouse_wheel(dx: i32, dy: i32) = "tr_mac_mouse_wheel";
+    fn mouse_wheel_flags(dx: i32, dy: i32, flags: u64) = "tr_mac_mouse_wheel_flags";
     fn key_event(keycode: u16, down: i32, flags: u64) = "tr_mac_key_event";
     fn text_input(@ptr utf8: [u8], len: std.ffi.CSize) = "tr_mac_text_input";
     fn magnify(x: f64, y: f64, delta: f64) = "tr_mac_magnify";
@@ -163,7 +172,8 @@ pub struct MacPolledAudioMeta {
     pub pts_us: i64
 }
 
-const CLIPBOARD_BUF_CAP: u64 = 65536
+const CLIPBOARD_BUF_CAP: u64 = 2097152
+const CLIPBOARD_PNG_BUF_CAP: u64 = 4194304
 const AUDIO_PACKET_BUF_CAP: u64 = 4096
 const CURSOR_SHAPE_BUF_CAP: u64 = 64
 const VIDEO_FRAME_INIT_CAP: u64 = 262144
@@ -262,6 +272,20 @@ pub fn has_accessibility() -> bool needs { MacSys } {
     MacSys.has_accessibility() != 0
 }
 
+pub fn display_origin(display_id: u32) -> (f64, f64) needs { MacSys } fails { MacError } {
+    let x_buf: [f64; 1] = [0.0]
+    let y_buf: [f64; 1] = [0.0]
+    let rc = MacSys.display_origin(display_id, mut x_buf, mut y_buf)
+    if rc != 0 {
+        fail MacError.DisplayQueryFailed
+    }
+    (x_buf[0], y_buf[0])
+}
+
+pub fn clipboard_change_count() -> i64 needs { MacSys } {
+    MacSys.clipboard_change_count()
+}
+
 pub fn clipboard_get() -> str needs { MacSys } fails { MacError } {
     let buf = Vec.zeroed_u8(CLIPBOARD_BUF_CAP)
     let n = MacSys.clipboard_get(mut buf, std.ffi.CSize.from_u64(CLIPBOARD_BUF_CAP))
@@ -279,6 +303,29 @@ pub fn clipboard_set(text: str) needs { MacSys } fails { MacError } {
     }
 }
 
+pub fn clipboard_get_png() -> Vec<u8> needs { MacSys } fails { MacError } {
+    let buf = Vec.zeroed_u8(CLIPBOARD_PNG_BUF_CAP)
+    let n = MacSys.clipboard_get_png(mut buf, std.ffi.CSize.from_u64(CLIPBOARD_PNG_BUF_CAP))
+    if n < 0 {
+        fail MacError.ClipboardFailed
+    }
+    let out: Vec<u8> = Vec.with_capacity(n.to_u64())
+    let i: u64 = 0u64
+    let n_u64: u64 = n.to_u64()
+    while i < n_u64 {
+        out.push(buf[i])
+        i = i + 1u64
+    }
+    out
+}
+
+pub fn clipboard_set_png(png: [u8]) needs { MacSys } fails { MacError } {
+    let rc = MacSys.clipboard_set_png(png, std.ffi.CSize.from_u64(png.len()))
+    if rc < 0 {
+        fail MacError.ClipboardFailed
+    }
+}
+
 pub fn mouse_move(x: f64, y: f64) needs { MacSys } {
     MacSys.mouse_move(x, y)
 }
@@ -289,6 +336,10 @@ pub fn mouse_button(x: f64, y: f64, button: i32, down: bool) needs { MacSys } {
 
 pub fn mouse_wheel(dx: i32, dy: i32) needs { MacSys } {
     MacSys.mouse_wheel(dx, dy)
+}
+
+pub fn mouse_wheel_flags(dx: i32, dy: i32, flags: u64) needs { MacSys } {
+    MacSys.mouse_wheel_flags(dx, dy, flags)
 }
 
 pub fn key_event(keycode: u16, down: bool, flags: u64) needs { MacSys } {

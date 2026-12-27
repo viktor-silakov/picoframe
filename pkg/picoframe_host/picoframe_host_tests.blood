@@ -2110,3 +2110,46 @@ test "is_request_keyframe_payload recognizes exact DataChannel keyframe request"
     let bin: [u8; 5] = [0x01u8, 0x00u8, 0x00u8, 0x00u8, 0x00u8]
     assert !is_request_keyframe_payload(bin)
 }
+
+test "POST /api/clipboard/image precheck accepts image/png and rejects invalid payloads" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_clip_img")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let png_req = t_make_req_with_headers(
+            "POST",
+            "/api/clipboard/image",
+            "",
+            "Origin: http://localhost\r\nContent-Type: image/png\r\n",
+        )
+        assert host_precheck_request(state, png_req, false) is .None
+
+        // Invalid non-PNG payload returns 400 without mutating system clipboard
+        let bad_resp = host_handle_request(mut state, png_req, std.bytes.of_str("not-a-png").view_of(), false)
+        assert bad_resp.status == 400i64
+
+        // CORS-safelisted text/plain is still rejected with 415
+        let txt_req = t_make_req_with_headers(
+            "POST",
+            "/api/clipboard/image",
+            "",
+            "Origin: http://localhost\r\nContent-Type: text/plain\r\n",
+        )
+        match host_precheck_request(state, txt_req, false) {
+            .Some(resp) => assert resp.status == 415i64,
+            .None => assert false,
+        }
+    }
+}

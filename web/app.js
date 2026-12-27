@@ -707,6 +707,9 @@ function startViewer() {
       onWindowBecomeKey: () => {
         session?.onWindowFocus?.(false);
       },
+      onWindowResignKey: () => {
+        input?.releaseAll?.();
+      },
       onWindowVisible: (wasOccluded) => {
         session?.onWindowFocus?.(Boolean(wasOccluded));
       },

@@ -54,6 +54,8 @@ pub linear struct ActiveSession {
     pub rtc: RtcSession,
     pub capture_handle: i64,
     pub display_id: u32,
+    pub disp_x: f64,
+    pub disp_y: f64,
     pub disp_w: f64,
     pub disp_h: f64,
     pub fps: u32,
@@ -95,6 +97,7 @@ pub linear struct HostState {
     pub cached_peers_json: str,
     pub cached_peers_ns: u64,
     pub last_clipboard: str,
+    pub last_clipboard_cc: i64,
     pub tick_count: u64,
     pub last_active_ns: u64,
     pub next_sr_ns: u64,
@@ -428,6 +431,7 @@ pub fn host_state_new(
         cached_peers_json: "[]",
         cached_peers_ns: 0u64,
         last_clipboard: "",
+        last_clipboard_cc: -1i64,
         tick_count: 0u64,
         last_active_ns: now_ns,
         next_sr_ns: now_ns + RTCP_SR_INTERVAL_NS,
@@ -987,6 +991,10 @@ priv fn round_f64_to_i32(v: f64) -> i32 {
 }
 
 pub fn dispatch_binary_input(frame: [u8], disp_w: f64, disp_h: f64) -> bool needs { tr_macos.MacSys } {
+    dispatch_binary_input_at(frame, 0.0, 0.0, disp_w, disp_h)
+}
+
+pub fn dispatch_binary_input_at(frame: [u8], disp_x: f64, disp_y: f64, disp_w: f64, disp_h: f64) -> bool needs { tr_macos.MacSys } {
     if frame.len() == 0u64 {
         return false
     }
@@ -998,8 +1006,8 @@ pub fn dispatch_binary_input(frame: [u8], disp_w: f64, disp_h: f64) -> bool need
         let x_raw: u16 = read_u16_le(frame, 2u64)
         let y_raw: u16 = read_u16_le(frame, 4u64)
         let _seq: u32 = read_u32_le(frame, 6u64)
-        let px: f64 = scale_coord(x_raw, disp_w)
-        let py: f64 = scale_coord(y_raw, disp_h)
+        let px: f64 = disp_x + scale_coord(x_raw, disp_w)
+        let py: f64 = disp_y + scale_coord(y_raw, disp_h)
         tr_macos.mouse_move(px, py)
         return true
     }
@@ -1023,8 +1031,8 @@ pub fn dispatch_binary_input(frame: [u8], disp_w: f64, disp_h: f64) -> bool need
         let x_raw: u16 = read_u16_le(frame, 3u64)
         let y_raw: u16 = read_u16_le(frame, 5u64)
         let _seq: u32 = read_u32_le(frame, 7u64)
-        let px: f64 = scale_coord(x_raw, disp_w)
-        let py: f64 = scale_coord(y_raw, disp_h)
+        let px: f64 = disp_x + scale_coord(x_raw, disp_w)
+        let py: f64 = disp_y + scale_coord(y_raw, disp_h)
         tr_macos.mouse_button(px, py, cg_btn, down)
         return true
     }
@@ -1032,6 +1040,7 @@ pub fn dispatch_binary_input(frame: [u8], disp_w: f64, disp_h: f64) -> bool need
         if frame.len() != 15u64 {
             return false
         }
+        let mods: u8 = frame[1]
         let dx_bits: u32 = read_u32_le(frame, 7u64)
         let dy_bits: u32 = read_u32_le(frame, 11u64)
         let dx: f64 = match decode_f32_bits_finite(dx_bits) {
@@ -1047,7 +1056,7 @@ pub fn dispatch_binary_input(frame: [u8], disp_w: f64, disp_h: f64) -> bool need
         let scale: f64 = if is_pixel { 1.0 } else { 16.0 }
         let idx: i32 = round_f64_to_i32(-dx * scale)
         let idy: i32 = round_f64_to_i32(-dy * scale)
-        tr_macos.mouse_wheel(idx, idy)
+        tr_macos.mouse_wheel_flags(idx, idy, mod_bits_to_cg_flags(mods))
         return true
     }
     if tag == 0x05u8 || tag == 0x06u8 {
@@ -1108,11 +1117,11 @@ pub fn dispatch_binary_input(frame: [u8], disp_w: f64, disp_h: f64) -> bool need
             if disp_w <= 0.0 || disp_h <= 0.0 {
                 return false
             }
-            px = scale_coord(x_raw, disp_w)
-            py = scale_coord(y_raw, disp_h)
+            px = disp_x + scale_coord(x_raw, disp_w)
+            py = disp_y + scale_coord(y_raw, disp_h)
         } else if disp_w > 0.0 && disp_h > 0.0 {
-            px = disp_w * 0.5
-            py = disp_h * 0.5
+            px = disp_x + disp_w * 0.5
+            py = disp_y + disp_h * 0.5
         }
         tr_macos.magnify(px, py, amount)
         return true
@@ -1238,7 +1247,7 @@ priv fn tick_one_session(
         if is_request_keyframe_payload(pview) {
             sess.rtc.keyframe_requested = true
         } else {
-            let _ = dispatch_binary_input(pview, sess.disp_w, sess.disp_h)
+            let _ = dispatch_binary_input_at(pview, sess.disp_x, sess.disp_y, sess.disp_w, sess.disp_h)
         }
         pi = pi + 1u64
     }
@@ -1479,11 +1488,37 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
             ci = ci + 1u64
         }
         if any_clip_sync {
-            match (try tr_macos.clipboard_get()) {
-                .Ok(clip) => {
-                    if clip.len() > 0u64 && clip != state.last_clipboard {
-                        state.last_clipboard = clip.clone()
-                        let frame: Vec<u8> = build_clipboard_text_frame(clip)
+            let cc: i64 = tr_macos.clipboard_change_count()
+            if cc != state.last_clipboard_cc {
+                state.last_clipboard_cc = cc
+                let clip_str: str = match (try tr_macos.clipboard_get()) {
+                    .Ok(s) => s,
+                    .Err(_) => "",
+                }
+                let clip_frame_opt: Option<Vec<u8>> = if clip_str.len() > 0u64 {
+                    if clip_str != state.last_clipboard {
+                        state.last_clipboard = clip_str.clone()
+                        .Some(build_clipboard_text_frame(clip_str))
+                    } else {
+                        .None
+                    }
+                } else {
+                    match (try tr_macos.clipboard_get_png()) {
+                        .Ok(png) => {
+                            if png.len() >= 8u64 {
+                                state.last_clipboard = ""
+                                let rich = std.bytes.Bytes.with_capacity(1u64)
+                                rich.push_byte(0x15u8)
+                                .Some(std.bytes.Bytes.into_vec(move rich))
+                            } else {
+                                .None
+                            }
+                        }
+                        .Err(_) => .None,
+                    }
+                }
+                match clip_frame_opt {
+                    .Some(frame) => {
                         let broadcast_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
                         while state.sessions.len_linear() > 0u64 {
                             match (try Vec.pop_linear(mut state.sessions)) {
@@ -1499,8 +1534,8 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
                         let drained2: Vec<ActiveSession> = std.mem.replace(mut state.sessions, move broadcast_sessions)
                         Vec.drain_with(move drained2) { move s => close_active_session(move s) }
                     }
+                    .None => {}
                 }
-                .Err(_) => {}
             }
         }
     }
@@ -1859,6 +1894,8 @@ priv fn handle_offer_post(
     let req_disp: str = json_get_str(parsed, "displayID") ?? (json_get_str(parsed, "displayId") ?? "")
     let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
     let disp_id: u32 = 0u32
+    let disp_x: f64 = 0.0
+    let disp_y: f64 = 0.0
     let disp_w: f64 = 1920.0
     let disp_h: f64 = 1080.0
     match resolve_display_for_request(displays.view_of(), state.virtual_displays.view_of(), req_disp) {
@@ -1866,6 +1903,13 @@ priv fn handle_offer_post(
             disp_id = d.id
             disp_w = if d.width > 0u32 { d.width.to_f64() } else { 1920.0 }
             disp_h = if d.height > 0u32 { d.height.to_f64() } else { 1080.0 }
+            match (try tr_macos.display_origin(disp_id)) {
+                .Ok(pt) => {
+                    disp_x = pt.0
+                    disp_y = pt.1
+                }
+                .Err(_) => {}
+            }
         }
         .None => {
             if req_disp.len() > 0u64 && displays.len() > 0u64 {
@@ -1941,6 +1985,8 @@ priv fn handle_offer_post(
         rtc: move rtc,
         capture_handle: cap_handle,
         display_id: disp_id,
+        disp_x: disp_x,
+        disp_y: disp_y,
         disp_w: disp_w,
         disp_h: disp_h,
         fps: fps,
@@ -2892,13 +2938,24 @@ pub fn host_precheck_request(
                     return .Some(json_error(415i64, "Unsupported Content-Type.", "UNSUPPORTED_MEDIA_TYPE", false))
                 }
                 if has_origin {
-                    let ct_is_json: bool = match ct_opt {
-                        .Some(ct) => is_json_content_type(ct),
+                    let ct_ok: bool = match ct_opt {
+                        .Some(ct) => {
+                            if req.path == "/api/clipboard/image" {
+                                is_png_content_type(ct)
+                            } else {
+                                is_json_content_type(ct)
+                            }
+                        }
                         .None => false,
                     }
                     let has_local_hdr: bool = header(req, "x-tailremote-local") is .Some(_)
-                    if !ct_is_json && !has_local_hdr {
-                        return .Some(json_error(415i64, "Expected application/json Content-Type.", "UNSUPPORTED_MEDIA_TYPE", false))
+                    if !ct_ok && !has_local_hdr {
+                        let expected_msg: str = if req.path == "/api/clipboard/image" {
+                            "Expected image/png Content-Type."
+                        } else {
+                            "Expected application/json Content-Type."
+                        }
+                        return .Some(json_error(415i64, expected_msg, "UNSUPPORTED_MEDIA_TYPE", false))
                     }
                 }
             }
@@ -3028,9 +3085,53 @@ pub fn host_handle_request(
         match (try tr_macos.clipboard_set(txt)) {
             .Ok(_) => {
                 state.last_clipboard = txt
+                state.last_clipboard_cc = tr_macos.clipboard_change_count()
                 return json_response(200i64, "{\"ok\":true}", "")
             }
             .Err(_) => return json_error(500i64, "Failed to update clipboard.", "CLIPBOARD_ERROR", false),
+        }
+    }
+
+    if req.method == "GET" && req.path == "/api/clipboard/image" {
+        match (try tr_macos.clipboard_get_png()) {
+            .Ok(png) => {
+                if png.len() < 8u64 {
+                    return tr_http_server.HttpResponseData {
+                        status: 204i64,
+                        content_type: "image/png",
+                        body: Vec.new<u8>(),
+                        extra_headers: "Cache-Control: no-store\r\n",
+                    }
+                }
+                return tr_http_server.HttpResponseData {
+                    status: 200i64,
+                    content_type: "image/png",
+                    body: move png,
+                    extra_headers: "Cache-Control: no-store\r\n",
+                }
+            }
+            .Err(_) => {
+                return tr_http_server.HttpResponseData {
+                    status: 204i64,
+                    content_type: "image/png",
+                    body: Vec.new<u8>(),
+                    extra_headers: "Cache-Control: no-store\r\n",
+                }
+            }
+        }
+    }
+
+    if req.method == "POST" && req.path == "/api/clipboard/image" {
+        if body.len() < 8u64 || body.len() > 4194304u64 {
+            return json_error(400i64, "Expected PNG image payload (8 B .. 4 MiB).", "BAD_REQUEST", false)
+        }
+        match (try tr_macos.clipboard_set_png(body)) {
+            .Ok(_) => {
+                state.last_clipboard = ""
+                state.last_clipboard_cc = tr_macos.clipboard_change_count()
+                return json_response(200i64, "{\"ok\":true}", "")
+            }
+            .Err(_) => return json_error(400i64, "Invalid PNG image or failed to update clipboard.", "CLIPBOARD_ERROR", false),
         }
     }
 

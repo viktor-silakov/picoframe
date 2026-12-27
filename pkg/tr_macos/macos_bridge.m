@@ -106,6 +106,15 @@ int32_t tr_mac_display_info(
     return 0;
 }
 
+int32_t tr_mac_display_origin(uint32_t display_id, double *x_out, double *y_out) {
+    if (display_id == 0) return -1;
+    CGRect bounds = CGDisplayBounds((CGDirectDisplayID)display_id);
+    if (bounds.size.width <= 0.0 || bounds.size.height <= 0.0) return -1;
+    if (x_out) *x_out = (double)bounds.origin.x;
+    if (y_out) *y_out = (double)bounds.origin.y;
+    return 0;
+}
+
 // ── Virtual Displays & Display Modes ────────────────────────────────────────
 
 @interface CGVirtualDisplayDescriptor : NSObject
@@ -362,6 +371,41 @@ int32_t tr_mac_has_accessibility(void) {
 
 // ── Clipboard ───────────────────────────────────────────────────────────────
 
+static const size_t TR_CLIPBOARD_TEXT_MAX_BYTES = 2 * 1024 * 1024;
+static const size_t TR_CLIPBOARD_PNG_MAX_BYTES = 4 * 1024 * 1024;
+
+static BOOL tr_mac_is_png_bytes(const uint8_t *buf, size_t len) {
+    static const uint8_t kPngSig[8] = { 0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A };
+    return buf != NULL && len >= 8 && memcmp(buf, kPngSig, 8) == 0;
+}
+
+static NSData *tr_mac_pasteboard_read_png(NSPasteboard *pb) {
+    if (!pb) return nil;
+    NSData *png = [pb dataForType:NSPasteboardTypePNG];
+    if (png && png.length >= 8 && png.length <= TR_CLIPBOARD_PNG_MAX_BYTES &&
+        tr_mac_is_png_bytes((const uint8_t *)png.bytes, png.length)) {
+        return png;
+    }
+    NSData *tiff = [pb dataForType:NSPasteboardTypeTIFF];
+    if (tiff && tiff.length > 0 && tiff.length <= 32 * 1024 * 1024) {
+        NSBitmapImageRep *rep = [NSBitmapImageRep imageRepWithData:tiff];
+        if (rep) {
+            NSData *converted = [rep representationUsingType:NSBitmapImageFileTypePNG properties:@{}];
+            if (converted && converted.length >= 8 && converted.length <= TR_CLIPBOARD_PNG_MAX_BYTES &&
+                tr_mac_is_png_bytes((const uint8_t *)converted.bytes, converted.length)) {
+                return converted;
+            }
+        }
+    }
+    return nil;
+}
+
+int64_t tr_mac_clipboard_change_count(void) {
+    @autoreleasepool {
+        return (int64_t)[[NSPasteboard generalPasteboard] changeCount];
+    }
+}
+
 int32_t tr_mac_clipboard_get(uint8_t *buf, size_t cap) {
     if (!buf || cap == 0) return -1;
     @autoreleasepool {
@@ -386,6 +430,29 @@ int32_t tr_mac_clipboard_set(const uint8_t *buf, size_t len) {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         [pb clearContents];
         return [pb setString:str forType:NSPasteboardTypeString] ? 0 : -1;
+    }
+}
+
+int32_t tr_mac_clipboard_get_png(uint8_t *buf, size_t cap) {
+    if (!buf || cap == 0) return -1;
+    @autoreleasepool {
+        NSData *png = tr_mac_pasteboard_read_png([NSPasteboard generalPasteboard]);
+        if (!png || png.length == 0) return 0;
+        NSUInteger len = png.length;
+        if (len > cap || len > (NSUInteger)INT32_MAX) return -1;
+        memcpy(buf, png.bytes, len);
+        return (int32_t)len;
+    }
+}
+
+int32_t tr_mac_clipboard_set_png(const uint8_t *buf, size_t len) {
+    if (!tr_mac_is_png_bytes(buf, len) || len > TR_CLIPBOARD_PNG_MAX_BYTES) return -1;
+    @autoreleasepool {
+        NSData *data = [NSData dataWithBytes:buf length:len];
+        if (!data) return -1;
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        return [pb setData:data forType:NSPasteboardTypePNG] ? 0 : -1;
     }
 }
 
@@ -433,18 +500,28 @@ void tr_mac_mouse_move(double x, double y) {
 
     CGEventType type = kCGEventMouseMoved;
     CGMouseButton btn = kCGMouseButtonLeft;
-    if ((btns & 1u) != 0) {
+    int64_t otherBtnNum = -1;
+    if ((btns & (1u << 0)) != 0) {
         type = kCGEventLeftMouseDragged;
         btn = kCGMouseButtonLeft;
-    } else if ((btns & 2u) != 0) {
+    } else if ((btns & (1u << 1)) != 0) {
         type = kCGEventRightMouseDragged;
         btn = kCGMouseButtonRight;
-    } else if ((btns & 4u) != 0) {
+    } else if (btns != 0) {
         type = kCGEventOtherMouseDragged;
-        btn = kCGMouseButtonCenter;
+        for (int32_t b = 2; b <= 7; b++) {
+            if ((btns & (1u << b)) != 0) {
+                btn = (CGMouseButton)b;
+                otherBtnNum = b;
+                break;
+            }
+        }
     }
     CGEventRef ev = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), btn);
     if (ev) {
+        if (otherBtnNum >= 2) {
+            CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, otherBtnNum);
+        }
         CGEventSetFlags(ev, modFlags);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
@@ -452,17 +529,16 @@ void tr_mac_mouse_move(double x, double y) {
 }
 
 void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
+    int32_t safeBtn = (button >= 0 && button <= 7) ? button : 2;
     CGMouseButton btn = kCGMouseButtonLeft;
     CGEventType type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
-    uint32_t btnBit = 1u;
-    if (button == 1) {
+    uint32_t btnBit = 1u << (uint32_t)safeBtn;
+    if (safeBtn == 1) {
         btn = kCGMouseButtonRight;
         type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
-        btnBit = 2u;
-    } else if (button != 0) {
-        btn = kCGMouseButtonCenter;
+    } else if (safeBtn >= 2) {
+        btn = (CGMouseButton)safeBtn;
         type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
-        btnBit = 4u;
     }
 
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -474,7 +550,7 @@ void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
     if (down) {
         BOOL withinTime = (g_last_click_time_ns > 0 && nowNs >= g_last_click_time_ns && (nowNs - g_last_click_time_ns) <= dblNs);
         BOOL withinDist = (fabs(x - g_last_click_x) <= 5.0 && fabs(y - g_last_click_y) <= 5.0);
-        if (withinTime && withinDist && g_last_click_btn == button) {
+        if (withinTime && withinDist && g_last_click_btn == safeBtn) {
             g_click_state = (g_click_state < 3) ? (g_click_state + 1) : 1;
         } else {
             g_click_state = 1;
@@ -482,18 +558,21 @@ void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
         g_last_click_time_ns = nowNs;
         g_last_click_x = x;
         g_last_click_y = y;
-        g_last_click_btn = button;
+        g_last_click_btn = safeBtn;
         g_mouse_buttons_mask |= btnBit;
         clickState = g_click_state;
     } else {
         g_mouse_buttons_mask &= ~btnBit;
-        clickState = (g_last_click_btn == button && g_click_state >= 1) ? g_click_state : 1;
+        clickState = (g_last_click_btn == safeBtn && g_click_state >= 1) ? g_click_state : 1;
     }
     modFlags = g_active_mod_flags;
     os_unfair_lock_unlock(&g_input_lock);
 
     CGEventRef ev = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), btn);
     if (ev) {
+        if (safeBtn >= 2) {
+            CGEventSetIntegerValueField(ev, kCGMouseEventButtonNumber, (int64_t)safeBtn);
+        }
         CGEventSetIntegerValueField(ev, kCGMouseEventClickState, clickState);
         CGEventSetFlags(ev, modFlags);
         CGEventPost(kCGHIDEventTap, ev);
@@ -501,12 +580,20 @@ void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
     }
 }
 
-void tr_mac_mouse_wheel(int32_t dx, int32_t dy) {
+void tr_mac_mouse_wheel_flags(int32_t dx, int32_t dy, uint64_t flags) {
     CGEventRef ev = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
     if (ev) {
+        CGEventSetFlags(ev, (CGEventFlags)flags);
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
+}
+
+void tr_mac_mouse_wheel(int32_t dx, int32_t dy) {
+    os_unfair_lock_lock(&g_input_lock);
+    CGEventFlags modFlags = g_active_mod_flags;
+    os_unfair_lock_unlock(&g_input_lock);
+    tr_mac_mouse_wheel_flags(dx, dy, (uint64_t)modFlags);
 }
 
 static BOOL tr_mac_tis_roman_switch_enabled(void) {
@@ -2409,20 +2496,19 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
         NSEventModifierFlags mods =
             event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
         if ((mods & NSEventModifierFlagCommand) != 0) {
-            NSString *chars = [event.charactersIgnoringModifiers lowercaseString];
-            if ([chars isEqualToString:@"q"]
-                && (mods & (NSEventModifierFlagOption | NSEventModifierFlagControl | NSEventModifierFlagShift)) == 0) {
+            // Match by physical macOS keyCode so shortcuts work identically in EN and RU layouts.
+            // Keep only Cmd+Q (quit viewer) and Opt+Cmd+M (toggle telemetry panel) local;
+            // forward every other Cmd+key shortcut directly to the remote Mac.
+            uint16_t kc = event.keyCode;
+            NSEventModifierFlags otherMods = mods & ~NSEventModifierFlagCommand;
+            if (kc == 0x0C && otherMods == 0) {
                 return [super performKeyEquivalent:event];
             }
-            if ([chars isEqualToString:@"w"]
-                || [chars isEqualToString:@"t"]
-                || [chars isEqualToString:@"l"]
-                || [chars isEqualToString:@"r"]
-                || [chars isEqualToString:@"n"]
-                || [chars isEqualToString:@"f"]) {
-                [self keyDown:event];
-                return YES;
+            if (kc == 0x2E && otherMods == NSEventModifierFlagOption) {
+                return [super performKeyEquivalent:event];
             }
+            [self keyDown:event];
+            return YES;
         }
     }
     return [super performKeyEquivalent:event];
@@ -3048,16 +3134,38 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     NSInteger cc = [pb changeCount];
     if (cc == self.lastPasteboardChangeCount) return;
     self.lastPasteboardChangeCount = cc;
-    NSString *str = [pb stringForType:NSPasteboardTypeString];
-    if (!str || str.length == 0) return;
-    NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
-    if (!utf8 || utf8.length > 65536) return;
     WKWebView *wv = self.webView;
     if (!wv) return;
-    NSString *js = [NSString stringWithFormat:
-        @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._dispatchLocalChange(%@);",
-        tr_viewer_json_string_literal(str)];
-    [wv evaluateJavaScript:js completionHandler:nil];
+    NSString *str = [pb stringForType:NSPasteboardTypeString];
+    if (str && str.length > 0) {
+        NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8 || utf8.length > TR_CLIPBOARD_TEXT_MAX_BYTES) return;
+        NSString *js = [NSString stringWithFormat:
+            @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._dispatchLocalChange(%@);",
+            tr_viewer_json_string_literal(str)];
+        [wv evaluateJavaScript:js completionHandler:nil];
+        return;
+    }
+    NSData *png = tr_mac_pasteboard_read_png(pb);
+    if (png && png.length >= 8 && png.length <= TR_CLIPBOARD_PNG_MAX_BYTES) {
+        NSString *b64 = [png base64EncodedStringWithOptions:0];
+        if (b64 && b64.length > 0) {
+            NSString *js = [NSString stringWithFormat:
+                @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._dispatchLocalImage(%@);",
+                tr_viewer_json_string_literal(b64)];
+            [wv evaluateJavaScript:js completionHandler:nil];
+        }
+    }
+}
+
+- (void)windowDidResignKey:(NSNotification *)notification {
+    (void)notification;
+    if (self.cleanedUp) return;
+    WKWebView *wv = self.webView;
+    if (wv) {
+        [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowResignKey && window.__picoframeNativeActions.onWindowResignKey();"
+             completionHandler:nil];
+    }
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
@@ -3257,28 +3365,47 @@ static void tr_viewer_update_volume_ui(NSButton *muteBtn, NSTextField *volLbl, B
     if (![message.body isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *dict = (NSDictionary *)message.body;
     id action = dict[@"action"];
-    if (![action isKindOfClass:[NSString class]] || ![(NSString *)action isEqualToString:@"write"]) {
+    if (![action isKindOfClass:[NSString class]]) return;
+    NSString *act = (NSString *)action;
+    __weak TrViewerDelegate *weakDel = self.delegate;
+    if ([act isEqualToString:@"write"]) {
+        id rawText = dict[@"text"];
+        if (![rawText isKindOfClass:[NSString class]]) return;
+        NSString *text = (NSString *)rawText;
+        NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8 || utf8.length > TR_CLIPBOARD_TEXT_MAX_BYTES) return;
+        void (^applyWrite)(void) = ^{
+            TrViewerDelegate *del = weakDel;
+            if (!del || del.cleanedUp || !del.clipboardTimer) return;
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setString:text forType:NSPasteboardTypeString];
+            del.lastPasteboardChangeCount = [pb changeCount];
+        };
+        if ([NSThread isMainThread]) applyWrite();
+        else dispatch_async(dispatch_get_main_queue(), applyWrite);
         return;
     }
-    id rawText = dict[@"text"];
-    if (![rawText isKindOfClass:[NSString class]]) return;
-    NSString *text = (NSString *)rawText;
-    NSData *utf8 = [text dataUsingEncoding:NSUTF8StringEncoding];
-    if (!utf8 || utf8.length > 65536) return;
-
-    __weak TrViewerDelegate *weakDel = self.delegate;
-    void (^applyWrite)(void) = ^{
-        TrViewerDelegate *del = weakDel;
-        if (!del || del.cleanedUp || !del.clipboardTimer) return;
-        NSPasteboard *pb = [NSPasteboard generalPasteboard];
-        [pb clearContents];
-        [pb setString:text forType:NSPasteboardTypeString];
-        del.lastPasteboardChangeCount = [pb changeCount];
-    };
-    if ([NSThread isMainThread]) {
-        applyWrite();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), applyWrite);
+    if ([act isEqualToString:@"writeImage"]) {
+        id rawB64 = dict[@"pngBase64"];
+        if (![rawB64 isKindOfClass:[NSString class]]) return;
+        NSString *b64 = (NSString *)rawB64;
+        if (b64.length == 0 || b64.length > 6 * 1024 * 1024) return;
+        NSData *png = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+        if (!png || png.length > TR_CLIPBOARD_PNG_MAX_BYTES ||
+            !tr_mac_is_png_bytes((const uint8_t *)png.bytes, png.length)) {
+            return;
+        }
+        void (^applyImg)(void) = ^{
+            TrViewerDelegate *del = weakDel;
+            if (!del || del.cleanedUp || !del.clipboardTimer) return;
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            [pb clearContents];
+            [pb setData:png forType:NSPasteboardTypePNG];
+            del.lastPasteboardChangeCount = [pb changeCount];
+        };
+        if ([NSThread isMainThread]) applyImg();
+        else dispatch_async(dispatch_get_main_queue(), applyImg);
     }
 }
 @end
@@ -3472,12 +3599,19 @@ int32_t tr_mac_open_viewer_ex(
         [cfg.userContentController addUserScript:audioScript];
 
         NSString *initialClipText = @"";
+        NSString *initialClipImgB64 = @"";
         if (!isHeadless) {
-            NSString *pbStr = [[NSPasteboard generalPasteboard] stringForType:NSPasteboardTypeString];
+            NSPasteboard *pb = [NSPasteboard generalPasteboard];
+            NSString *pbStr = [pb stringForType:NSPasteboardTypeString];
             if (pbStr && pbStr.length > 0) {
                 NSData *pbUtf8 = [pbStr dataUsingEncoding:NSUTF8StringEncoding];
-                if (pbUtf8 && pbUtf8.length <= 65536) {
+                if (pbUtf8 && pbUtf8.length <= TR_CLIPBOARD_TEXT_MAX_BYTES) {
                     initialClipText = pbStr;
+                }
+            } else {
+                NSData *pbPng = tr_mac_pasteboard_read_png(pb);
+                if (pbPng && pbPng.length >= 8 && pbPng.length <= TR_CLIPBOARD_PNG_MAX_BYTES) {
+                    initialClipImgB64 = [pbPng base64EncodedStringWithOptions:0] ?: @"";
                 }
             }
         }
@@ -3485,11 +3619,15 @@ int32_t tr_mac_open_viewer_ex(
             @"window.__picoframeNativeClipboard = {\n"
             @"  available: %@,\n"
             @"  lastText: %@,\n"
+            @"  lastImageBase64: %@,\n"
             @"  onLocalChange: null,\n"
+            @"  onLocalImage: null,\n"
             @"  readText: function() { return typeof this.lastText === 'string' ? this.lastText : ''; },\n"
+            @"  readImageBase64: function() { return typeof this.lastImageBase64 === 'string' ? this.lastImageBase64 : ''; },\n"
             @"  writeText: function(text) {\n"
             @"    var s = String(text || '');\n"
             @"    this.lastText = s;\n"
+            @"    this.lastImageBase64 = '';\n"
             @"    try {\n"
             @"      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeClipboard;\n"
             @"      if (!h) return false;\n"
@@ -3497,14 +3635,34 @@ int32_t tr_mac_open_viewer_ex(
             @"      return true;\n"
             @"    } catch (_) { return false; }\n"
             @"  },\n"
+            @"  writeImage: function(pngBase64) {\n"
+            @"    var b = String(pngBase64 || '');\n"
+            @"    if (!b) return false;\n"
+            @"    this.lastText = '';\n"
+            @"    this.lastImageBase64 = b;\n"
+            @"    try {\n"
+            @"      var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeClipboard;\n"
+            @"      if (!h) return false;\n"
+            @"      h.postMessage({ action: 'writeImage', pngBase64: b });\n"
+            @"      return true;\n"
+            @"    } catch (_) { return false; }\n"
+            @"  },\n"
             @"  _dispatchLocalChange: function(text) {\n"
             @"    var s = String(text || '');\n"
             @"    this.lastText = s;\n"
+            @"    this.lastImageBase64 = '';\n"
             @"    try { if (typeof this.onLocalChange === 'function') this.onLocalChange(s); } catch (_) {}\n"
+            @"  },\n"
+            @"  _dispatchLocalImage: function(pngBase64) {\n"
+            @"    var b = String(pngBase64 || '');\n"
+            @"    this.lastText = '';\n"
+            @"    this.lastImageBase64 = b;\n"
+            @"    try { if (typeof this.onLocalImage === 'function') this.onLocalImage(b); } catch (_) {}\n"
             @"  }\n"
             @"};",
             isHeadless ? @"false" : @"true",
-            tr_viewer_json_string_literal(initialClipText)];
+            tr_viewer_json_string_literal(initialClipText),
+            tr_viewer_json_string_literal(initialClipImgB64)];
         WKUserScript *clipScript =
             [[WKUserScript alloc] initWithSource:clipScriptSrc
                                    injectionTime:WKUserScriptInjectionTimeAtDocumentStart
