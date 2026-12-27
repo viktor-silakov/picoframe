@@ -1258,3 +1258,79 @@ pub fn loss_controller_update(mut bwe: Bwe, now_us: i64, recv_cnt: u64, lost_cnt
     bwe.loss_win_start_us = now_us
     bwe_advance_loss_win(mut bwe)
 }
+
+// ---- TWCC reference time unwrap & delay AIMD controller ----
+
+pub fn bwe_unwrap_ref_time_us(mut bwe: Bwe, ref_time_24: i64) -> i64 {
+    let rt24: i64 = ref_time_24 & 16777215
+    if !bwe.has_ref_time {
+        bwe.has_ref_time = true
+        bwe.last_ref_time_24 = rt24
+        bwe.ref_time_base_us = rt24 * 64000
+        return bwe.ref_time_base_us
+    }
+    let diff: i64 = rt24 - bwe.last_ref_time_24
+    if diff < -8388608 {
+        diff = diff + 16777216
+    } else if diff > 8388607 {
+        diff = diff - 16777216
+    }
+    bwe.last_ref_time_24 = rt24
+    bwe.ref_time_base_us = bwe.ref_time_base_us + diff * 64000
+    bwe.ref_time_base_us
+}
+
+pub fn bwe_on_delay_feedback(mut bwe: Bwe, now_us: i64) {
+    let sustained_q: bool = bwe.qdelay_high_since_us > 0 &&
+                            now_us > bwe.qdelay_high_since_us &&
+                            (now_us - bwe.qdelay_high_since_us) >= 300000
+    if bwe.bw_state == BW_OVERUSE || sustained_q {
+        if bwe.last_decrease_us == 0 || (now_us - bwe.last_decrease_us) >= 200000 {
+            let base_bps: f64 = if bwe.acked_bps > 0.0 && bwe.acked_bps < bwe.delay_target_bps.to_f64() {
+                bwe.acked_bps
+            } else {
+                bwe.delay_target_bps.to_f64()
+            }
+            bwe.delay_target_bps = clamp_bps(base_bps * 0.85, bwe.min_bps, bwe.max_bps)
+            bwe.had_overuse = true
+            bwe.rate_state = RATE_DECREASE
+            bwe.last_overuse_us = now_us
+            bwe.last_decrease_us = now_us
+            bwe.last_rate_update_us = now_us
+        }
+    } else if bwe.bw_state == BW_UNDERUSE {
+        bwe.rate_state = RATE_HOLD
+        bwe.last_rate_update_us = now_us
+    } else {
+        if bwe.rate_state == RATE_DECREASE {
+            bwe.rate_state = RATE_HOLD
+        }
+        if bwe.rate_state == RATE_HOLD && bwe.qdelay_ms < 25.0 {
+            bwe.rate_state = RATE_INCREASE
+        }
+        if bwe.rate_state == RATE_INCREASE {
+            let dt_us: i64 = if bwe.last_rate_update_us > 0 && now_us > bwe.last_rate_update_us {
+                now_us - bwe.last_rate_update_us
+            } else {
+                100000
+            }
+            if dt_us >= 100000 {
+                let raw_dt_s: f64 = dt_us.to_f64() / 1000000.0
+                let dt_s: f64 = if raw_dt_s > 1.0 { 1.0 } else { raw_dt_s }
+                let cur_f: f64 = bwe.delay_target_bps.to_f64()
+                let fast_lan: bool = !bwe.had_overuse &&
+                                     bwe.qdelay_ms < 15.0 &&
+                                     (bwe.rtt_ms <= 0.0 || bwe.rtt_ms < 20.0)
+                let candidate: f64 = if fast_lan {
+                    cur_f * (1.0 + 0.35 * dt_s) + 500000.0 * dt_s
+                } else {
+                    cur_f * (1.0 + 0.08 * dt_s) + 150000.0 * dt_s
+                }
+                bwe.delay_target_bps = clamp_bps(candidate, bwe.min_bps, bwe.max_bps)
+                bwe.last_rate_update_us = now_us
+            }
+        }
+    }
+    let combined: u64 = u64_min(bwe.delay_target_bps, bwe.loss_target_bps)
+    bwe.target_bps = clamp_bps(combined.to_f64(), bwe.min_bps, bwe.max_bps)
+}

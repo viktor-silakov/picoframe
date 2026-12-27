@@ -373,6 +373,16 @@ pub fn parse_rtp_header(pkt: [u8]) -> RtpHeader fails { RtpError } {
     }
 }
 
+pub fn rtp_stamp_twcc_seq(mut pkt: std.bytes.Bytes, twcc_offset: u8, twcc_seq: u16) -> bool {
+    if twcc_offset < 16 || (twcc_offset.to_u64() + 2) > pkt.len() {
+        return false
+    }
+    let off: u64 = twcc_offset.to_u64()
+    pkt.set(off, ((twcc_seq >> 8) & 0xFF).to_u8())
+    pkt.set(off + 1, (twcc_seq & 0xFF).to_u8())
+    true
+}
+
 // ---- RFC 4588 RTX packet builder ----
 
 pub fn rtp_build_rtx_packet(
@@ -616,6 +626,160 @@ pub fn rtcp_build_twcc(
         out.push_byte(pad_len.to_u8())
     }
     total_len
+}
+
+@derive(Copy, Eq)
+pub struct TwccPktStatus {
+    pub seq: u16,
+    pub received: bool,
+    pub delta_us: i64, // cumulative arrival offset in microseconds from ref_time
+}
+
+pub struct TwccFeedback {
+    pub base_seq: u16,
+    pub pkt_count: u16,
+    pub ref_time_24: i64,
+    pub fb_pkt_count: u8,
+    pub packets: Vec<TwccPktStatus>,
+}
+
+pub fn rtcp_parse_twcc(twcc_pkt: [u8]) -> Option<TwccFeedback> {
+    if twcc_pkt.len() < 20 {
+        return .None
+    }
+    let b0: u8 = twcc_pkt[0]
+    let v: u8 = b0 >> 6
+    let fmt: u8 = b0 & 0x1F
+    let pt: u8 = twcc_pkt[1]
+    if v != 2 || fmt != RTCP_FMT_TWCC || pt != RTCP_PT_RTPFB {
+        return .None
+    }
+
+    let length_words: u64 = rd_be16(twcc_pkt, 2).to_u64()
+    let pkt_bytes: u64 = (length_words + 1) * 4
+    if pkt_bytes < 20 || pkt_bytes > twcc_pkt.len() {
+        return .None
+    }
+
+    let end_off: u64 = pkt_bytes
+    if (b0 & 0x20) != 0 {
+        let pad: u64 = twcc_pkt[pkt_bytes - 1].to_u64()
+        if pad > 0 && pad <= pkt_bytes - 20 {
+            end_off = pkt_bytes - pad
+        }
+    }
+
+    let base_seq: u16 = rd_be16(twcc_pkt, 12)
+    let pkt_count: u16 = rd_be16(twcc_pkt, 14)
+    if pkt_count == 0 || pkt_count > 2048 {
+        return .None
+    }
+    let ref_time_24: i64 = (twcc_pkt[16].to_i64() << 16) |
+                           (twcc_pkt[17].to_i64() << 8) |
+                           twcc_pkt[18].to_i64()
+    let fb_pkt_count: u8 = twcc_pkt[19]
+
+    let pos: u64 = 20
+    let total_pkts: u64 = pkt_count.to_u64()
+    let syms: Vec<u8> = Vec.new()
+
+    while syms.len() < total_pkts {
+        if pos + 2 > end_off {
+            return .None
+        }
+        let chunk: u16 = rd_be16(twcc_pkt, pos)
+        pos = pos + 2
+        let rem: u64 = total_pkts - syms.len()
+
+        if (chunk & 0x8000) == 0 {
+            let sym: u8 = ((chunk >> 13) & 0x03).to_u8()
+            let run: u64 = (chunk & 0x1FFF).to_u64()
+            if run == 0 {
+                return .None
+            }
+            let take: u64 = if run < rem { run } else { rem }
+            let k: u64 = 0
+            while k < take {
+                syms.push(sym)
+                k = k + 1
+            }
+        } else {
+            let s_bit: u16 = (chunk >> 14) & 0x01
+            if s_bit == 0 {
+                let take: u64 = if rem < 14 { rem } else { 14 }
+                let k: u64 = 0
+                while k < take {
+                    let shift: u16 = (13 - k).to_u16()
+                    let sym: u8 = ((chunk >> shift) & 0x01).to_u8()
+                    syms.push(sym)
+                    k = k + 1
+                }
+            } else {
+                let take: u64 = if rem < 7 { rem } else { 7 }
+                let k: u64 = 0
+                while k < take {
+                    let shift: u16 = ((6 - k) * 2).to_u16()
+                    let sym: u8 = ((chunk >> shift) & 0x03).to_u8()
+                    syms.push(sym)
+                    k = k + 1
+                }
+            }
+        }
+    }
+
+    let packets: Vec<TwccPktStatus> = Vec.new()
+    let cur_delta_us: i64 = 0
+    let idx: u64 = 0
+    while idx < total_pkts {
+        let sym: u8 = syms[idx]
+        let seq: u16 = add_u16_wrap(base_seq, idx.to_u16())
+        if sym == 0 || sym == 3 {
+            packets.push(TwccPktStatus {
+                seq: seq,
+                received: false,
+                delta_us: 0,
+            })
+        } else if sym == 1 {
+            if pos + 1 > end_off {
+                return .None
+            }
+            let step_us: i64 = twcc_pkt[pos].to_i64() * 250
+            pos = pos + 1
+            cur_delta_us = cur_delta_us + step_us
+            packets.push(TwccPktStatus {
+                seq: seq,
+                received: true,
+                delta_us: cur_delta_us,
+            })
+        } else {
+            if pos + 2 > end_off {
+                return .None
+            }
+            let raw_u16: u16 = rd_be16(twcc_pkt, pos)
+            pos = pos + 2
+            let signed_val: i64 = if (raw_u16 & 0x8000) != 0 {
+                raw_u16.to_i64() - 65536
+            } else {
+                raw_u16.to_i64()
+            }
+            let step_us: i64 = signed_val * 250
+            cur_delta_us = cur_delta_us + step_us
+            packets.push(TwccPktStatus {
+                seq: seq,
+                received: true,
+                delta_us: cur_delta_us,
+            })
+        }
+        idx = idx + 1
+    }
+
+    .Some(TwccFeedback {
+        base_seq: base_seq,
+        pkt_count: pkt_count,
+        ref_time_24: ref_time_24,
+        fb_pkt_count: fb_pkt_count,
+        packets: packets,
+    })
 }
 
 // ---- RTCP compound packet parser ----

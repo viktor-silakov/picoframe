@@ -2192,3 +2192,117 @@ test "R2-S3-P1-2 rtc_session_attach_tcp cannot displace nominated tcp_conn or by
         assert hvr[13] == DTLS_HS_HELLO_VERIFY_REQUEST
     }
 }
+
+test "large video keyframe is paced in bursts and drains cleanly with zero drops" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+
+        // Build a ~60 KB Annex-B IDR NALU (~52 RTP packets > PACE_IMMEDIATE_PKTS=24 and > 32 KB burst)
+        let big: Vec<u8> = Vec.with_capacity(60005)
+        big.push(0x00)
+        big.push(0x00)
+        big.push(0x00)
+        big.push(0x01)
+        big.push(0x65)
+        let bi: u64 = 0
+        while bi < 60000 {
+            big.push(((bi * 31 + 7) & 0xFF).to_u8())
+            bi = bi + 1
+        }
+
+        let sent_now: u64 = rtc_session_send_video_frame(mut sess, big.view_of(), 90000, true)
+        let pending_after: u64 = rtc_session_pace_pending(sess)
+        assert sent_now > 0
+        assert pending_after > 0
+        assert rtc_session_stats(sess).frames_sent == 1
+
+        // Drain the initial burst from the client socket
+        let rx_total: u64 = 0
+        let di: u64 = 0
+        while di < sent_now {
+            let .Some(pkt) = t_recv_dgram(cli_fd) else { assert false; return () }
+            let b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move pkt)
+            unprotect_rtp(mut peer.cli_srtp_rx, mut b)?
+            let hdr: RtpHeader = parse_rtp_header(b.view_of())?
+            assert hdr.ssrc == sess.video_ssrc
+            rx_total = rx_total + 1
+            di = di + 1
+        }
+
+        // Force-flush remaining paced packets and verify all arrive intact
+        let flushed: u64 = rtc_session_flush_pacer(mut sess, true)
+        assert flushed == pending_after
+        assert rtc_session_pace_pending(sess) == 0
+
+        let fi: u64 = 0
+        while fi < flushed {
+            let .Some(pkt) = t_recv_dgram(cli_fd) else { assert false; return () }
+            let b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move pkt)
+            unprotect_rtp(mut peer.cli_srtp_rx, mut b)?
+            let hdr: RtpHeader = parse_rtp_header(b.view_of())?
+            assert hdr.ssrc == sess.video_ssrc
+            rx_total = rx_total + 1
+            fi = fi + 1
+        }
+        assert rx_total == sent_now + pending_after
+    }
+}
+
+test "twcc sequence stamping and rtcp twcc feedback update bwe acked rate and owd" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+        rtc_session_set_bitrate_limits(mut sess, 300, 30000)
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+
+        let annexb: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+        ]
+        let sent: u64 = rtc_session_send_video_frame(mut sess, annexb, 90000, true)
+        assert sent == 2
+
+        let .Some(p1) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let .Some(p2) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let b1: std.bytes.Bytes = std.bytes.Bytes.from_vec(move p1)
+        let b2: std.bytes.Bytes = std.bytes.Bytes.from_vec(move p2)
+        unprotect_rtp(mut peer.cli_srtp_rx, mut b1)?
+        unprotect_rtp(mut peer.cli_srtp_rx, mut b2)?
+        let h1: RtpHeader = parse_rtp_header(b1.view_of())?
+        let h2: RtpHeader = parse_rtp_header(b2.view_of())?
+        assert h1.has_twcc
+        assert h2.has_twcc
+        assert h1.twcc_seq == 1
+        assert h2.twcc_seq == 2
+
+        // Build SRTCP TWCC feedback acknowledging twcc_seq 1 and 2 (run-length 2 small deltas)
+        let twcc_body: std.bytes.Bytes = std.bytes.Bytes.new()
+        twcc_body.push_byte(0x20) // T=0, sym=1 (small delta), run=2
+        twcc_body.push_byte(0x02)
+        twcc_body.push_byte(0x04) // +1000 us
+        twcc_body.push_byte(0x04) // +1000 us
+        let rtcp_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = rtcp_build_twcc(0xCAFEBABE, sess.video_ssrc, 1, 2, 100, 1, twcc_body.view_of(), mut rtcp_b)
+        protect_rtcp(mut peer.cli_srtp_tx, mut rtcp_b)?
+
+        let prev_recv: u64 = sess.stats.packets_recv
+        let _ = std.sys.Net.send_to(cli_fd, srv_addr, rtcp_b.view_of())?
+        let _ = t_poll_until_recv(mut sess, prev_recv + 1)
+
+        assert sess.bwe.has_owd
+        assert sess.bwe.has_ref_time
+        assert sess.bwe.ack_count >= 1
+    }
+}

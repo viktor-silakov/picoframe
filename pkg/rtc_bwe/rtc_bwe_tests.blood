@@ -218,3 +218,106 @@ test "bwe_on_initial_rtt and bwe_on_rr_healthy_probe ramp clean LAN up to max_bp
     }
     assert b2.target_bps == 30000000
 }
+
+test "bwe_unwrap_ref_time_us handles initial and 24-bit wraparound" {
+    let b = bwe_new(300000, 25000000)
+    let t0: i64 = bwe_unwrap_ref_time_us(mut b, 16777210)
+    assert b.has_ref_time
+    assert t0 == 16777210 * 64000
+
+    // Forward wrap across 2^24 boundary: 16777210 -> 5 (+11 ticks)
+    let t1: i64 = bwe_unwrap_ref_time_us(mut b, 5)
+    assert t1 == t0 + 11 * 64000
+
+    // Normal advance: 5 -> 15 (+10 ticks)
+    let t2: i64 = bwe_unwrap_ref_time_us(mut b, 15)
+    assert t2 == t1 + 10 * 64000
+
+    // Backward reorder across wrap boundary: 15 -> 16777212 (-19 ticks)
+    let t3: i64 = bwe_unwrap_ref_time_us(mut b, 16777212)
+    assert t3 == t2 - 19 * 64000
+}
+
+test "bwe_on_delay_feedback normal fast LAN ramp and 100ms gating" {
+    let b = bwe_new(300000, 25000000)
+    b.rtt_ms = 10.0
+    b.qdelay_ms = 5.0
+    b.bw_state = BW_NORMAL
+    b.rate_state = RATE_INCREASE
+
+    // First call defaults dt to 100ms (fast LAN: * 1.035 + 50000)
+    bwe_on_delay_feedback(mut b, 1000000)
+    assert b.delay_target_bps >= 4189999 && b.delay_target_bps <= 4190000
+    assert b.target_bps == b.delay_target_bps
+    assert b.last_rate_update_us == 1000000
+
+    // Under 100ms elapsed -> no ramp
+    let prev_bps: u64 = b.delay_target_bps
+    bwe_on_delay_feedback(mut b, 1050000)
+    assert b.delay_target_bps == prev_bps
+    assert b.last_rate_update_us == 1000000
+
+    // At 200ms elapsed -> ramps for 0.2s
+    bwe_on_delay_feedback(mut b, 1200000)
+    assert b.delay_target_bps > prev_bps
+    assert b.last_rate_update_us == 1200000
+}
+
+test "bwe_on_delay_feedback overuse backoff respects 200ms cooldown and sustained queue" {
+    let b = bwe_new(300000, 25000000)
+    b.acked_bps = 2000000.0
+    b.bw_state = BW_OVERUSE
+
+    bwe_on_delay_feedback(mut b, 1000000)
+    assert b.delay_target_bps == 1700000
+    assert b.target_bps == 1700000
+    assert b.had_overuse
+    assert b.rate_state == RATE_DECREASE
+    assert b.last_decrease_us == 1000000
+
+    // Within 200ms cooldown -> no further decrease
+    bwe_on_delay_feedback(mut b, 1100000)
+    assert b.delay_target_bps == 1700000
+
+    // After 200ms cooldown -> decreases again (0.85 * 1700000 = 1445000)
+    bwe_on_delay_feedback(mut b, 1200000)
+    assert b.delay_target_bps == 1445000
+    assert b.last_decrease_us == 1200000
+
+    // Sustained queue (>= 300ms) triggers overuse even when bw_state is BW_NORMAL
+    b.bw_state = BW_NORMAL
+    b.qdelay_high_since_us = 1200000
+    bwe_on_delay_feedback(mut b, 1500000)
+    assert b.delay_target_bps == 1228250
+    assert b.rate_state == RATE_DECREASE
+}
+
+test "bwe_on_delay_feedback underuse hold and recovery with loss cap" {
+    let b = bwe_new(300000, 25000000)
+    b.had_overuse = true
+    b.bw_state = BW_UNDERUSE
+    bwe_on_delay_feedback(mut b, 1000000)
+    assert b.rate_state == RATE_HOLD
+    assert b.delay_target_bps == 4000000
+
+    // High queue keeps state in RATE_HOLD on BW_NORMAL
+    b.bw_state = BW_NORMAL
+    b.qdelay_ms = 30.0
+    bwe_on_delay_feedback(mut b, 1200000)
+    assert b.rate_state == RATE_HOLD
+    assert b.delay_target_bps == 4000000
+
+    // Queue drains < 25ms -> RATE_HOLD -> RATE_INCREASE (standard GCC ramp)
+    b.qdelay_ms = 10.0
+    bwe_on_delay_feedback(mut b, 1500000)
+    assert b.rate_state == RATE_INCREASE
+    // dt = 0.5s: 4000000 * (1 + 0.08 * 0.5) + 150000 * 0.5 = 4160000 + 75000 = 4235000
+    assert b.delay_target_bps == 4235000
+    assert b.target_bps == 4235000
+
+    // Loss target caps reconciled target_bps
+    b.loss_target_bps = 3000000
+    bwe_on_delay_feedback(mut b, 1700000)
+    assert b.delay_target_bps > 4235000
+    assert b.target_bps == 3000000
+}

@@ -122,7 +122,31 @@ def main() -> int:
             print("FAIL: session 2 sent 0 frames", file=sys.stderr)
             return 1
 
-        print("PASS: E2E auto-reconnect succeeded")
+        # 4. Verify SIGTERM triggers graceful DELETE /api/sessions/<sid2> (no zombie session)
+        viewer.terminate()
+        try:
+            _, ve = viewer.communicate(timeout=3)
+        except subprocess.TimeoutExpired:
+            viewer.kill()
+            _, ve = viewer.communicate()
+        viewer = None
+        if ve.strip():
+            print("=== viewer stderr ===\n" + ve.strip())
+
+        cleared = False
+        t_term = time.time()
+        while time.time() - t_term < 2.5:
+            st_after = get_json("/api/status")
+            if not st_after.get("sessions"):
+                cleared = True
+                print(f"[+{time.time() - t_term:.2f}s] Session {sid2} cleaned up on SIGTERM")
+                break
+            time.sleep(0.1)
+        if not cleared:
+            print(f"FAIL: session {sid2} still active after viewer SIGTERM", file=sys.stderr)
+            return 1
+
+        print("PASS: E2E auto-reconnect + SIGTERM graceful session cleanup succeeded")
         return 0
     finally:
         if viewer is not None:

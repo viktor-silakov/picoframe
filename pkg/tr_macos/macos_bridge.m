@@ -18,12 +18,14 @@
 #include <limits.h>
 #include <math.h>
 #include <os/lock.h>
+#include <signal.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 int32_t tr_mac_tune_udp_socket(int32_t fd) {
     if (fd < 0) return -1;
@@ -2523,6 +2525,8 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
 @property(nonatomic, strong) id<NSObject> inputSourceObserver;
 @property(nonatomic, copy) NSString *activeSessionId;
 @property(nonatomic, strong) NSURL *baseURL;
+@property(nonatomic, assign) BOOL cleanedUp;
+- (void)cleanupViewerState;
 - (void)quitViewer:(id)sender;
 - (void)toggleControls:(id)sender;
 - (void)toggleMute:(id)sender;
@@ -2685,8 +2689,10 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     fprintf(stderr, "[viewer-diag] nav_error code=%ld\n", (long)-1);
 }
 
-- (void)windowWillClose:(NSNotification *)notification {
-    (void)notification;
+- (void)cleanupViewerState {
+    if (self.cleanedUp) return;
+    self.cleanedUp = YES;
+
     NSString *sid = self.activeSessionId;
     self.activeSessionId = nil;
     if (sid && sid.length > 0) {
@@ -2722,14 +2728,18 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     }
 }
 
+- (void)windowWillClose:(NSNotification *)notification {
+    (void)notification;
+    [self cleanupViewerState];
+}
+
 - (void)quitViewer:(id)sender {
     (void)sender;
     NSWindow *win = self.window;
     if (win) {
         [win close];
-    } else {
-        [NSApp stop:nil];
     }
+    [self cleanupViewerState];
 }
 
 static NSImage *tr_viewer_symbol(NSString *name, NSString *fallbackName, NSString *desc) {
@@ -3346,20 +3356,53 @@ int32_t tr_mac_open_viewer_ex(
         NSURLRequest *req = [NSURLRequest requestWithURL:url];
         [webView loadRequest:req];
 
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+
+        __block BOOL shuttingDown = NO;
+        void (^handleSignal)(int) = ^(int sig) {
+            if (shuttingDown) {
+                _exit(sig == SIGINT ? 130 : 143);
+            }
+            shuttingDown = YES;
+            TrViewerDelegate *strongDelegate = weakDelegate;
+            if (strongDelegate) {
+                [strongDelegate quitViewer:nil];
+            } else {
+                [NSApp stop:nil];
+            }
+        };
+
+        dispatch_source_t sigtermSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGTERM, 0, dispatch_get_main_queue());
+        if (sigtermSource) {
+            dispatch_source_set_event_handler(sigtermSource, ^{
+                handleSignal(SIGTERM);
+            });
+            dispatch_resume(sigtermSource);
+        }
+
+        dispatch_source_t sigintSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGINT, 0, dispatch_get_main_queue());
+        if (sigintSource) {
+            dispatch_source_set_event_handler(sigintSource, ^{
+                handleSignal(SIGINT);
+            });
+            dispatch_resume(sigintSource);
+        }
+
         [app run];
 
-        if (delegate.inputSourceObserver) {
-            [[NSNotificationCenter defaultCenter] removeObserver:delegate.inputSourceObserver];
-            delegate.inputSourceObserver = nil;
+        if (sigtermSource) {
+            dispatch_source_cancel(sigtermSource);
         }
-        if (delegate.activityToken) {
-            [[NSProcessInfo processInfo] endActivity:delegate.activityToken];
-            delegate.activityToken = nil;
+        if (sigintSource) {
+            dispatch_source_cancel(sigintSource);
         }
-        webView.navigationDelegate = nil;
-        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeAudio"];
-        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeDiag"];
-        [webView.configuration.userContentController removeScriptMessageHandlerForName:@"picoframeSession"];
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+
+        [delegate cleanupViewerState];
         [win setDelegate:nil];
         [app setMainMenu:nil];
         return 0;

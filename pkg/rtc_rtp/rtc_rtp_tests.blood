@@ -576,3 +576,197 @@ test "seq wrap across 65534 -> 65535 -> 0 -> 1 in multi-fragment h264 and h265 f
     assert s265.seq == 2
     assert s265.packets_sent == 4
 }
+
+test "rtcp_parse_twcc run-length chunks and base_seq wraparound" {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    // Chunk 1: run-length sym=1 (small delta), run=2 => 0x2002
+    body.push_u16_be(0x2002)
+    // Chunk 2: run-length sym=0 (not received), run=1 => 0x0001
+    body.push_u16_be(0x0001)
+    // Chunk 3: run-length sym=1 (small delta), run=1 => 0x2001
+    body.push_u16_be(0x2001)
+    // Deltas for the 3 received packets (seq 65534, 65535, 1):
+    // 4*250 = 1000 us, 8*250 = 2000 us (cum 3000 us), 2*250 = 500 us (cum 3500 us)
+    body.push_byte(4)
+    body.push_byte(8)
+    body.push_byte(2)
+
+    let pkt: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp_build_twcc(0x1111, 0x2222, 65534, 4, 0x123456, 9, body.view_of(), mut pkt)
+
+    let fb: TwccFeedback = match rtcp_parse_twcc(pkt.view_of()) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            TwccFeedback { base_seq: 0, pkt_count: 0, ref_time_24: 0, fb_pkt_count: 0, packets: Vec.new() }
+        }
+    }
+    assert fb.base_seq == 65534
+    assert fb.pkt_count == 4
+    assert fb.ref_time_24 == 0x123456
+    assert fb.fb_pkt_count == 9
+    assert fb.packets.len() == 4
+    assert fb.packets[0] == TwccPktStatus { seq: 65534, received: true, delta_us: 1000 }
+    assert fb.packets[1] == TwccPktStatus { seq: 65535, received: true, delta_us: 3000 }
+    assert fb.packets[2] == TwccPktStatus { seq: 0, received: false, delta_us: 0 }
+    assert fb.packets[3] == TwccPktStatus { seq: 1, received: true, delta_us: 3500 }
+}
+
+test "rtcp_parse_twcc 1-bit status vector with padding" {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    // 5 packets: [1, 0, 1, 0, 1] -> bits 13..9 = 10101 -> 0x8000 | 0x2A00 = 0xAA00
+    body.push_u16_be(0xAA00)
+    body.push_byte(2)  // +500 us
+    body.push_byte(4)  // +1000 us -> 1500 us
+    body.push_byte(10) // +2500 us -> 4000 us
+
+    let pkt: std.bytes.Bytes = std.bytes.Bytes.new()
+    let total: u64 = rtcp_build_twcc(0xAAAA, 0xBBBB, 100, 5, 42, 1, body.view_of(), mut pkt)
+    // 20 + 5 = 25 -> padded to 28 bytes (padding bit 0x20 set, pad=3)
+    assert total == 28
+    assert (pkt.view_of()[0] & 0x20) == 0x20
+
+    let fb: TwccFeedback = match rtcp_parse_twcc(pkt.view_of()) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            TwccFeedback { base_seq: 0, pkt_count: 0, ref_time_24: 0, fb_pkt_count: 0, packets: Vec.new() }
+        }
+    }
+    assert fb.packets.len() == 5
+    assert fb.packets[0] == TwccPktStatus { seq: 100, received: true, delta_us: 500 }
+    assert fb.packets[1] == TwccPktStatus { seq: 101, received: false, delta_us: 0 }
+    assert fb.packets[2] == TwccPktStatus { seq: 102, received: true, delta_us: 1500 }
+    assert fb.packets[3] == TwccPktStatus { seq: 103, received: false, delta_us: 0 }
+    assert fb.packets[4] == TwccPktStatus { seq: 104, received: true, delta_us: 4000 }
+}
+
+test "rtcp_parse_twcc 2-bit status vector with signed negative delta" {
+    let body: std.bytes.Bytes = std.bytes.Bytes.new()
+    // s_bit=1 (0xC000), 4 symbols: [1, 2, 3, 2]
+    // bits 13..12 = 1 (0x1000), 11..10 = 2 (0x0800), 9..8 = 3 (0x0300), 7..6 = 2 (0x0080)
+    // 0xC000 | 0x1000 | 0x0800 | 0x0300 | 0x0080 = 0xDB80
+    body.push_u16_be(0xDB80)
+    // pkt 0 (sym=1): 4 -> +1000 us
+    body.push_byte(4)
+    // pkt 1 (sym=2): +256 (0x0100) -> +64000 us (cum 65000)
+    body.push_u16_be(0x0100)
+    // pkt 2 (sym=3): 0 bytes, not received
+    // pkt 3 (sym=2): -4 (0xFFFC) -> -1000 us (cum 64000)
+    body.push_u16_be(0xFFFC)
+
+    let pkt: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp_build_twcc(0x10, 0x20, 500, 4, 77, 2, body.view_of(), mut pkt)
+
+    let fb: TwccFeedback = match rtcp_parse_twcc(pkt.view_of()) {
+        .Some(v) => v,
+        .None => {
+            assert false
+            TwccFeedback { base_seq: 0, pkt_count: 0, ref_time_24: 0, fb_pkt_count: 0, packets: Vec.new() }
+        }
+    }
+    assert fb.packets.len() == 4
+    assert fb.packets[0] == TwccPktStatus { seq: 500, received: true, delta_us: 1000 }
+    assert fb.packets[1] == TwccPktStatus { seq: 501, received: true, delta_us: 65000 }
+    assert fb.packets[2] == TwccPktStatus { seq: 502, received: false, delta_us: 0 }
+    assert fb.packets[3] == TwccPktStatus { seq: 503, received: true, delta_us: 64000 }
+}
+
+test "rtcp_parse_twcc rejects malformed and truncated packets" {
+    // Empty & short
+    let empty: std.bytes.Bytes = std.bytes.Bytes.new()
+    assert match rtcp_parse_twcc(empty.view_of()) { .Some(_) => false, .None => true }
+
+    let short: std.bytes.Bytes = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < 19 {
+        short.push_byte(0)
+        i = i + 1
+    }
+    assert match rtcp_parse_twcc(short.view_of()) { .Some(_) => false, .None => true }
+
+    // Wrong version / pt / fmt
+    let bad_hdr: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp_build_twcc(1, 2, 10, 1, 1, 0, empty.view_of(), mut bad_hdr)
+    bad_hdr.set(0, 0x4F) // v=1
+    assert match rtcp_parse_twcc(bad_hdr.view_of()) { .Some(_) => false, .None => true }
+
+    let bad_pt: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp_build_twcc(1, 2, 10, 1, 1, 0, empty.view_of(), mut bad_pt)
+    bad_pt.set(1, RTCP_PT_RR)
+    assert match rtcp_parse_twcc(bad_pt.view_of()) { .Some(_) => false, .None => true }
+
+    // pkt_count == 0 or > 2048
+    let zero_cnt: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp_build_twcc(1, 2, 10, 0, 1, 0, empty.view_of(), mut zero_cnt)
+    assert match rtcp_parse_twcc(zero_cnt.view_of()) { .Some(_) => false, .None => true }
+
+    let too_many: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp_build_twcc(1, 2, 10, 2049, 1, 0, empty.view_of(), mut too_many)
+    assert match rtcp_parse_twcc(too_many.view_of()) { .Some(_) => false, .None => true }
+
+    // Run-length chunk with run=0
+    let zero_run_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    zero_run_body.push_u16_be(0x2000)
+    let zero_run: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp_build_twcc(1, 2, 10, 1, 1, 0, zero_run_body.view_of(), mut zero_run)
+    assert match rtcp_parse_twcc(zero_run.view_of()) { .Some(_) => false, .None => true }
+
+    // Truncated delta (chunk says 1 packet received with 1-byte delta, but no delta byte)
+    let trunc_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    trunc_body.push_u16_be(0x2001)
+    let trunc_delta: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp_build_twcc(1, 2, 10, 1, 1, 0, trunc_body.view_of(), mut trunc_delta)
+    assert match rtcp_parse_twcc(trunc_delta.view_of()) { .Some(_) => false, .None => true }
+
+    // Truncated 2-byte delta (only 1 delta byte present)
+    let trunc2_body: std.bytes.Bytes = std.bytes.Bytes.new()
+    trunc2_body.push_u16_be(0x4001)
+    trunc2_body.push_byte(0x11)
+    let trunc2_delta: std.bytes.Bytes = std.bytes.Bytes.new()
+    rtcp_build_twcc(1, 2, 10, 1, 1, 0, trunc2_body.view_of(), mut trunc2_delta)
+    assert match rtcp_parse_twcc(trunc2_delta.view_of()) { .Some(_) => false, .None => true }
+
+    // Truncated by padding: 20-byte hdr + 2-byte chunk (sym=1, run=1) + 2-byte padding (last byte = 2)
+    // Without stripping padding, bytes[22] would look like a delta byte; with padding stripped, delta is missing.
+    let pad_trunc: std.bytes.Bytes = std.bytes.Bytes.new()
+    pad_trunc.push_byte(0x80 | 0x20 | RTCP_FMT_TWCC)
+    pad_trunc.push_byte(RTCP_PT_RTPFB)
+    pad_trunc.push_u16_be(5) // 24 bytes total
+    pad_trunc.push_u32_be(1)
+    pad_trunc.push_u32_be(2)
+    pad_trunc.push_u16_be(10)
+    pad_trunc.push_u16_be(1)
+    pad_trunc.push_u32_be(1 << 8)
+    pad_trunc.push_u16_be(0x2001)
+    pad_trunc.push_byte(0x00)
+    pad_trunc.push_byte(2)
+    assert match rtcp_parse_twcc(pad_trunc.view_of()) { .Some(_) => false, .None => true }
+}
+
+test "rtp_stamp_twcc_seq writes big-endian seq and checks bounds" {
+    let sender: RtpSender = rtp_sender_new(0x12345678, 96, 1180)
+    rtp_sender_set_twcc(mut sender, 4)
+    let pkt: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_rtp_header(sender, false, 1, 90000, mut pkt)
+    let off: u8 = rtp_sender_twcc_offset(sender)
+
+    assert !rtp_stamp_twcc_seq(mut pkt, 15, 0x1234)
+    assert !rtp_stamp_twcc_seq(mut pkt, (pkt.len() - 1).to_u8(), 0x1234)
+    assert rtp_stamp_twcc_seq(mut pkt, off, 0xBEEF)
+
+    let hdr: RtpHeader = match (try parse_rtp_header(pkt.view_of())) {
+        Ok(h) => h
+        Err(_) => {
+            assert false
+            RtpHeader {
+                version: 0, padding: false, has_ext: false, csrc_count: 0, marker: false,
+                pt: 0, seq: 0, timestamp: 0, ssrc: 0, header_len: 0,
+                has_playout_delay: false, playout_delay_ext_id: 0, playout_delay_min_10ms: 0, playout_delay_max_10ms: 0,
+                has_twcc: false, twcc_ext_id: 0, twcc_seq: 0, twcc_offset: 0,
+            }
+        }
+    }
+    assert hdr.has_twcc
+    assert hdr.twcc_seq == 0xBEEF
+}

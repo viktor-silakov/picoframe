@@ -192,6 +192,144 @@ test "capture_poll_frame returns None after exhausting -2 retries" {
     }
 }
 
+priv layer CapturePoller.SteadyIntoMock: CapturePoller {
+    let poll_calls: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
+
+    fn capture_peek_len(_handle: i64) -> i32 {
+        assert false
+        -1
+    }
+
+    fn capture_poll_frame(
+        handle: i64,
+        mut buf: Vec<u8>,
+        mut pts_us_out: [i64; 1],
+        mut keyframe_out: [i32; 1],
+    ) -> i32 {
+        if handle <= 0 {
+            return -1
+        }
+        let n = std.cell.Cell.get(poll_calls)
+        std.cell.Cell.set(poll_calls, n + 1)
+        if n == 1 {
+            return 0
+        }
+        if buf.len() < 5 {
+            return -2
+        }
+        buf[0] = 0xAA
+        buf[1] = 0xBB
+        buf[2] = 0xCC
+        buf[3] = 0xDD
+        buf[4] = 0xEE
+        pts_us_out[0] = if n == 0 { 1000 } else { 2000 }
+        keyframe_out[0] = if n == 0 { 1 } else { 0 }
+        5
+    }
+}
+
+priv layer CapturePoller.GrowIntoMock: CapturePoller {
+    let peek_calls: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
+    let poll_calls: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
+
+    fn capture_peek_len(handle: i64) -> i32 {
+        let n = std.cell.Cell.get(peek_calls)
+        assert n == 0
+        std.cell.Cell.set(peek_calls, n + 1)
+        if handle <= 0 { -1 } else { 300000 }
+    }
+
+    fn capture_poll_frame(
+        handle: i64,
+        mut buf: Vec<u8>,
+        mut pts_us_out: [i64; 1],
+        mut keyframe_out: [i32; 1],
+    ) -> i32 {
+        if handle <= 0 {
+            return -1
+        }
+        let n = std.cell.Cell.get(poll_calls)
+        assert n <= 1
+        std.cell.Cell.set(poll_calls, n + 1)
+        if buf.len() < 300000 {
+            return -2
+        }
+        buf[0] = 0x11
+        buf[299999] = 0x99
+        pts_us_out[0] = 777
+        keyframe_out[0] = 1
+        300000
+    }
+}
+
+test "capture_poll_frame_into steady-state reuses buffer with zero peek calls" {
+    provide { CapturePoller.SteadyIntoMock } {
+        let buf: Vec<u8> = []
+        let r1 = capture_poll_frame_into_with_poller(7, mut buf)?
+        match r1 {
+            .Some(meta) => {
+                assert meta.len == 5
+                assert meta.pts_us == 1000
+                assert meta.is_keyframe
+                assert buf.len() == 262144
+                assert buf[0] == 0xAA
+                assert buf[4] == 0xEE
+            }
+            .None => assert false,
+        }
+
+        let r2 = capture_poll_frame_into_with_poller(7, mut buf)?
+        assert r2 is .None
+        assert buf.len() == 262144
+
+        let r3 = capture_poll_frame_into_with_poller(7, mut buf)?
+        match r3 {
+            .Some(meta) => {
+                assert meta.len == 5
+                assert meta.pts_us == 2000
+                assert !meta.is_keyframe
+                assert buf.len() == 262144
+                assert buf[0] == 0xAA
+                assert buf[4] == 0xEE
+            }
+            .None => assert false,
+        }
+
+        let r_bad = try { capture_poll_frame_into_with_poller(-1, mut buf)? }
+        assert r_bad.is_err()
+    }
+}
+
+test "capture_poll_frame_into peeks and grows buffer on -2" {
+    provide { CapturePoller.GrowIntoMock } {
+        let buf: Vec<u8> = []
+        let res = capture_poll_frame_into_with_poller(7, mut buf)?
+        match res {
+            .Some(meta) => {
+                assert meta.len == 300000
+                assert meta.pts_us == 777
+                assert meta.is_keyframe
+                assert buf.len() >= 300000
+                assert buf[0] == 0x11
+                assert buf[299999] == 0x99
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "audio_poll_packet_into invalid handle fails safely" {
+    provide { MacSys } {
+        let buf: Vec<u8> = []
+        let a0 = try { audio_poll_packet_into(0, mut buf)? }
+        assert a0.is_err()
+        assert buf.len() == 4096
+        let a_neg = try { audio_poll_packet_into(-42, mut buf)? }
+        assert a_neg.is_err()
+        assert buf.len() == 4096
+    }
+}
+
 test "open_viewer returns false for empty or invalid URL without opening a window" {
     provide { MacSys } {
         assert !open_viewer("", "test")

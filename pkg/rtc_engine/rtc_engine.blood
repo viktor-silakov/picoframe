@@ -7,8 +7,19 @@ priv const RTX_CACHE_CAP: u64 = 2048
 priv const MAX_UDP_RECV_BYTES: u64 = 2048
 priv const MAX_TCP_FRAME_LEN: u64 = 16384
 priv const MAX_TCP_TX_BUF_BYTES: u64 = 262144
+priv const PACE_IMMEDIATE_PKTS: u64 = 24
+priv const PACE_BURST_CAP_BYTES: i64 = 32768
+priv const PACE_MIN_RATE_BPS: u64 = 8000000
+priv const PACE_MAX_QUEUE: u64 = 1024
 priv const CC_ALG_HMAC_SHA1: u32 = 0
 priv const CC_ALG_HMAC_SHA256: u32 = 2
+
+@derive(Copy)
+priv struct PacedPkt {
+    seq: u16,
+    twcc_seq: u16,
+    has_twcc: bool,
+}
 
 @derive(Copy)
 pub struct RtcSessionStats {
@@ -85,6 +96,14 @@ pub linear struct RtcSession {
     priv initial_rtt_applied: bool,
     priv rr_has_prev_seq: bool,
     priv rr_prev_high_seq: u32,
+    priv recv_buf: std.bytes.Bytes,
+    priv twcc_seq: u16,
+    priv twcc_sent_ring: Vec<BweSentPkt>,
+    priv has_twcc_feedback: bool,
+    priv pace_queue: Vec<PacedPkt>,
+    priv pace_head: u64,
+    priv pace_budget_bytes: i64,
+    priv pace_last_ns: u64,
 }
 
 // ---- Hex, random, and crypto helpers ----
@@ -920,8 +939,70 @@ priv fn handle_rtcp_packet(
         rtp_sender_update_playout_delay(mut sess.rtp_sender, ev.rtt_ms)
         sess.stats.target_bitrate_bps = sess.bwe.target_bps
     }
+    if ev.got_twcc && ev.twcc_len >= 20 && ev.twcc_offset + ev.twcc_len <= buf.len() {
+        let twcc_slice: [u8] = buf.view_of()[ev.twcc_offset..ev.twcc_offset + ev.twcc_len]
+        match rtcp_parse_twcc(twcc_slice) {
+            .Some(fb) => {
+                sess.has_twcc_feedback = true
+                let ref_us: i64 = bwe_unwrap_ref_time_us(mut sess.bwe, fb.ref_time_24)
+                let acked_bytes: u64 = 0
+                let recv_cnt: u64 = 0
+                let lost_cnt: u64 = 0
+                let has_owd_sample: bool = false
+                let fb_min_owd_us: i64 = 0
+                let fb_last_owd_us: i64 = 0
+                let pi: u64 = 0
+                while pi < fb.packets.len() {
+                    let ps: TwccPktStatus = fb.packets[pi]
+                    let ridx: u64 = ps.seq.to_u64() & BWE_PKT_MASK
+                    if ridx < sess.twcc_sent_ring.len() {
+                        let slot: BweSentPkt = sess.twcc_sent_ring[ridx]
+                        if slot.valid && slot.twcc_seq == ps.seq.to_u64() && !slot.reported {
+                            sess.twcc_sent_ring[ridx] = BweSentPkt {
+                                twcc_seq: slot.twcc_seq,
+                                size_bytes: slot.size_bytes,
+                                valid: true,
+                                reported: true,
+                                loss_win_id: slot.loss_win_id,
+                                send_time_us: slot.send_time_us,
+                            }
+                            if ps.received {
+                                let recv_us: i64 = ref_us + ps.delta_us
+                                let owd_us: i64 = recv_us - slot.send_time_us
+                                if !has_owd_sample || owd_us < fb_min_owd_us {
+                                    fb_min_owd_us = owd_us
+                                }
+                                fb_last_owd_us = owd_us
+                                has_owd_sample = true
+                                acked_bytes = acked_bytes + slot.size_bytes
+                                recv_cnt = recv_cnt + 1
+                                burst_add_packet(mut sess.bwe, slot.send_time_us, recv_us)
+                            } else {
+                                lost_cnt = lost_cnt + 1
+                            }
+                        }
+                    }
+                    pi = pi + 1
+                }
+                if acked_bytes > 0 {
+                    ack_estimator_update(mut sess.bwe, now_us.to_i64(), acked_bytes)
+                }
+                if has_owd_sample {
+                    owd_update(mut sess.bwe, now_us.to_i64(), fb_min_owd_us, fb_last_owd_us, false)
+                }
+                if recv_cnt + lost_cnt > 0 {
+                    loss_controller_update(mut sess.bwe, now_us.to_i64(), recv_cnt, lost_cnt)
+                }
+                if has_owd_sample || recv_cnt > 0 {
+                    bwe_on_delay_feedback(mut sess.bwe, now_us.to_i64())
+                }
+                sess.stats.target_bitrate_bps = sess.bwe.target_bps
+            }
+            .None => {}
+        }
+    }
     if ev.rr_has_loss {
-        if sess.rr_has_prev_seq {
+        if !sess.has_twcc_feedback && sess.rr_has_prev_seq {
             let delta_expected: u64 = sub_u32_wrap(ev.rr_ext_high_seq, sess.rr_prev_high_seq).to_u64()
             if delta_expected > 0 && delta_expected <= 50000 {
                 let lost_cnt: u64 = (delta_expected * ev.rr_fraction_lost.to_u64()) / 256
@@ -1035,6 +1116,21 @@ pub fn rtc_session_new_ex(
         i = i + 1
     }
 
+    let empty_sent: BweSentPkt = BweSentPkt {
+        twcc_seq: 0,
+        size_bytes: 0,
+        valid: false,
+        reported: false,
+        loss_win_id: 0,
+        send_time_us: 0,
+    }
+    let twcc_sent_ring: Vec<BweSentPkt> = Vec.with_capacity(BWE_PKT_RING)
+    let ti: u64 = 0
+    while ti < BWE_PKT_RING {
+        twcc_sent_ring.push(empty_sent)
+        ti = ti + 1
+    }
+
     let bwe: Bwe = bwe_new(0, 0)
     let target_bps: u64 = bwe.target_bps
     let sender: RtpSender = rtp_sender_new(video_ssrc, 96, DEFAULT_MAX_PAYLOAD)
@@ -1091,6 +1187,14 @@ pub fn rtc_session_new_ex(
         initial_rtt_applied: false,
         rr_has_prev_seq: false,
         rr_prev_high_seq: 0,
+        recv_buf: std.bytes.Bytes.with_capacity(MAX_UDP_RECV_BYTES),
+        twcc_seq: 1,
+        twcc_sent_ring: twcc_sent_ring,
+        has_twcc_feedback: false,
+        pace_queue: Vec.new(),
+        pace_head: 0,
+        pace_budget_bytes: PACE_BURST_CAP_BYTES,
+        pace_last_ns: 0,
     }
 }
 
@@ -1287,12 +1391,109 @@ priv fn poll_tcp_accept_and_read(mut sess: RtcSession) -> bool needs { std.sys.N
     tcp_peer_closed
 }
 
+priv fn record_video_pkt_sent(mut sess: RtcSession, now_us: i64, wire_len: u64, item: PacedPkt) {
+    sent_estimator_update(mut sess.bwe, now_us, wire_len)
+    if item.has_twcc {
+        let ridx: u64 = item.twcc_seq.to_u64() & BWE_PKT_MASK
+        if ridx < sess.twcc_sent_ring.len() {
+            sess.twcc_sent_ring[ridx] = BweSentPkt {
+                twcc_seq: item.twcc_seq.to_u64(),
+                size_bytes: wire_len,
+                valid: true,
+                reported: false,
+                loss_win_id: sess.bwe.loss_win_id,
+                send_time_us: now_us,
+            }
+        }
+    }
+}
+
+priv fn flush_pace_queue(
+    mut sess: RtcSession,
+    now_ns: u64,
+    force_all: bool,
+    min_drain: u64,
+) -> u64 needs { std.sys.Net } {
+    if sess.pace_head >= sess.pace_queue.len() {
+        if sess.pace_queue.len() > 0 {
+            sess.pace_queue.clear()
+            sess.pace_head = 0
+        }
+        return 0
+    }
+    let pa: std.sys.SocketAddr = match sess.peer_addr {
+        .Some(a) => a,
+        .None => return 0,
+    }
+
+    if sess.pace_last_ns == 0 {
+        sess.pace_budget_bytes = PACE_BURST_CAP_BYTES
+        sess.pace_last_ns = now_ns
+    } else if now_ns > sess.pace_last_ns {
+        let elapsed_ns: u64 = now_ns - sess.pace_last_ns
+        let clamped_ns: u64 = if elapsed_ns > 100000000 { 100000000 } else { elapsed_ns }
+        let target_bps: u64 = sess.bwe.target_bps
+        let scaled_bps: u64 = (target_bps / 2) * 5
+        let pace_bps: u64 = if scaled_bps < PACE_MIN_RATE_BPS { PACE_MIN_RATE_BPS } else { scaled_bps }
+        let bytes_per_sec: u64 = pace_bps / 8
+        let add_bytes: u64 = (clamped_ns * bytes_per_sec) / 1000000000
+        let next_b: i64 = sess.pace_budget_bytes + add_bytes.to_i64()
+        sess.pace_budget_bytes = if next_b > PACE_BURST_CAP_BYTES { PACE_BURST_CAP_BYTES } else { next_b }
+        sess.pace_last_ns = now_ns
+    }
+
+    let now_us: i64 = (now_ns / 1000).to_i64()
+    let sent_now: u64 = 0
+    let drained: u64 = 0
+    while sess.pace_head < sess.pace_queue.len() {
+        if !force_all && drained >= min_drain && sess.pace_budget_bytes <= 0 {
+            break
+        }
+        let item: PacedPkt = sess.pace_queue[sess.pace_head]
+        sess.pace_head = sess.pace_head + 1
+        drained = drained + 1
+        let slot_idx: u64 = item.seq.to_u64() % RTX_CACHE_CAP
+        if slot_idx < sess.rtx_cache.len() {
+            let cached: [u8] = sess.rtx_cache[slot_idx].view_of()
+            if cached.len() >= RTP_HDR_LEN && rd_be16(cached, 2) == item.seq {
+                let wire_len: u64 = cached.len()
+                if send_media_udp(mut sess, pa, cached) {
+                    sent_now = sent_now + 1
+                    sess.pace_budget_bytes = sess.pace_budget_bytes - wire_len.to_i64()
+                    record_video_pkt_sent(mut sess, now_us, wire_len, item)
+                }
+            }
+        }
+    }
+
+    if sess.pace_head >= sess.pace_queue.len() {
+        sess.pace_queue.clear()
+        sess.pace_head = 0
+    }
+    sent_now
+}
+
+pub fn rtc_session_pace_pending(sess: RtcSession) -> u64 {
+    if sess.pace_head >= sess.pace_queue.len() {
+        0
+    } else {
+        sess.pace_queue.len() - sess.pace_head
+    }
+}
+
+pub fn rtc_session_flush_pacer(mut sess: RtcSession, force_all: bool) -> u64 needs { std.sys.Net } {
+    flush_pace_queue(mut sess, std.perf.now_ns(), force_all, 0)
+}
+
 pub fn rtc_session_poll_udp(mut sess: RtcSession, max_packets: u64) -> Vec<Vec<u8>> needs { std.sys.Net, DtlsCryptoSys, CryptoSys } {
     if sess.tcp_conn.is_some() && sess.tcp_tx_buf.len() > 0 {
         let _ = flush_tcp_tx(mut sess)
     }
+    if sess.pace_head < sess.pace_queue.len() {
+        let _ = flush_pace_queue(mut sess, std.perf.now_ns(), false, 0)
+    }
     let out_payloads: Vec<Vec<u8>> = Vec.new()
-    let recv_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(MAX_UDP_RECV_BYTES)
+    let recv_buf: std.bytes.Bytes = std.mem.replace(mut sess.recv_buf, std.bytes.Bytes.new())
     let count: u64 = 0
     while count < max_packets {
         recv_buf.clear()
@@ -1304,6 +1505,7 @@ pub fn rtc_session_poll_udp(mut sess: RtcSession, max_packets: u64) -> Vec<Vec<u
         dispatch_packet(mut sess, recv_buf.view_of(), info.addr, false, mut out_payloads)
         count = count + 1
     }
+    sess.recv_buf = move recv_buf
 
     if sess.tcp_listener.is_some() || sess.tcp_conn.is_some() {
         let tcp_peer_closed: bool = poll_tcp_accept_and_read(mut sess)
@@ -1384,31 +1586,62 @@ pub fn rtc_session_send_video_frame(mut sess: RtcSession, annexb_nalus: [u8], rt
     sess.video_seq = sess.rtp_sender.seq
 
     let sent_pkts: u64 = 0
-    let now_us: i64 = (std.perf.now_ns() / 1000).to_i64()
+    let protected_cnt: u64 = 0
+    let now_ns: u64 = std.perf.now_ns()
+    let now_us: i64 = (now_ns / 1000).to_i64()
+    let twcc_off: u8 = rtp_sender_twcc_offset(sess.rtp_sender)
+    let pending: u64 = rtc_session_pace_pending(sess)
+    let immediate_fast_path: bool = pending == 0 && pkts.len() <= PACE_IMMEDIATE_PKTS
+
+    if !immediate_fast_path && pending + pkts.len() > PACE_MAX_QUEUE {
+        let overflow: u64 = (pending + pkts.len()) - PACE_MAX_QUEUE
+        let _ = flush_pace_queue(mut sess, now_ns, false, overflow)
+    }
+
     let i: u64 = 0
     while i < pkts.len() {
         let seq: u16 = if pkts[i].len() >= RTP_HDR_LEN { rd_be16(pkts[i].view_of(), 2) } else { 0 }
+        let has_twcc: bool = false
+        let tseq: u16 = 0
+        if twcc_off > 0 && rtp_stamp_twcc_seq(mut pkts[i], twcc_off, sess.twcc_seq) {
+            tseq = sess.twcc_seq
+            sess.twcc_seq = add_u16_wrap(tseq, 1)
+            has_twcc = true
+        }
         let protected: bool = match (try protect_rtp(mut tx, mut pkts[i])) {
             .Ok(_) => true,
             .Err(_) => false,
         }
         if protected {
+            protected_cnt = protected_cnt + 1
             let moved_pkt: std.bytes.Bytes = std.mem.replace(mut pkts[i], std.bytes.Bytes.new())
             let wire_vec: Vec<u8> = std.bytes.Bytes.into_vec(move moved_pkt)
             let wire_len: u64 = wire_vec.len()
             let slot_idx: u64 = seq.to_u64() % RTX_CACHE_CAP
             sess.rtx_cache[slot_idx] = move wire_vec
-            let cached: [u8] = sess.rtx_cache[slot_idx].view_of()
-            if send_media_udp(mut sess, pa, cached) {
-                sent_pkts = sent_pkts + 1
-                sent_estimator_update(mut sess.bwe, now_us, wire_len)
+            let item: PacedPkt = PacedPkt {
+                seq: seq,
+                twcc_seq: tseq,
+                has_twcc: has_twcc,
+            }
+            if immediate_fast_path {
+                let cached: [u8] = sess.rtx_cache[slot_idx].view_of()
+                if send_media_udp(mut sess, pa, cached) {
+                    sent_pkts = sent_pkts + 1
+                    record_video_pkt_sent(mut sess, now_us, wire_len, item)
+                }
+            } else {
+                sess.pace_queue.push(item)
             }
         }
         i = i + 1
     }
 
     sess.srtp_tx = .Some(tx)
-    if sent_pkts > 0 {
+    if !immediate_fast_path {
+        sent_pkts = flush_pace_queue(mut sess, now_ns, false, 0)
+    }
+    if protected_cnt > 0 {
         sess.stats.frames_sent = sess.stats.frames_sent + 1
         if is_keyframe {
             sess.keyframe_requested = false

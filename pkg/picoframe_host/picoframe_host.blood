@@ -73,6 +73,8 @@ pub linear struct ActiveSession {
     pub first_audio_pts_us: i64,
     pub last_recv_packets: u64,
     pub last_recv_ns: u64,
+    pub video_poll_buf: Vec<u8>,
+    pub audio_poll_buf: Vec<u8>,
 }
 
 pub linear struct HostState {
@@ -1193,13 +1195,13 @@ pub fn compute_adapted_bitrate_kbps(
     }
 }
 
-priv fn drain_audio_packets(handle: i64, max_packets: u64) needs { tr_macos.MacSys } {
+priv fn drain_audio_packets(handle: i64, mut buf: Vec<u8>, max_packets: u64) needs { tr_macos.MacSys } {
     if handle <= 0i64 {
         return
     }
     let i: u64 = 0u64
     while i < max_packets {
-        match (try tr_macos.audio_poll_packet(handle)) {
+        match (try tr_macos.audio_poll_packet_into(handle, mut buf)) {
             .Ok(.Some(_)) => {}
             _ => break,
         }
@@ -1232,13 +1234,13 @@ priv fn tick_one_session(
 
         let vf: u64 = 0u64
         while vf < 8u64 {
-            match (try tr_macos.capture_poll_frame(sess.capture_handle)) {
-                .Ok(.Some(frame)) => {
+            match (try tr_macos.capture_poll_frame_into(sess.capture_handle, mut sess.video_poll_buf)) {
+                .Ok(.Some(meta)) => {
                     if sess.first_video_pts_us < 0i64 {
-                        sess.first_video_pts_us = frame.pts_us
+                        sess.first_video_pts_us = meta.pts_us
                     }
-                    let ts: u32 = rtp_ts_from_pts_us(sess.video_rtp_ts, sess.first_video_pts_us, frame.pts_us, 90u64)
-                    let _ = rtc_session_send_video_frame(mut sess.rtc, frame.data.view_of(), ts, frame.is_keyframe)
+                    let ts: u32 = rtp_ts_from_pts_us(sess.video_rtp_ts, sess.first_video_pts_us, meta.pts_us, 90u64)
+                    let _ = rtc_session_send_video_frame(mut sess.rtc, sess.video_poll_buf.view_of()[0..meta.len], ts, meta.is_keyframe)
                 }
                 _ => break,
             }
@@ -1248,13 +1250,13 @@ priv fn tick_one_session(
         if sess.audio_enabled {
             let af: u64 = 0u64
             while af < 8u64 {
-                match (try tr_macos.audio_poll_packet(sess.capture_handle)) {
-                    .Ok(.Some(pkt)) => {
+                match (try tr_macos.audio_poll_packet_into(sess.capture_handle, mut sess.audio_poll_buf)) {
+                    .Ok(.Some(meta)) => {
                         if sess.first_audio_pts_us < 0i64 {
-                            sess.first_audio_pts_us = pkt.pts_us
+                            sess.first_audio_pts_us = meta.pts_us
                         }
-                        let ts: u32 = rtp_ts_from_pts_us(sess.audio_rtp_ts, sess.first_audio_pts_us, pkt.pts_us, 48u64)
-                        let _ = rtc_session_send_audio_packet(mut sess.rtc, pkt.data.view_of(), ts)
+                        let ts: u32 = rtp_ts_from_pts_us(sess.audio_rtp_ts, sess.first_audio_pts_us, meta.pts_us, 48u64)
+                        let _ = rtc_session_send_audio_packet(mut sess.rtc, sess.audio_poll_buf.view_of()[0..meta.len], ts)
                     }
                     _ => break,
                 }
@@ -1262,7 +1264,7 @@ priv fn tick_one_session(
             }
         } else if sess.audio_capture_active {
             // Drain stale buffered packets so the audio ring does not fill while muted.
-            drain_audio_packets(sess.capture_handle, 8u64)
+            drain_audio_packets(sess.capture_handle, mut sess.audio_poll_buf, 8u64)
         }
     }
 
@@ -1928,6 +1930,8 @@ priv fn handle_offer_post(
         first_audio_pts_us: -1i64,
         last_recv_packets: 0u64,
         last_recv_ns: std.perf.now_ns(),
+        video_poll_buf: Vec.new<u8>(),
+        audio_poll_buf: Vec.new<u8>(),
     }
     state.sessions.push_linear(move active)
     sync_host_audio_mute(mut state)
@@ -2156,9 +2160,9 @@ priv fn handle_session_request(
                 if sess.capture_handle > 0i64 {
                     if !want_audio {
                         // Keep audio capture active so unmuting later resumes with zero video interruption.
-                        drain_audio_packets(sess.capture_handle, 64u64)
+                        drain_audio_packets(sess.capture_handle, mut sess.audio_poll_buf, 64u64)
                     } else if sess.audio_capture_active {
-                        drain_audio_packets(sess.capture_handle, 64u64)
+                        drain_audio_packets(sess.capture_handle, mut sess.audio_poll_buf, 64u64)
                     } else {
                         restart_session_capture(mut sess)
                         if sess.capture_handle > 0i64 {
