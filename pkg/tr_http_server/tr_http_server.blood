@@ -159,21 +159,32 @@ priv fn find_ascii_ci(haystack: str, needle: str) -> Option<u64> {
     .None
 }
 
+pub const MAX_RETAINED_CONN_BUF_CAP: u64 = 65536u64
+
 priv fn consume_bytes_prefix(mut buf: std.bytes.Bytes, n: u64) {
     let total: u64 = buf.len()
     if n == 0 {
         return
     }
     if n >= total {
-        buf.clear()
+        if buf.cap() > MAX_RETAINED_CONN_BUF_CAP {
+            buf = std.bytes.Bytes.with_capacity(4096)
+        } else {
+            buf.clear()
+        }
         return
     }
     let rem_len: u64 = total - n
-    let tmp = std.bytes.Bytes.with_capacity(rem_len)
+    let alloc_cap: u64 = if rem_len > 4096 { rem_len } else { 4096 }
+    let tmp = std.bytes.Bytes.with_capacity(alloc_cap)
     let view: [u8] = buf.view_of()
     tmp.push_bytes(view[n..total])
-    buf.clear()
-    buf.push_bytes(tmp.view_of())
+    if buf.cap() > MAX_RETAINED_CONN_BUF_CAP {
+        buf = move tmp
+    } else {
+        buf.clear()
+        buf.push_bytes(tmp.view_of())
+    }
 }
 
 // ---------- MIME & static assets ----------
@@ -802,9 +813,14 @@ priv fn flush_conn_write(mut conn: HttpConn) -> (bool, u64) needs { std.sys.Net 
             }
         }
     }
-    conn.write_buf.clear()
+    conn.write_buf = std.bytes.Bytes.new()
     conn.write_off = 0u64
     conn.write_start_ns = 0u64
+    if total > 0u64 && !conn.close_after_write && conn.read_buf.len() > 0u64 {
+        let resume_ns: u64 = std.perf.now_ns()
+        conn.header_start_ns = resume_ns
+        conn.req_start_ns = resume_ns
+    }
     let done: u64 = if total > 0 { 1u64 } else { 0u64 }
     (!conn.close_after_write, done)
 }
@@ -833,7 +849,7 @@ priv fn enqueue_precheck_response(mut conn: HttpConn, is_head: bool, resp: HttpR
     conn.write_off = 0u64
     conn.write_start_ns = std.perf.now_ns()
     conn.close_after_write = true
-    conn.read_buf.clear()
+    conn.read_buf = std.bytes.Bytes.new()
     reset_conn_req_state(mut conn)
 }
 
@@ -842,7 +858,7 @@ priv fn enqueue_precheck_error(mut conn: HttpConn, status: i64, message: str, co
     conn.write_off = 0u64
     conn.write_start_ns = std.perf.now_ns()
     conn.close_after_write = true
-    conn.read_buf.clear()
+    conn.read_buf = std.bytes.Bytes.new()
     reset_conn_req_state(mut conn)
 }
 
@@ -1096,7 +1112,7 @@ priv fn process_conn_requests(
                 conn.write_off = 0u64
                 conn.write_start_ns = std.perf.now_ns()
                 conn.close_after_write = true
-                conn.read_buf.clear()
+                conn.read_buf = std.bytes.Bytes.new()
                 let (ok, done) = flush_conn_write(mut conn)
                 completed = completed + done
                 return ProcessResult {

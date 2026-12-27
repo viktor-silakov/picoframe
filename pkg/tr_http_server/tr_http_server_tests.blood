@@ -918,3 +918,83 @@ test "R2-S2-P1-1: pipelined large-response request plus second request complete 
         }
     }
 }
+
+test "R3-S2-P1-1: consume_bytes_prefix shrinks oversized keep-alive read buffers" {
+    // Full consume after large upload shrinks capacity back down <= MAX_RETAINED_CONN_BUF_CAP
+    let big = std.bytes.Bytes.zeroed(262144u64)
+    assert big.cap() >= 262144u64
+    consume_bytes_prefix(mut big, 262144u64)
+    assert big.len() == 0u64
+    assert big.cap() <= MAX_RETAINED_CONN_BUF_CAP
+
+    // Partial consume (pipelined trailing request after large upload) also releases oversized buffer
+    let big2 = std.bytes.Bytes.zeroed(262144u64)
+    big2.push_bytes(std.bytes.of_str("GET /next HTTP/1.1\r\n").view_of())
+    assert big2.cap() >= 262144u64
+    consume_bytes_prefix(mut big2, 262144u64)
+    assert big2.len() == 20u64
+    assert big2.cap() <= MAX_RETAINED_CONN_BUF_CAP
+    assert std.text.from_utf8_slice(big2.view_of())? == "GET /next HTTP/1.1\r\n"
+}
+
+test "R3-S2-P1-1 & R3-S2-P1-2: flush_conn_write drops oversized write_buf and refreshes pipelined read deadlines" {
+    provide { std.sys.Net.Live } {
+        let listener: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let _ = try std.sys.Net.set_nonblocking(listener, false)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let peer_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+        defer std.sys.Net.close_quiet(move peer_fd)
+        let srv_fd: std.os.Fd = std.sys.Net.accept(listener)?
+        let _nb = try std.sys.Net.set_nonblocking(srv_fd, true)
+
+        let now: u64 = std.perf.now_ns()
+        let stale: u64 = if now > 10_000_000_000u64 { now - 10_000_000_000u64 } else { 1u64 }
+        let conn = HttpConn {
+            id: 1u64,
+            fd: move srv_fd,
+            is_direct: false,
+            read_buf: std.bytes.Bytes.from_vec(std.bytes.of_str("GET /partial")),
+            write_buf: std.bytes.Bytes.zeroed(131072u64),
+            write_off: 131072u64 - 16u64,
+            peer_closed: false,
+            close_after_write: false,
+            want_write: true,
+            created_ns: stale,
+            last_activity_ns: now,
+            header_start_ns: stale,
+            req_start_ns: stale,
+            write_start_ns: now,
+            requests_served: 1u64,
+            prechecked: false,
+            is_upload_req: false,
+            expected_total_bytes: 0u64,
+            reserved_upload_bytes: 0u64,
+        }
+        assert conn.write_buf.cap() >= 131072u64
+        let (keep_alive, done) = flush_conn_write(mut conn)
+        assert keep_alive
+        assert done == 1u64
+        // Oversized write_buf released
+        assert conn.write_buf.len() == 0u64
+        assert conn.write_buf.cap() <= MAX_RETAINED_CONN_BUF_CAP
+        // Stale pipelined read deadlines refreshed to resume time so sweep does not immediately kill conn
+        assert conn.header_start_ns >= now
+        assert conn.req_start_ns >= now
+        let check_now: u64 = std.perf.now_ns()
+        assert !is_conn_timed_out(
+            conn.created_ns,
+            conn.last_activity_ns,
+            conn.header_start_ns,
+            conn.req_start_ns,
+            conn.write_start_ns,
+            false,
+            true,
+            conn.read_buf.len() > 0u64,
+            false,
+            check_now,
+        )
+        let HttpConn { fd: close_fd, .. } = move conn
+        std.sys.Net.close_quiet(move close_fd)
+    }
+}
