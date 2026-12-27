@@ -460,6 +460,18 @@ pub fn bwe_on_initial_rtt(move bwe: Bwe, rtt_ms: f64) -> InitialRttResult {
     InitialRttResult { bwe: bwe, updated_target_bps: .Some(out) }
 }
 
+pub fn bwe_on_rr_healthy_probe(mut bwe: Bwe, now_us: i64) {
+    if bwe.last_decrease_us > 0 && now_us > bwe.last_decrease_us && (now_us - bwe.last_decrease_us) < 2000000 {
+        return
+    }
+    let next_f: f64 = bwe.delay_target_bps.to_f64() * 1.12
+    let min_step: f64 = bwe.delay_target_bps.to_f64() + 500000.0
+    let candidate: f64 = if next_f > min_step { next_f } else { min_step }
+    bwe.delay_target_bps = clamp_bps(candidate, bwe.min_bps, bwe.max_bps)
+    let combined: u64 = u64_min(bwe.delay_target_bps, bwe.loss_target_bps)
+    bwe.target_bps = clamp_bps(combined.to_f64(), bwe.min_bps, bwe.max_bps)
+}
+
 // ---- Rate estimators (bwe/rate.h) ----
 
 priv fn rate_window_estimate(

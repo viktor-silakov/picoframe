@@ -23,6 +23,27 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/socket.h>
+
+int32_t tr_mac_tune_udp_socket(int32_t fd) {
+    if (fd < 0) return -1;
+    const int sizes[3] = { 1048576, 524288, 262144 };
+    int ok = 0;
+    for (int i = 0; i < 3; i++) {
+        int sz = sizes[i];
+        if (setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) {
+            ok = 1;
+            break;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        int sz = sizes[i];
+        if (setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) {
+            break;
+        }
+    }
+    return ok ? 0 : -1;
+}
 
 // ── Displays ────────────────────────────────────────────────────────────────
 
@@ -1505,7 +1526,7 @@ static void tr_vt_output_cb(
             VTSessionSetProperty(vt, kVTCompressionPropertyKey_AverageBitRate, num);
             CFRelease(num);
         }
-        NSArray *dataRateLimits = @[@(((double)clampedKbps * 1000.0 / 8.0) * 1.5), @(1.0)];
+        NSArray *dataRateLimits = @[@(((double)clampedKbps * 1000.0 / 8.0) * 2.5), @(1.0)];
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
         CFRelease(vt);
     }
@@ -1725,13 +1746,14 @@ int64_t tr_mac_capture_start_ex(
         }
 
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_RealTime, kCFBooleanTrue);
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_PrioritizeEncodingSpeedOverQuality, kCFBooleanTrue);
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse);
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxFrameDelayCount, (__bridge CFNumberRef)@(1));
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(targetFps));
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_AverageBitRate, (__bridge CFNumberRef)@(kbps * 1000u));
-        NSArray *dataRateLimits = @[@(((double)kbps * 1000.0 / 8.0) * 1.5), @(1.0)];
+        NSArray *dataRateLimits = @[@(((double)kbps * 1000.0 / 8.0) * 2.5), @(1.0)];
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_DataRateLimits, (__bridge CFArrayRef)dataRateLimits);
-        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(targetFps * 2));
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(targetFps * 60));
         VTSessionSetProperty(
             vt,
             kVTCompressionPropertyKey_ProfileLevel,
@@ -1746,7 +1768,7 @@ int64_t tr_mac_capture_start_ex(
         cfg.height = h;
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         cfg.minimumFrameInterval = CMTimeMake(1, (int32_t)targetFps);
-        cfg.queueDepth = 3;
+        cfg.queueDepth = 5;
         cfg.showsCursor = (show_cursor != 0);
         if (wantAudio) {
             if (@available(macOS 13.0, *)) {

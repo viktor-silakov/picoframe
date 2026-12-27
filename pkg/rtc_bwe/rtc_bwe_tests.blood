@@ -202,3 +202,19 @@ test "loss_controller low-loss recovery increases target_bps back up" {
     assert b.loss_target_bps == 25000000
     assert b.target_bps == 8000000
 }
+
+test "bwe_on_initial_rtt and bwe_on_rr_healthy_probe ramp clean LAN up to max_bps" {
+    let b = bwe_new(500000, 30000000)
+    assert b.target_bps == 4000000
+    let res = bwe_on_initial_rtt(b, 8.0)
+    let b2 = res.bwe
+    assert b2.target_bps == 18000000
+    bwe_on_rr_healthy_probe(mut b2, 2000000)
+    assert b2.target_bps > 18000000
+    let i: u64 = 0
+    while i < 10 {
+        bwe_on_rr_healthy_probe(mut b2, 3000000 + (i * 1000000).to_i64())
+        i = i + 1
+    }
+    assert b2.target_bps == 30000000
+}

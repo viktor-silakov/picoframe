@@ -102,6 +102,7 @@ pub extern service MacSys {
         title_len: std.ffi.CSize,
         headless: i32,
     ) -> i32 = "tr_mac_open_viewer_ex";
+    fn tune_udp_socket(fd: i32) -> i32 = "tr_mac_tune_udp_socket";
 }
 
 @derive(Copy, Eq, std.Show)
@@ -492,4 +493,8 @@ pub fn open_viewer_ex(url: str, title: str, headless: bool) -> bool needs { MacS
         std.ffi.CSize.from_u64(title_bytes.len()),
         if headless { 1 } else { 0 },
     ) == 0
+}
+
+pub fn tune_udp_socket(fd: std.os.Fd) -> bool needs { MacSys } {
+    MacSys.tune_udp_socket(std.os.Fd.borrow(fd).raw_fd()) == 0
 }

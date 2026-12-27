@@ -82,6 +82,9 @@ pub linear struct RtcSession {
     priv fir_state: RtcpFirState,
     priv has_sdp_offer: bool,
     priv sdp_version: u32,
+    priv initial_rtt_applied: bool,
+    priv rr_has_prev_seq: bool,
+    priv rr_prev_high_seq: u32,
 }
 
 // ---- Hex, random, and crypto helpers ----
@@ -906,7 +909,31 @@ priv fn handle_rtcp_packet(
         sess.keyframe_requested = true
     }
     if ev.rtt_ms > 0.0 {
-        bwe_on_rtt(mut sess.bwe, ev.rtt_ms, now_us.to_i64())
+        if !sess.initial_rtt_applied {
+            let cur_bwe: Bwe = sess.bwe
+            let res: InitialRttResult = bwe_on_initial_rtt(cur_bwe, ev.rtt_ms)
+            sess.bwe = res.bwe
+            sess.initial_rtt_applied = true
+        } else {
+            bwe_on_rtt(mut sess.bwe, ev.rtt_ms, now_us.to_i64())
+        }
+        rtp_sender_update_playout_delay(mut sess.rtp_sender, ev.rtt_ms)
+        sess.stats.target_bitrate_bps = sess.bwe.target_bps
+    }
+    if ev.rr_has_loss {
+        if sess.rr_has_prev_seq {
+            let delta_expected: u64 = sub_u32_wrap(ev.rr_ext_high_seq, sess.rr_prev_high_seq).to_u64()
+            if delta_expected > 0 && delta_expected <= 50000 {
+                let lost_cnt: u64 = (delta_expected * ev.rr_fraction_lost.to_u64()) / 256
+                let recv_cnt: u64 = if delta_expected >= lost_cnt { delta_expected - lost_cnt } else { 0 }
+                loss_controller_update(mut sess.bwe, now_us.to_i64(), recv_cnt, lost_cnt)
+                if ev.rr_fraction_lost == 0 && sess.bwe.rtt_ms > 0.0 && sess.bwe.rtt_ms < 40.0 {
+                    bwe_on_rr_healthy_probe(mut sess.bwe, now_us.to_i64())
+                }
+            }
+        }
+        sess.rr_prev_high_seq = ev.rr_ext_high_seq
+        sess.rr_has_prev_seq = true
         sess.stats.target_bitrate_bps = sess.bwe.target_bps
     }
     if ev.got_nack {
@@ -1061,6 +1088,9 @@ pub fn rtc_session_new_ex(
         fir_state: rtcp_fir_state_new(),
         has_sdp_offer: false,
         sdp_version: 2,
+        initial_rtt_applied: false,
+        rr_has_prev_seq: false,
+        rr_prev_high_seq: 0,
     }
 }
 

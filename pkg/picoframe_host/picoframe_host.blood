@@ -7,7 +7,7 @@ priv const DEFAULT_HTTP_PORT: u16 = 17581u16
 priv const DEFAULT_TAILSCALE_PORT: u16 = 7443u16
 priv const DEFAULT_DIRECT_PORT: u16 = 7444u16
 priv const DEFAULT_BROADCAST_IP: str = "255.255.255.255"
-priv const DEFAULT_BITRATE_KBPS: u32 = 8000u32
+priv const DEFAULT_BITRATE_KBPS: u32 = 30000u32
 priv const MIN_ADAPTED_BITRATE_KBPS: u32 = 500u32
 priv const NS_PER_SEC: u64 = 1_000_000_000u64
 priv const SESSION_REAP_NS: u64 = 120_000_000_000u64
@@ -1800,7 +1800,7 @@ priv fn handle_offer_post(
     let fps: u32 = fps_i64.to_u32()
     let audio_enabled: bool = json_get_bool(parsed, "audio") ?? false
     let mute_host_audio: bool = json_get_bool(parsed, "muteHostAudio") ?? false
-    let max_mbps: i64 = json_get_i64(parsed, "maxBitrateMbps") ?? 8i64
+    let max_mbps: i64 = json_get_i64(parsed, "maxBitrateMbps") ?? 0i64
     let bitrate_kbps: u32 = if max_mbps > 0i64 {
         let clamped_mbps: i64 = if max_mbps > 200i64 { 200i64 } else { max_mbps }
         (clamped_mbps * 1000i64).to_u32()
@@ -1882,6 +1882,7 @@ priv fn handle_offer_post(
         .Some(s) => move s,
         .None => return json_error(500i64, "Failed to initialize WebRTC session.", "RTC_INIT_FAILED", false),
     }
+    let _ = tr_macos.tune_udp_socket(rtc.sock)
     let seq_num: u64 = state.next_session_num
     let sid: str = "tr-${seq_num}-${rtc.ice_ufrag}"
     let ans_res: Result<str, SdpError> = try rtc_session_handle_offer(mut rtc, offer_sdp)

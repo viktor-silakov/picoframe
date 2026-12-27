@@ -638,6 +638,9 @@ pub struct RtcpEvents {
     pub got_nack: bool,
     pub got_twcc: bool,
     pub rtt_ms: f64,
+    pub rr_has_loss: bool,
+    pub rr_fraction_lost: u8,
+    pub rr_ext_high_seq: u32,
     pub nack_seqs: Vec<u16>,
     pub twcc_offset: u64,
     pub twcc_len: u64,
@@ -672,6 +675,9 @@ pub fn rtcp_parse_compound(
         got_nack: false,
         got_twcc: false,
         rtt_ms: 0.0,
+        rr_has_loss: false,
+        rr_fraction_lost: 0,
+        rr_ext_high_seq: 0,
         nack_seqs: Vec.new(),
         twcc_offset: 0,
         twcc_len: 0,
@@ -701,6 +707,9 @@ pub fn rtcp_parse_compound(
             while i < fmt_rc && rb_off + 24 <= off + pkt_bytes {
                 let rb_ssrc: u32 = rd_be32(pkt, rb_off)
                 if rb_ssrc == local_ssrc {
+                    ev.rr_has_loss = true
+                    ev.rr_fraction_lost = pkt[rb_off + 4]
+                    ev.rr_ext_high_seq = rd_be32(pkt, rb_off + 8)
                     let lsr: u32 = rd_be32(pkt, rb_off + 16)
                     let dlsr: u32 = rd_be32(pkt, rb_off + 20)
                     let rtt: f64 = rtcp_compute_rtt_ms(now_us_unix, lsr, dlsr)
