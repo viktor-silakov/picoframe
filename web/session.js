@@ -785,6 +785,7 @@ export function initSession({
         isSessionActive: () => current === session && session.pc?.connectionState === 'connected',
         isSuppressed: () => Boolean(ov()?.hostUpdating || suppressAutoReconnect),
         readDiag: () => readSessionVideoDiag(pc),
+        sampleLuma: sampleVideoLuma,
         onResumeVideo: () => session.resumeVideo?.(),
         onRequestKeyframe: () => session.sendRaw('request-keyframe'),
         onNudge: (dec, pres) => {

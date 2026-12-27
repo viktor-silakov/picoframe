@@ -1,5 +1,5 @@
 const DEFAULT_CHECK_INTERVAL_MS = 3000;
-const DEFAULT_MIN_DECODED_DELTA = 15;
+const DEFAULT_MIN_PACKETS_STALL = 25;
 const DEFAULT_REQUIRED_STALL_CHECKS = 2;
 
 export function createPresentationWatchdog({
@@ -7,12 +7,13 @@ export function createPresentationWatchdog({
   isSessionActive,
   isSuppressed = () => false,
   readDiag,
+  sampleLuma,
   onResumeVideo,
   onRequestKeyframe,
   onNudge,
   onReconnect,
   checkIntervalMs = DEFAULT_CHECK_INTERVAL_MS,
-  minDecodedDelta = DEFAULT_MIN_DECODED_DELTA,
+  minPacketsStall = DEFAULT_MIN_PACKETS_STALL,
   requiredStallChecks = DEFAULT_REQUIRED_STALL_CHECKS,
   getVisibilityState = () => (typeof document !== 'undefined' ? document.visibilityState : 'visible'),
 }) {
@@ -22,9 +23,9 @@ export function createPresentationWatchdog({
   let rvfcHandle = null;
   let presentedFrames = 0;
   let prevDecoded = null;
-  let prevPresented = null;
-  let stalledDecoded = 0;
+  let prevPackets = null;
   let stalledChecks = 0;
+  let stalledPackets = 0;
   let stage = 0;
 
   const hasRvfc = () => typeof video?.requestVideoFrameCallback === 'function';
@@ -47,19 +48,14 @@ export function createPresentationWatchdog({
     rvfcHandle = null;
     if (!running || !isSessionActive()) return;
     presentedFrames++;
-    if (video.videoWidth > 0 && video.readyState >= 2) {
-      stalledDecoded = 0;
-      stalledChecks = 0;
-      stage = 0;
-    }
     scheduleRvfc();
   };
 
   const reset = () => {
     prevDecoded = null;
-    prevPresented = null;
-    stalledDecoded = 0;
+    prevPackets = null;
     stalledChecks = 0;
+    stalledPackets = 0;
     stage = 0;
   };
 
@@ -67,7 +63,6 @@ export function createPresentationWatchdog({
     running &&
     isSessionActive() &&
     getVisibilityState() === 'visible' &&
-    (typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus()) &&
     !video.paused &&
     Boolean(video.srcObject) &&
     !isSuppressed()
@@ -88,48 +83,60 @@ export function createPresentationWatchdog({
       }
       if (!diag || typeof diag.framesDecoded !== 'number') return;
       const afterDecoded = diag.framesDecoded;
-      const afterPresented = presentedFrames;
-      if (prevDecoded === null || prevPresented === null) {
+      const afterPackets = typeof diag.packetsReceived === 'number' ? diag.packetsReceived : 0;
+      if (prevDecoded === null || prevPackets === null) {
         prevDecoded = afterDecoded;
-        prevPresented = afterPresented;
+        prevPackets = afterPackets;
         return;
       }
       const deltaDecoded = afterDecoded - prevDecoded;
-      const deltaPresented = afterPresented - prevPresented;
+      const deltaPackets = afterPackets - prevPackets;
       prevDecoded = afterDecoded;
-      prevPresented = afterPresented;
-      const videoBroken = !(video.videoWidth > 0) || video.readyState < 2;
-      if (!videoBroken && deltaPresented > 0) {
-        stalledDecoded = 0;
+      prevPackets = afterPackets;
+
+      // Note: WKWebView's requestVideoFrameCallback frequently stops firing on live
+      // WebRTC <video> elements even while decoding and rendering at 30-60 fps.
+      // Only trigger recovery on real video/decoder failures (collapsed dimensions,
+      // solid black pixels, or packets arriving with zero decoded frames).
+      const videoCollapsed = !(video.videoWidth > 0) || video.readyState < 2;
+      const luma = !videoCollapsed && typeof sampleLuma === 'function' ? sampleLuma() : -1;
+      const videoBlack = !videoCollapsed && luma === 0;
+      const hasTraffic = deltaPackets > 0 || deltaDecoded > 0;
+      const decoderStalled = deltaPackets >= minPacketsStall && deltaDecoded === 0;
+
+      if (!videoCollapsed && !videoBlack && !decoderStalled) {
         stalledChecks = 0;
+        stalledPackets = 0;
         stage = 0;
         return;
       }
-      if (deltaDecoded > 0) {
-        stalledDecoded += deltaDecoded;
+
+      if (hasTraffic) {
         stalledChecks++;
+        stalledPackets += Math.max(0, deltaPackets);
       }
-      const brokenStall = videoBroken && stalledDecoded >= 3;
-      const presentationStall = deltaPresented === 0 && stalledDecoded >= minDecodedDelta && stalledChecks >= requiredStallChecks;
-      if (brokenStall || presentationStall) {
-        stalledDecoded = 0;
+
+      const collapsedReady = videoCollapsed && hasTraffic;
+      const blackReady = videoBlack && stalledChecks >= requiredStallChecks;
+      const decodeReady = decoderStalled && stalledChecks >= requiredStallChecks && stalledPackets >= minPacketsStall * requiredStallChecks;
+
+      if (collapsedReady || blackReady || decodeReady) {
         stalledChecks = 0;
+        stalledPackets = 0;
         if (stage === 0) {
           stage = 1;
           // Non-destructive nudge only: never clear video.srcObject in WKWebView,
           // which collapses an active WebRTC <video> to w=0 ready=0 (black screen).
           if (typeof onNudge === 'function') {
-            onNudge(afterDecoded, afterPresented);
+            onNudge(afterDecoded, presentedFrames);
           } else {
             onRequestKeyframe?.();
             onResumeVideo?.();
           }
-          cancelRvfc();
-          scheduleRvfc();
         } else if (stage === 1) {
           stage = 2;
           stop();
-          onReconnect?.(afterDecoded, afterPresented);
+          onReconnect?.(afterDecoded, presentedFrames);
         }
       }
     } finally {
@@ -138,7 +145,7 @@ export function createPresentationWatchdog({
   };
 
   const start = () => {
-    if (running || !hasRvfc()) return;
+    if (running) return;
     running = true;
     reset();
     scheduleRvfc();
