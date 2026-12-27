@@ -425,6 +425,8 @@ export function renderStreamPanel({
   let lastDropped = null;
   let lastFreezeCount = null;
   let lastFreezeSec = null;
+  let activeFreezeCount = 0;
+  let activeFreezeSec = 0;
   let lastFreezeBumpAt = 0;
   let synthFreezeCount = 0;
   let synthFreezeSec = 0;
@@ -470,15 +472,15 @@ export function renderStreamPanel({
 
     // 3. Freezes
     const hasNativeFreeze = Number.isFinite(lastFreezeCount);
-    const fCount = hasNativeFreeze ? lastFreezeCount : synthFreezeCount;
-    const fSec = hasNativeFreeze && Number.isFinite(lastFreezeSec) ? lastFreezeSec : synthFreezeSec;
+    const fCount = hasNativeFreeze ? activeFreezeCount : synthFreezeCount;
+    const fSec = hasNativeFreeze ? activeFreezeSec : synthFreezeSec;
     const fDurText = fSec >= 10 ? `${fSec.toFixed(1)}s` : `${fSec.toFixed(2)}s`;
     freezesCard.main.textContent = `${fCount} · ${fDurText}`;
     const dropText = Number.isFinite(lastDropped) ? `drop ${lastDropped}` : 'drop 0';
     const avgFreezeText = fCount > 0 ? `avg ${Math.round((fSec / fCount) * 1000)} ms` : 'smooth';
     freezesCard.sub.textContent = join(dropText, avgFreezeText);
-    const recentFreeze = lastFreezeBumpAt > 0 && (performance.now() - lastFreezeBumpAt) < 5000;
-    setTone(freezesCard.main, recentFreeze ? 'bad' : fCount > 0 ? 'warn' : '');
+    const sinceFreezeMs = lastFreezeBumpAt > 0 ? (performance.now() - lastFreezeBumpAt) : Infinity;
+    setTone(freezesCard.main, sinceFreezeMs < 5000 ? 'bad' : sinceFreezeMs < 30000 ? 'warn' : '');
 
     // 4. Loss & Recovery
     const lossPctText = Number.isFinite(lastLossPct) ? `${lastLossPct.toFixed(1)}%` : '0.0%';
@@ -594,14 +596,9 @@ export function renderStreamPanel({
     lastPli = Number.isFinite(inbound.pliCount) ? inbound.pliCount : null;
     lastKeyFrames = Number.isFinite(inbound.keyFramesDecoded) ? inbound.keyFramesDecoded : null;
 
-    if (Number.isFinite(inbound.freezeCount)) {
-      if (lastFreezeCount !== null && inbound.freezeCount > lastFreezeCount) {
-        lastFreezeBumpAt = performance.now();
-      }
-      lastFreezeCount = inbound.freezeCount;
-      lastFreezeSec = Number.isFinite(inbound.totalFreezesDuration) ? inbound.totalFreezesDuration : 0;
-    }
-
+    let dDecFrames = 0;
+    let dLost = 0;
+    let dDropped = 0;
     if (previousReceiver) {
       const dt = (inbound.timestamp - previousReceiver.timestamp) / 1000;
       const bits = (inbound.bytesReceived - previousReceiver.bytesReceived) * 8;
@@ -610,9 +607,10 @@ export function renderStreamPanel({
       const dJbCount = (inbound.jitterBufferEmittedCount ?? 0) - (previousReceiver.jitterBufferEmittedCount ?? 0);
       if (dJbCount > 0 && dJbDelay >= 0) lastJitterMs = (dJbDelay / dJbCount) * 1000;
       const dDecTime = (inbound.totalDecodeTime ?? 0) - (previousReceiver.totalDecodeTime ?? 0);
-      const dDecFrames = (inbound.framesDecoded ?? 0) - (previousReceiver.framesDecoded ?? 0);
+      dDecFrames = (inbound.framesDecoded ?? 0) - (previousReceiver.framesDecoded ?? 0);
       if (dDecFrames > 0 && dDecTime >= 0) lastDecodeMs = (dDecTime / dDecFrames) * 1000;
-      const dLost = Math.max(0, (inbound.packetsLost ?? 0) - (previousReceiver.packetsLost ?? 0));
+      dLost = Math.max(0, (inbound.packetsLost ?? 0) - (previousReceiver.packetsLost ?? 0));
+      dDropped = Math.max(0, (inbound.framesDropped ?? 0) - (previousReceiver.framesDropped ?? 0));
       const dRecv = Math.max(0, (inbound.packetsReceived ?? 0) - (previousReceiver.packetsReceived ?? 0));
       const dTot = dLost + dRecv;
       if (dTot > 0) lastLossPct = (dLost / dTot) * 100;
@@ -622,6 +620,21 @@ export function renderStreamPanel({
         synthFreezeSec += dt;
         lastFreezeBumpAt = performance.now();
       }
+    }
+    if (Number.isFinite(inbound.freezeCount)) {
+      const curSec = Number.isFinite(inbound.totalFreezesDuration) ? inbound.totalFreezesDuration : 0;
+      if (lastFreezeCount !== null && inbound.freezeCount > lastFreezeCount) {
+        const dFrz = inbound.freezeCount - lastFreezeCount;
+        const dSec = lastFreezeSec !== null ? Math.max(0, curSec - lastFreezeSec) : 0;
+        const isActiveStream = (lastFps !== null && lastFps >= 8) || dDecFrames >= 5 || dLost > 0 || dDropped > 0 || (lastRttMs !== null && lastRttMs >= 80);
+        if (isActiveStream) {
+          activeFreezeCount += dFrz;
+          activeFreezeSec += dSec;
+          lastFreezeBumpAt = performance.now();
+        }
+      }
+      lastFreezeCount = inbound.freezeCount;
+      lastFreezeSec = curSec;
     }
     previousReceiver = inbound;
     renderTelemetry();
@@ -650,6 +663,8 @@ export function renderStreamPanel({
     lastDropped = null;
     lastFreezeCount = null;
     lastFreezeSec = null;
+    activeFreezeCount = 0;
+    activeFreezeSec = 0;
     lastFreezeBumpAt = 0;
     synthFreezeCount = 0;
     synthFreezeSec = 0;

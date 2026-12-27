@@ -23,7 +23,7 @@ pub const BWE_TREND_GAIN: f64 = 4.0
 pub const BWE_TREND_SMOOTH: f64 = 0.9
 pub const BWE_K_UP: f64 = 0.0087
 pub const BWE_K_DOWN: f64 = 0.00018
-pub const BWE_MIN_THRESH_MS: f64 = 6.0
+pub const BWE_MIN_THRESH_MS: f64 = 10.0
 pub const BWE_MAX_THRESH_MS: f64 = 600.0
 pub const BWE_MAX_THRESH_DT_MS: f64 = 100.0
 pub const BWE_OVERUSE_TIME_MS: f64 = 85.0
@@ -1284,9 +1284,18 @@ pub fn bwe_on_delay_feedback(mut bwe: Bwe, now_us: i64) {
     let sustained_q: bool = bwe.qdelay_high_since_us > 0 &&
                             now_us > bwe.qdelay_high_since_us &&
                             (now_us - bwe.qdelay_high_since_us) >= 300000
+    let clean_lan: bool = bwe.rtt_ms > 0.0 &&
+                          bwe.rtt_ms < 20.0 &&
+                          bwe.last_loss_rate < 0.005
     if bwe.bw_state == BW_OVERUSE || sustained_q {
         if bwe.last_decrease_us == 0 || (now_us - bwe.last_decrease_us) >= 200000 {
-            let base_bps: f64 = if bwe.acked_bps > 0.0 && bwe.acked_bps < bwe.delay_target_bps.to_f64() {
+            // On a clean low-RTT zero-loss LAN, a brief Wi-Fi jitter spike with
+            // low application bitrate (acked_bps << delay_target_bps) should step
+            // down gently from delay_target_bps instead of collapsing straight to
+            // 0.85 * acked_bps. Real congestion (sustained queue, high qdelay, or
+            // loss/WAN) still backs off from min(acked_bps, delay_target_bps).
+            let transient_lan_blip: bool = clean_lan && !sustained_q && bwe.qdelay_ms < 25.0
+            let base_bps: f64 = if !transient_lan_blip && bwe.acked_bps > 0.0 && bwe.acked_bps < bwe.delay_target_bps.to_f64() {
                 bwe.acked_bps
             } else {
                 bwe.delay_target_bps.to_f64()
@@ -1318,7 +1327,11 @@ pub fn bwe_on_delay_feedback(mut bwe: Bwe, now_us: i64) {
                 let raw_dt_s: f64 = dt_us.to_f64() / 1000000.0
                 let dt_s: f64 = if raw_dt_s > 1.0 { 1.0 } else { raw_dt_s }
                 let cur_f: f64 = bwe.delay_target_bps.to_f64()
-                let fast_lan: bool = !bwe.had_overuse &&
+                let recovered_lan: bool = clean_lan &&
+                                          bwe.last_overuse_us > 0 &&
+                                          now_us > bwe.last_overuse_us &&
+                                          (now_us - bwe.last_overuse_us) >= 3000000
+                let fast_lan: bool = (!bwe.had_overuse || recovered_lan) &&
                                      bwe.qdelay_ms < 15.0 &&
                                      (bwe.rtt_ms <= 0.0 || bwe.rtt_ms < 20.0)
                 let candidate: f64 = if fast_lan {

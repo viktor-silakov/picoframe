@@ -365,6 +365,9 @@ export function initOverlay({
     hudPrev = null;
     let hudFreezeSession = null;
     let hudLastFreezeCount = null;
+    let hudLastFreezeSec = null;
+    let hudActiveFreezeCount = 0;
+    let hudActiveFreezeSec = 0;
     let hudFreezeBumpAt = 0;
     let hudSynthFreezeCount = 0;
     let hudSynthFreezeSec = 0;
@@ -387,6 +390,9 @@ export function initOverlay({
         hudPathSession = null;
         hudFreezeSession = null;
         hudLastFreezeCount = null;
+        hudLastFreezeSec = null;
+        hudActiveFreezeCount = 0;
+        hudActiveFreezeSec = 0;
         hudFreezeBumpAt = 0;
         hudSynthFreezeCount = 0;
         hudSynthFreezeSec = 0;
@@ -403,6 +409,9 @@ export function initOverlay({
       if (curSession !== hudFreezeSession) {
         hudFreezeSession = curSession;
         hudLastFreezeCount = null;
+        hudLastFreezeSec = null;
+        hudActiveFreezeCount = 0;
+        hudActiveFreezeSec = 0;
         hudFreezeBumpAt = 0;
         hudSynthFreezeCount = 0;
         hudSynthFreezeSec = 0;
@@ -467,17 +476,17 @@ export function initOverlay({
         const dropped = videoIn.framesDropped ?? 0;
         const decoded = videoIn.framesDecoded ?? 0;
         const decodeTime = videoIn.totalDecodeTime ?? 0;
-        let mbps = null, lossPct = 0, pktsDelta = 0, framesDroppedDelta = 0, decMs = null, hasDelta = false;
+        let mbps = null, lossPct = 0, pktsDelta = 0, framesDroppedDelta = 0, decMs = null, dDecFrames = 0, dLost = 0, hasDelta = false;
         if (hudPrev && hudPrev.session === curSession && now > hudPrev.now) {
           hasDelta = true;
           const dt = (now - hudPrev.now) / 1000;
           mbps = ((bytes - hudPrev.bytes) * 8) / (dt * 1e6);
           const dRecv = Math.max(0, recv - hudPrev.recv);
-          const dLost = Math.max(0, lost - hudPrev.lost);
+          dLost = Math.max(0, lost - hudPrev.lost);
           pktsDelta = dRecv + dLost;
           lossPct = pktsDelta > 0 ? (dLost * 100) / pktsDelta : 0;
           framesDroppedDelta = Math.max(0, dropped - hudPrev.dropped);
-          const dDecFrames = Math.max(0, decoded - hudPrev.decoded);
+          dDecFrames = Math.max(0, decoded - hudPrev.decoded);
           const dDecTime = Math.max(0, decodeTime - hudPrev.decodeTime);
           if (dDecFrames > 0 && dDecTime >= 0) decMs = (dDecTime / dDecFrames) * 1000;
           if (!Number.isFinite(videoIn.freezeCount) && dt >= 0.4 && dDecFrames === 0 && dRecv > 0) {
@@ -486,15 +495,26 @@ export function initOverlay({
             hudFreezeBumpAt = performance.now();
           }
         }
-        if (Number.isFinite(videoIn.freezeCount)) {
-          if (hudLastFreezeCount !== null && videoIn.freezeCount > hudLastFreezeCount) {
-            hudFreezeBumpAt = performance.now();
-          }
-          hudLastFreezeCount = videoIn.freezeCount;
-        }
-        hudPrev = { session: curSession, now, bytes, recv, lost, dropped, decoded, decodeTime };
         const fps = Number.isFinite(videoIn.framesPerSecond) ? Math.round(videoIn.framesPerSecond) : null;
         const rtt = Number.isFinite(pair?.currentRoundTripTime) ? Math.round(pair.currentRoundTripTime * 1000) : null;
+        if (Number.isFinite(videoIn.freezeCount)) {
+          const curFreezeSec = Number.isFinite(videoIn.totalFreezesDuration) ? videoIn.totalFreezesDuration : 0;
+          if (hudLastFreezeCount !== null && videoIn.freezeCount > hudLastFreezeCount) {
+            const dFrz = videoIn.freezeCount - hudLastFreezeCount;
+            const dFrzSec = hudLastFreezeSec !== null ? Math.max(0, curFreezeSec - hudLastFreezeSec) : 0;
+            // Damage-driven desktop capture pauses naturally on static screens (< 8 fps);
+            // only count freezes during active motion or network/decode trouble.
+            const isActiveStream = (fps !== null && fps >= 8) || dDecFrames >= 5 || dLost > 0 || framesDroppedDelta > 0 || (rtt !== null && rtt >= 80);
+            if (isActiveStream) {
+              hudActiveFreezeCount += dFrz;
+              hudActiveFreezeSec += dFrzSec;
+              hudFreezeBumpAt = performance.now();
+            }
+          }
+          hudLastFreezeCount = videoIn.freezeCount;
+          hudLastFreezeSec = curFreezeSec;
+        }
+        hudPrev = { session: curSession, now, bytes, recv, lost, dropped, decoded, decodeTime };
         const barState =
           (rtt !== null && rtt >= 260) || lossPct >= 4
             ? 'err'
@@ -537,14 +557,14 @@ export function initOverlay({
             ? formatNetworkPath(hudPath)
             : null;
         const hasNativeFreeze = Number.isFinite(videoIn.freezeCount);
-        const fCount = hasNativeFreeze ? videoIn.freezeCount : hudSynthFreezeCount;
-        const fSec = hasNativeFreeze && Number.isFinite(videoIn.totalFreezesDuration)
-          ? videoIn.totalFreezesDuration
-          : hudSynthFreezeSec;
+        const fCount = hasNativeFreeze ? hudActiveFreezeCount : hudSynthFreezeCount;
+        const fSec = hasNativeFreeze ? hudActiveFreezeSec : hudSynthFreezeSec;
         const freezeLabel = fCount > 0
           ? `${fCount} frz (${fSec >= 10 ? fSec.toFixed(1) : fSec.toFixed(2)}s)`
           : '0 frz';
-        const recentFreeze = hudFreezeBumpAt > 0 && (performance.now() - hudFreezeBumpAt) < 5000;
+        const sinceFreezeMs = hudFreezeBumpAt > 0 ? (performance.now() - hudFreezeBumpAt) : Infinity;
+        const recentFreeze = sinceFreezeMs < 5000;
+        const warmFreeze = sinceFreezeMs < 30000;
         const parts = [
           codec?.mimeType ? codec.mimeType.split('/')[1]?.toUpperCase() : null,
           fps !== null ? fps + ' fps' : null,
@@ -558,9 +578,9 @@ export function initOverlay({
         ].filter(Boolean);
         $('statsHudText').textContent = parts.join(' · ') || t('hud.waiting');
         const state =
-          recentFreeze || (rtt !== null && rtt >= 100) || lossPct >= 3
+          recentFreeze || framesDroppedDelta >= 2 || (rtt !== null && rtt >= 100) || lossPct >= 3
             ? 'err'
-            : fCount > 0 || (rtt !== null && rtt >= 40) || lossPct >= 1
+            : warmFreeze || framesDroppedDelta > 0 || (rtt !== null && rtt >= 40) || lossPct >= 1
               ? 'warn'
               : 'ok';
         $('statsHudDot').className = 'hudDot ' + state;

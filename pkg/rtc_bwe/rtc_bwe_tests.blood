@@ -321,3 +321,26 @@ test "bwe_on_delay_feedback underuse hold and recovery with loss cap" {
     assert b.delay_target_bps > 4235000
     assert b.target_bps == 3000000
 }
+
+test "bwe_on_delay_feedback avoids bitrate cliff on transient clean LAN Wi-Fi blip and re-enables fast ramp" {
+    let b = bwe_new(300000, 30000000)
+    b.delay_target_bps = 30000000
+    b.target_bps = 30000000
+    b.rtt_ms = 5.0
+    b.last_loss_rate = 0.0
+    b.qdelay_ms = 8.0
+    b.acked_bps = 5000000.0
+    b.bw_state = BW_OVERUSE
+
+    // Single transient Wi-Fi blip on clean low-RTT LAN steps down 15% from 30M -> 25.5M (not 4.25M)
+    bwe_on_delay_feedback(mut b, 1000000)
+    assert b.delay_target_bps == 25500000
+    assert b.target_bps == 25500000
+    assert b.had_overuse
+
+    // Return to normal: after >= 3s clean LAN, fast_lan (+35%/s + 500k) re-engages and reaches 30M quickly
+    b.bw_state = BW_NORMAL
+    bwe_on_delay_feedback(mut b, 4100000)
+    assert b.delay_target_bps == 30000000
+    assert b.target_bps == 30000000
+}
