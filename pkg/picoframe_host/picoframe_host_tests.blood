@@ -1873,3 +1873,20 @@ test "R2-S2-P0-1: host_precheck_request and live pre-body gate reject 64 MiB upl
         }
     }
 }
+
+test "remove_link_file_if_owned preserves newer host link file and removes own" {
+    provide { std.sys.Host } {
+        let path: str = "/tmp/picoframe-link-owner-${std.perf.now_ns()}.json"
+        let ips: [str; 1] = ["127.0.0.1"]
+        let newer_json: str = build_link_json(18001u16, 18002u16, "", 99999u32, ips, HOST_VERSION)
+        write_link_file(path, newer_json)?
+
+        // Old host PID must NOT remove a link file overwritten by a newer host PID
+        remove_link_file_if_owned(path, 11111u32)
+        assert (try std.sys.Fs.read(path)) is .Ok(_)
+
+        // Matching owner PID removes its own link file cleanly
+        remove_link_file_if_owned(path, 99999u32)
+        assert (try std.sys.Fs.read(path)) is .Err(_)
+    }
+}

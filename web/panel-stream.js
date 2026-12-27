@@ -201,22 +201,21 @@ export function renderStreamPanel({
     );
   }
 
-  segmentedField(
-    toggleGrid,
-    t('panel.statsHud'),
-    [
-      ['off', t('panel.off')],
-      ['on', t('panel.on')],
-    ],
-    prefs.hud ? 'on' : 'off',
-    (v) => {
-      const currentPrefs = getPrefs();
-      if (!currentPrefs) return;
-      currentPrefs.hud = v === 'on';
-      save();
-      refreshHud();
-    },
-  );
+  const hudRow = el('label', null, 'field engCheckField');
+  const hudCheck = document.createElement('input');
+  hudCheck.type = 'checkbox';
+  hudCheck.id = 'statsHudToggle';
+  hudCheck.className = 'engCheckbox';
+  hudCheck.checked = Boolean(prefs.hud);
+  hudCheck.addEventListener('change', () => {
+    const currentPrefs = getPrefs();
+    if (!currentPrefs) return;
+    currentPrefs.hud = hudCheck.checked;
+    save();
+    refreshHud();
+  });
+  hudRow.append(el('span', t('panel.statsHud')), hudCheck);
+  toggleGrid.append(hudRow);
 
   if (canSwapCtrlCmd(host?.platform, touchViewer)) {
     segmentedField(

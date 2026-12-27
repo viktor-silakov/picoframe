@@ -610,6 +610,32 @@ priv fn write_link_file(path: str, json_text: str) needs { std.sys.Fs } fails { 
     write_secret_file_atomic(path, json_text)?
 }
 
+pub fn remove_link_file_if_owned(path: str, expected_pid: u32) needs { std.sys.Fs } {
+    if path.len() == 0u64 {
+        return
+    }
+    let raw: Vec<u8> = match (try std.sys.Fs.read(path)) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    let text: str = match (try std.text.from_utf8_slice(raw.view_of())) {
+        .Ok(s) => s,
+        .Err(_) => return,
+    }
+    let parsed: tr_json.JsonValue = match (try tr_json.parse(text)) {
+        .Ok(v) => v,
+        .Err(_) => return,
+    }
+    match json_get_i64(parsed, "pid") {
+        .Some(pid_val) => {
+            if pid_val == expected_pid.to_i64() {
+                let _ = try std.sys.Fs.remove(path)
+            }
+        }
+        .None => {}
+    }
+}
+
 pub fn build_status_json(
     displays: [tr_macos.MacDisplay],
     screen_recording: bool,
@@ -3583,14 +3609,14 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         }
         init_state.tcp_media_port = tcp_media_port
 
+        let own_pid: u32 = std.sys.Process.pid()
         if cli.link_file.len() > 0u64 {
             let link_ips: Vec<str> = tr_tailscale.all_reachable_ipv4s()
-            let link_pid: u32 = std.sys.Process.pid()
             let link_json: str = build_link_json(
                 actual_port,
                 tcp_media_port,
                 init_state.direct_token,
-                link_pid,
+                own_pid,
                 link_ips.view_of(),
                 HOST_VERSION,
             )
@@ -3604,7 +3630,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         }
         defer {
             if cli.link_file.len() > 0u64 {
-                let _ = try std.sys.Fs.remove(cli.link_file)
+                remove_link_file_if_owned(cli.link_file, own_pid)
             }
         }
 
