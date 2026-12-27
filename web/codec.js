@@ -395,6 +395,10 @@ export async function setViewerOffer(pc, display, fps, codec, preferHdr = false,
 export function createJitterBufferController(pc, isActive) {
   let videoReceiver = null;
   let targetMs = null;
+  let baseMs = null;
+  let boostMs = 0;
+  let prevDropped = null;
+  let cleanProbes = 0;
   let timer = null;
   const apply = (ms) => {
     if (!videoReceiver || targetMs === ms) return;
@@ -414,18 +418,49 @@ export function createJitterBufferController(pc, isActive) {
       const report = await pc.getStats();
       if (!isActive()) return;
       let pair = null;
+      let videoIn = null;
       for (const r of report.values()) {
-        if (r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) {
+        if (!pair && r.type === 'candidate-pair' && (r.selected || (r.nominated && r.state === 'succeeded'))) {
           pair = r;
-          break;
+        } else if (!videoIn && r.type === 'inbound-rtp' && r.kind === 'video') {
+          videoIn = r;
         }
       }
       const rttMs = Number.isFinite(pair?.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null;
       if (rttMs !== null) {
-        if (rttMs >= 80) apply(50);
-        else if (rttMs >= 20) apply(30);
-        else if (rttMs < 3) apply(0);
-        else if (rttMs < 15) apply(null);
+        if (rttMs >= 80) baseMs = 50;
+        else if (rttMs >= 20) baseMs = 30;
+        else if (rttMs < 3) baseMs = 0;
+        else if (rttMs < 15) baseMs = null;
+      }
+      if (videoIn) {
+        const dropped = Number.isFinite(videoIn.framesDropped) ? videoIn.framesDropped : null;
+        const jitterMs = Number.isFinite(videoIn.jitter) ? videoIn.jitter * 1000 : null;
+        let dDrop = 0;
+        if (dropped !== null) {
+          dDrop = prevDropped === null ? 0 : Math.max(0, dropped - prevDropped);
+          prevDropped = dropped;
+        }
+        if (dDrop >= 5) {
+          boostMs = 60;
+          cleanProbes = 0;
+        } else if (dDrop >= 2 || (jitterMs !== null && jitterMs >= 15)) {
+          boostMs = Math.max(boostMs, 35);
+          cleanProbes = 0;
+        } else if (dDrop === 0 && (jitterMs === null || jitterMs < 10)) {
+          if (boostMs > 0) {
+            cleanProbes += 1;
+            if (cleanProbes >= 4) {
+              boostMs = boostMs > 35 ? 35 : 0;
+              cleanProbes = 0;
+            }
+          }
+        } else {
+          cleanProbes = 0;
+        }
+      }
+      if (rttMs !== null || boostMs > 0) {
+        apply(boostMs > 0 ? Math.max(baseMs ?? 0, boostMs) : baseMs);
       }
     } catch {}
   };
@@ -439,7 +474,14 @@ export function createJitterBufferController(pc, isActive) {
     }, delayMs);
   };
   return {
-    setReceiver(receiver) { videoReceiver = receiver || null; },
+    setReceiver(receiver) {
+      videoReceiver = receiver || null;
+      targetMs = null;
+      baseMs = null;
+      boostMs = 0;
+      prevDropped = null;
+      cleanProbes = 0;
+    },
     start() { schedule(200, 0); },
     stop,
   };

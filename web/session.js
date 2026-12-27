@@ -746,6 +746,10 @@ export function initSession({
             kf: extra.kf ?? -1,
             drop: extra.drop ?? -1,
             frz: extra.frz ?? -1,
+            lost: extra.lost ?? -1,
+            nack: extra.nack ?? -1,
+            jbMs: extra.jbMs ?? -1,
+            rtt: extra.rtt ?? -1,
             pres: extra.pres ?? (session.getPresentedFrames?.() ?? -1),
             luma: extra.luma !== undefined ? extra.luma : sampleVideoLuma(),
             focus: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
@@ -756,6 +760,8 @@ export function initSession({
       };
       session.emitDiagEvent = emitDiagEvent;
       let diagHbTimer = null;
+      let prevDiagJbDelay = null;
+      let prevDiagJbCount = null;
       const stopDiagHb = () => {
         if (diagHbTimer !== null) { clearInterval(diagHbTimer); diagHbTimer = null; }
       };
@@ -763,7 +769,7 @@ export function initSession({
         if (diagHbTimer !== null || !window.webkit?.messageHandlers?.picoframeDiag) return;
         diagHbTimer = setInterval(async () => {
           if (current !== session || session.pc?.connectionState !== 'connected') return;
-          let dec = -1, kf = -1, drop = -1, frz = -1;
+          let dec = -1, kf = -1, drop = -1, frz = -1, lost = -1, nack = -1, jbMs = -1, rtt = -1;
           try {
             const rep = await pc.getStats();
             for (const r of rep.values()) {
@@ -772,11 +778,31 @@ export function initSession({
                 kf = r.keyFramesDecoded ?? -1;
                 drop = r.framesDropped ?? -1;
                 frz = r.freezeCount ?? -1;
+                lost = r.packetsLost ?? -1;
+                nack = r.nackCount ?? -1;
+                if (Number.isFinite(r.jitterBufferDelay) && Number.isFinite(r.jitterBufferEmittedCount)) {
+                  if (prevDiagJbDelay !== null && prevDiagJbCount !== null) {
+                    const dCnt = r.jitterBufferEmittedCount - prevDiagJbCount;
+                    const dDel = r.jitterBufferDelay - prevDiagJbDelay;
+                    if (dCnt > 0 && dDel >= 0) jbMs = Math.round((dDel / dCnt) * 1000);
+                  } else if (r.jitterBufferEmittedCount > 0) {
+                    jbMs = Math.round((r.jitterBufferDelay / r.jitterBufferEmittedCount) * 1000);
+                  }
+                  prevDiagJbDelay = r.jitterBufferDelay;
+                  prevDiagJbCount = r.jitterBufferEmittedCount;
+                }
+              } else if (
+                rtt < 0 &&
+                r.type === 'candidate-pair' &&
+                (r.selected || (r.nominated && r.state === 'succeeded')) &&
+                Number.isFinite(r.currentRoundTripTime)
+              ) {
+                rtt = Math.round(r.currentRoundTripTime * 1000);
               }
             }
           } catch {}
           const luma = sampleVideoLuma();
-          emitDiagEvent(luma === 0 ? 'hb_black' : 'hb', { dec, kf, drop, frz, luma });
+          emitDiagEvent(luma === 0 ? 'hb_black' : 'hb', { dec, kf, drop, frz, lost, nack, jbMs, rtt, luma });
         }, 30000);
       };
       session.stopDiagHb = stopDiagHb;

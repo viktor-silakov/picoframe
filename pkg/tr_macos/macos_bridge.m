@@ -2813,18 +2813,22 @@ static void tr_viewer_diag_write_line(BOOL allowFileLog, const char *line) {
         long kf = tr_diag_long(dict, @"kf", -1);
         long drop = tr_diag_long(dict, @"drop", -1);
         long frz = tr_diag_long(dict, @"frz", -1);
+        long lost = tr_diag_long(dict, @"lost", -1);
+        long nack = tr_diag_long(dict, @"nack", -1);
+        long jbMs = tr_diag_long(dict, @"jbMs", -1);
+        long rtt = tr_diag_long(dict, @"rtt", -1);
         long pres = tr_diag_long(dict, @"pres", -1);
         long luma = tr_diag_long(dict, @"luma", -1);
         int focus = tr_diag_bool(dict, @"focus");
         char dcBuf[24];
         tr_diag_copy_token(dict, @"dc", dcBuf, sizeof(dcBuf), "none");
         long dcQueued = tr_diag_long(dict, @"dcBuf", -1);
-        char line[448];
+        char line[512];
         snprintf(
             line,
             sizeof(line),
-            "[viewer-diag] event=%s w=%ld ready=%ld paused=%d muted=%d trkMuted=%d dec=%ld kf=%ld drop=%ld frz=%ld pres=%ld luma=%ld focus=%d dc=%s dcBuf=%ld",
-            evBuf, w, ready, paused, muted, trackMuted, dec, kf, drop, frz, pres, luma, focus, dcBuf, dcQueued
+            "[viewer-diag] event=%s w=%ld ready=%ld paused=%d muted=%d trkMuted=%d dec=%ld kf=%ld drop=%ld frz=%ld lost=%ld nack=%ld jbMs=%ld rtt=%ld pres=%ld luma=%ld focus=%d dc=%s dcBuf=%ld",
+            evBuf, w, ready, paused, muted, trackMuted, dec, kf, drop, frz, lost, nack, jbMs, rtt, pres, luma, focus, dcBuf, dcQueued
         );
         tr_viewer_diag_write_line(_logToFile, line);
         return;
