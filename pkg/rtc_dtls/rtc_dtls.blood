@@ -1344,7 +1344,7 @@ priv fn handle_hs_message(
     }
 
     if msg_type == DTLS_HS_CERTIFICATE {
-        if srv.cert_received {
+        if srv.cert_received || srv.cke_received {
             fail DtlsError.InvalidHandshake
         }
         if body.len() < 3 {
@@ -1386,7 +1386,7 @@ priv fn handle_hs_message(
     }
 
     if msg_type == DTLS_HS_CLIENT_KEY_EXCHANGE {
-        if srv.cke_received {
+        if srv.cke_received || (srv.expected_fingerprint.len() > 0u64 && !srv.cert_received) {
             fail DtlsError.InvalidHandshake
         }
         if body.len() != 66 || body[0] != 65 {
@@ -1469,7 +1469,9 @@ priv fn process_handshake_bytes(
         }
 
         if frag_off == 0 && frag_len == msg_len {
-            srv.frag.active = false
+            if srv.frag.active && srv.frag.msg_seq == msg_seq {
+                srv.frag.active = false
+            }
             handle_hs_message(mut srv, epoch, msg_type, msg_seq, frag, mut out_dgrams)?
         } else {
             if msg_seq >= 64 {

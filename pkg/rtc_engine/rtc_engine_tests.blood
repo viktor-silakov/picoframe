@@ -1988,3 +1988,207 @@ test "S3-P1-1 and S3-P1-3 passive ICE-TCP tx_buf flush, disconnect clears use_tc
         let .Some(_u2) = t_recv_dgram(cli_udp2) else { assert false; return () }
     }
 }
+
+priv fn t_tcp_is_closed(fd: std.os.Fd) -> bool needs { std.sys.Net } {
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+    match (try std.sys.Net.recv_upto(fd, mut tmp, 64u64)) {
+        .Ok(n) => n == 0,
+        .Err(e) => !(e.kind is .WouldBlock),
+    }
+}
+
+priv fn t_open_loopback_tcp_pair() -> (std.os.Fd, std.os.Fd) needs { std.sys.Net } fails { std.sys.IoError } {
+    let (lfd, lport): (std.os.Fd, u16) = open_tcp_listener("127.0.0.1")?
+    defer std.sys.Net.close_quiet(move lfd)
+
+    let cli_fd: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(lport), .None)?
+    errdefer std.sys.Net.close_quiet(move cli_fd)
+    std.sys.Net.set_nonblocking(cli_fd, true)?
+
+    let srv_fd_opt: Option<std.os.Fd> = .None
+    let attempts: u64 = 0
+    while attempts < 500 {
+        match (try std.sys.Net.accept_nonblocking(lfd)) {
+            .Ok(sfd) => {
+                let old_sfd: Option<std.os.Fd> = std.mem.replace(mut srv_fd_opt, .Some(move sfd))
+                match move old_sfd {
+                    .Some(prev) => std.sys.Net.close_quiet(move prev),
+                    .None => {}
+                }
+                break
+            }
+            .Err(_) => {}
+        }
+        attempts = attempts + 1
+    }
+    let srv_fd: std.os.Fd = match move srv_fd_opt {
+        .Some(sfd) => sfd,
+        .None => fail std.sys.io(std.sys.IoKind.Invalid, "accept_nonblocking"),
+    }
+    errdefer std.sys.Net.close_quiet(move srv_fd)
+    std.sys.Net.set_nonblocking(srv_fd, true)?
+    (move srv_fd, move cli_fd)
+}
+
+test "R2-S3-P1-2 passive ICE-TCP rejects second unauthenticated TCP connection and blocks DTLS/RTCP hijack" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let host_ips: Vec<str> = Vec.new()
+        host_ips.push("127.0.0.1")
+        let sess: RtcSession = rtc_session_new_ex("127.0.0.1", host_ips, true, "127.0.0.1", 0)?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let tcp_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.tcp_local_port)
+        let cli_legit: std.os.Fd = std.sys.Net.connect(tcp_addr, .None)?
+        defer std.sys.Net.close_quiet(move cli_legit)
+        std.sys.Net.set_nonblocking(cli_legit, true)?
+        let legit_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+
+        // 1. Legitimate peer nominates ICE-TCP via authenticated STUN
+        let tx1: [u8; 12] = [71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82]
+        let req1: Vec<u8> = t_build_stun_request_with_use_candidate(
+            sess.ice_ufrag,
+            sess.remote_ufrag,
+            sess.ice_pwd,
+            tx1,
+        )?
+        t_send_tcp_frame(cli_legit, req1.view_of())?
+        let _ = t_poll_until_recv(mut sess, 1)
+        assert sess.stats.ice_nominated
+        assert sess.use_tcp_transport
+        assert sess.tcp_conn.is_some()
+        let .Some(resp1) = t_recv_tcp_frame(cli_legit, mut legit_rx) else { assert false; return () }
+        let parsed_resp1: ParsedBindingResponse = parse_binding_response(resp1.view_of())?
+        assert !parsed_resp1.is_error
+
+        let recv_before: u64 = sess.stats.packets_recv
+        let sent_before: u64 = sess.stats.packets_sent
+
+        // 2. Second unauthenticated TCP connection attempts to hijack and inject DTLS + RTCP
+        let cli_attacker: std.os.Fd = std.sys.Net.connect(tcp_addr, .None)?
+        defer std.sys.Net.close_quiet(move cli_attacker)
+        std.sys.Net.set_nonblocking(cli_attacker, true)?
+
+        let cli_random: [u8; 32] = [0x77; 32]
+        let empty_cookie: [u8; 0] = []
+        let ch1_dgram: Vec<u8> = t_wrap_rec(
+            DTLS_CT_HANDSHAKE,
+            0,
+            0,
+            t_wrap_hs(DTLS_HS_CLIENT_HELLO, 0, t_build_client_hello_body(cli_random, empty_cookie)),
+        )
+        t_send_tcp_frame(cli_attacker, ch1_dgram.view_of())?
+
+        let rtcp_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = rtcp_build_pli(0xCAFEBABE, sess.video_ssrc, mut rtcp_b)
+        t_send_tcp_frame(cli_attacker, rtcp_b.view_of())?
+
+        let attacker_closed: bool = false
+        let tries: u64 = 0
+        while tries < 200 {
+            let _ = rtc_session_poll_udp(mut sess, 16)
+            if t_tcp_is_closed(cli_attacker) {
+                attacker_closed = true
+                break
+            }
+            tries = tries + 1
+        }
+        assert attacker_closed
+        assert sess.use_tcp_transport
+        assert sess.tcp_conn.is_some()
+        assert sess.dtls.state is .Init
+        assert !sess.keyframe_requested
+        assert sess.stats.packets_recv == recv_before
+        assert sess.stats.packets_sent == sent_before
+
+        // 3. Legitimate nominated TCP connection remains alive and processes DTLS ClientHello
+        t_send_tcp_frame(cli_legit, ch1_dgram.view_of())?
+        let _ = t_poll_until_recv(mut sess, recv_before + 1)
+        assert sess.dtls.state is .HelloVerifySent
+        let .Some(hvr) = t_recv_tcp_frame(cli_legit, mut legit_rx) else { assert false; return () }
+        assert hvr[0] == DTLS_CT_HANDSHAKE
+        assert hvr[13] == DTLS_HS_HELLO_VERIFY_REQUEST
+    }
+}
+
+test "R2-S3-P1-2 rtc_session_attach_tcp cannot displace nominated tcp_conn or bypass STUN auth" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let (srv1, cli1): (std.os.Fd, std.os.Fd) = t_open_loopback_tcp_pair()?
+        defer std.sys.Net.close_quiet(move cli1)
+        let cli1_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+
+        // 1. Even if use_tcp_transport was stale while tcp_conn was None, attach_tcp must clear it
+        //    so the newly attached socket MUST authenticate via STUN first.
+        sess.stats.ice_nominated = true
+        sess.use_tcp_transport = true
+        sess.peer_addr = .Some(std.sys.SocketAddr.localhost(9))
+
+        rtc_session_attach_tcp(mut sess, move srv1)
+        assert sess.tcp_conn.is_some()
+        assert !sess.use_tcp_transport
+
+        let cli_random: [u8; 32] = [0x88; 32]
+        let empty_cookie: [u8; 0] = []
+        let ch1_dgram: Vec<u8> = t_wrap_rec(
+            DTLS_CT_HANDSHAKE,
+            0,
+            0,
+            t_wrap_hs(DTLS_HS_CLIENT_HELLO, 0, t_build_client_hello_body(cli_random, empty_cookie)),
+        )
+        t_send_tcp_frame(cli1, ch1_dgram.view_of())?
+        let _ = t_poll_until_recv(mut sess, 1)
+        assert sess.stats.packets_recv >= 1
+        assert sess.stats.packets_sent == 0
+        assert sess.dtls.state is .Init
+        assert !sess.use_tcp_transport
+
+        // 2. Authenticate cli1 via STUN Binding Request with USE-CANDIDATE
+        let tx1: [u8; 12] = [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92]
+        let req1: Vec<u8> = t_build_stun_request_with_use_candidate(
+            sess.ice_ufrag,
+            sess.remote_ufrag,
+            sess.ice_pwd,
+            tx1,
+        )?
+        t_send_tcp_frame(cli1, req1.view_of())?
+        let _ = t_poll_until_recv(mut sess, 2)
+        assert sess.stats.ice_nominated
+        assert sess.use_tcp_transport
+        assert sess.tcp_conn.is_some()
+        let .Some(resp1) = t_recv_tcp_frame(cli1, mut cli1_rx) else { assert false; return () }
+        let parsed_resp1: ParsedBindingResponse = parse_binding_response(resp1.view_of())?
+        assert !parsed_resp1.is_error
+
+        // 3. Attempting to attach a second TCP socket must close it and keep nominated cli1 intact
+        let (srv2, cli2): (std.os.Fd, std.os.Fd) = t_open_loopback_tcp_pair()?
+        defer std.sys.Net.close_quiet(move cli2)
+
+        rtc_session_attach_tcp(mut sess, move srv2)
+        assert sess.use_tcp_transport
+        assert sess.tcp_conn.is_some()
+
+        let cli2_closed: bool = false
+        let tries: u64 = 0
+        while tries < 200 {
+            if t_tcp_is_closed(cli2) {
+                cli2_closed = true
+                break
+            }
+            tries = tries + 1
+        }
+        assert cli2_closed
+
+        // Nominated cli1 still works for DTLS
+        let recv_before: u64 = sess.stats.packets_recv
+        t_send_tcp_frame(cli1, ch1_dgram.view_of())?
+        let _ = t_poll_until_recv(mut sess, recv_before + 1)
+        assert sess.dtls.state is .HelloVerifySent
+        let .Some(hvr) = t_recv_tcp_frame(cli1, mut cli1_rx) else { assert false; return () }
+        assert hvr[0] == DTLS_CT_HANDSHAKE
+        assert hvr[13] == DTLS_HS_HELLO_VERIFY_REQUEST
+    }
+}

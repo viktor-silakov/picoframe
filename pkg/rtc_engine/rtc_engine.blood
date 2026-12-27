@@ -1196,20 +1196,27 @@ priv fn poll_tcp_accept_and_read(mut sess: RtcSession) -> bool needs { std.sys.N
             loop {
                 match (try std.sys.Net.accept_nonblocking(lfd)) {
                     .Ok(cfd) => {
-                        let nb_ok: bool = match (try std.sys.Net.set_nonblocking(cfd, true)) {
-                            .Ok(_) => true,
-                            .Err(_) => false,
-                        }
-                        if nb_ok {
-                            let old_conn: Option<std.os.Fd> = std.mem.replace(mut sess.tcp_conn, .Some(move cfd))
-                            match move old_conn {
-                                .Some(prev) => std.sys.Net.close_quiet(move prev),
-                                .None => {}
-                            }
-                            sess.tcp_rx_buf.clear()
-                            sess.tcp_tx_buf.clear()
-                        } else {
+                        if sess.use_tcp_transport && sess.tcp_conn.is_some() {
                             std.sys.Net.close_quiet(move cfd)
+                        } else {
+                            let nb_ok: bool = match (try std.sys.Net.set_nonblocking(cfd, true)) {
+                                .Ok(_) => true,
+                                .Err(_) => false,
+                            }
+                            if nb_ok {
+                                if sess.use_tcp_transport {
+                                    close_tcp_conn_and_fallback(mut sess)
+                                }
+                                let old_conn: Option<std.os.Fd> = std.mem.replace(mut sess.tcp_conn, .Some(move cfd))
+                                match move old_conn {
+                                    .Some(prev) => std.sys.Net.close_quiet(move prev),
+                                    .None => {}
+                                }
+                                sess.tcp_rx_buf.clear()
+                                sess.tcp_tx_buf.clear()
+                            } else {
+                                std.sys.Net.close_quiet(move cfd)
+                            }
                         }
                     }
                     .Err(_) => break,
@@ -1585,6 +1592,13 @@ pub fn rtc_session_stats(sess: RtcSession) -> RtcSessionStats {
 }
 
 pub fn rtc_session_attach_tcp(mut sess: RtcSession, move cfd: std.os.Fd) needs { std.sys.Net } {
+    if sess.use_tcp_transport && sess.tcp_conn.is_some() {
+        std.sys.Net.close_quiet(move cfd)
+        return ()
+    }
+    if sess.use_tcp_transport {
+        close_tcp_conn_and_fallback(mut sess)
+    }
     let old_conn: Option<std.os.Fd> = std.mem.replace(mut sess.tcp_conn, .Some(move cfd))
     match move old_conn {
         .Some(prev) => std.sys.Net.close_quiet(move prev),

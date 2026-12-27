@@ -72,7 +72,7 @@ export function initSession({
   let lastConnState = 'none';
   let lastRtcStats = null;
   let version = 0;
-  let connectOverlayTimer;
+  let connectOverlayTimer = null;
   let autoReconnectTimer = null;
   let disconnectTimer = null;
   let autoReconnectAttempts = 0;
@@ -107,7 +107,12 @@ export function initSession({
   };
   const readSessionVideoDiag = (pc) => readInboundVideoDiag(pc, recordRtcStats);
 
-  const clearConnectOverlay = () => clearTimeout(connectOverlayTimer);
+  const clearConnectOverlay = () => {
+    if (connectOverlayTimer) {
+      clearTimeout(connectOverlayTimer);
+      connectOverlayTimer = null;
+    }
+  };
   const revealFirstFrame = () => {
     if (ov()?.hostUpdating) return;
     if (current?.isInputHealthy()) clearAutoReconnect(true);
@@ -116,7 +121,7 @@ export function initSession({
       getTransfer().showToast(t('update.completedToast', { version: updatedVersion }), 5000);
       ov()?.clearCompletedUpdateVersion();
     }
-    clearTimeout(connectOverlayTimer);
+    clearConnectOverlay();
     ov()?.clearSlowConnect();
     $('connection').hidden = true;
     refreshSound();
@@ -247,7 +252,7 @@ export function initSession({
     pauseResumeTimer = null;
     pauseResumeAttempts = 0;
     ++version;
-    clearTimeout(connectOverlayTimer);
+    clearConnectOverlay();
     retire(current, { deleteRemote });
     current = null;
     resetRemoteCursor();
@@ -280,7 +285,7 @@ export function initSession({
     clearAutoReconnect(false);
     const generation = ++version;
     const hadPicture = Boolean(video.srcObject && video.videoWidth > 0 && $('connection').hidden);
-    clearTimeout(connectOverlayTimer);
+    clearConnectOverlay();
     retire(current);
     current = null;
     lastRtcStats = null;
@@ -303,6 +308,7 @@ export function initSession({
     claimTab(display.id);
     if (hadPicture) {
       connectOverlayTimer = setTimeout(() => {
+        connectOverlayTimer = null;
         if (generation === version) ov()?.showConnection(t('conn.connectingTo', { name: host.name }));
       }, 1500);
     } else if (ov()?.completedUpdateVersion) {
@@ -411,7 +417,7 @@ export function initSession({
       };
       checkFirstFrame = () => {
         if (current !== session || video.srcObject !== stream || !(video.videoWidth > 0) || video.paused) return false;
-        clearTimeout(connectOverlayTimer);
+        clearConnectOverlay();
         clearStartVideoFallback();
         removeFirstFrameListeners();
         markFirstFrameReady();
@@ -547,11 +553,15 @@ export function initSession({
         }
       };
       const showStartVideoFallback = () => {
-        if (current !== session || firstFrameReady) return;
+        if (current !== session || firstFrameReady || ov()?.hostUpdating) return;
         const startBtn = $('startVideoButton');
         if (!startBtn) return;
         awaitingUserPlay = true;
         clearFirstFrameWatchdog(session, true);
+        clearConnectOverlay();
+        ov()?.showConnection('Click to start video', false);
+        const connEl = $('connection');
+        if (connEl) connEl.hidden = false;
         startBtn.hidden = false;
         const titleEl = $('connectionTitle');
         if (titleEl) titleEl.textContent = 'Click to start video';
@@ -580,7 +590,6 @@ export function initSession({
           });
         };
         startBtn.onclick = triggerPlay;
-        const connEl = $('connection');
         if (connEl) connEl.onclick = triggerPlay;
         if (!nativeUnlockRequested) {
           nativeUnlockRequested = true;

@@ -914,3 +914,160 @@ test "S3-P1-4 DTLS 1.2 Flight 4 retransmit, duplicate Flight 5 dedup, and Flight
         assert dec_fin[0] == DTLS_HS_FINISHED
     }
 }
+
+priv fn t_wrap_hs_frag(msg_type: u8, msg_seq: u16, total_len: u64, frag_off: u64, frag: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12 + frag.len())
+    b.push_byte(msg_type)
+    b.push_u24_be(total_len.to_u32())
+    b.push_u16_be(msg_seq)
+    b.push_u24_be(frag_off.to_u32())
+    b.push_u24_be(frag.len().to_u32())
+    b.push_bytes(frag)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "R2-S3-P1-1 out-of-order CKE before fragmented Certificate preserves reassembly and completes on retransmit" {
+    provide { DtlsCryptoSys } {
+        let cli_id_pub: [u8; 65] = [0; 65]
+        let cli_id_h: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_id_pub)
+        assert cli_id_h > 0
+        defer DtlsCryptoSys.tr_p256_keypair_free(cli_id_h)
+        let cli_cert: Vec<u8> = build_self_signed_cert_der(cli_id_h, cli_id_pub)?
+        let cli_fp: str = fingerprint_sha256(cli_cert)
+
+        let srv: DtlsServer = DtlsServer.new()?
+        defer srv.free()
+        srv.set_expected_fingerprint(cli_fp)
+
+        let cli_random: [u8; 32] = [0x44; 32]
+        let (srv_random, srv_ecdhe, transcript, ch2_dgram) = t_advance_to_server_flight(mut srv, cli_random, true)?
+
+        let cli_pub65: [u8; 65] = [0; 65]
+        let cli_eh: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_pub65)
+        assert cli_eh > 0
+        defer DtlsCryptoSys.tr_p256_keypair_free(cli_eh)
+        let pms: [u8; 32] = [0; 32]
+        assert DtlsCryptoSys.tr_p256_ecdh(cli_eh, srv_ecdhe.view_of(), mut pms) == 32
+
+        let cert_body: Vec<u8> = t_build_cert_body(cli_cert)
+        let split: u64 = cert_body.len() / 2
+        assert split > 0 && split < cert_body.len()
+        let cert_frag1_hs: Vec<u8> = t_wrap_hs_frag(
+            DTLS_HS_CERTIFICATE,
+            2,
+            cert_body.len(),
+            0,
+            cert_body.view_of()[0..split],
+        )
+        let cert_frag2_hs: Vec<u8> = t_wrap_hs_frag(
+            DTLS_HS_CERTIFICATE,
+            2,
+            cert_body.len(),
+            split,
+            cert_body.view_of()[split..cert_body.len()],
+        )
+        let cli_cert_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE, 2, cert_body.view_of())
+
+        let cke_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66)
+        cke_body.push_byte(65)
+        cke_body.push_bytes(cli_pub65)
+        let cke_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CLIENT_KEY_EXCHANGE, 3, cke_body.view_of())
+
+        let tr_len_before: u64 = srv.transcript.len()
+        let ecdhe_before: i32 = srv.ecdhe_handle
+        assert ecdhe_before > 0
+
+        // (a) Fragment 1 of Certificate arrives
+        let f_c1: Vec<Vec<u8>> = handle_datagram(mut srv, t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cert_frag1_hs))?
+        assert f_c1.len() == 0
+        assert srv.frag.active
+        assert srv.frag.msg_seq == 2
+        assert srv.frag.received == split
+        assert !srv.cert_received
+        assert srv.transcript.len() == tr_len_before
+
+        // (b) Out-of-order unfragmented CKE arrives before fragment 2 -> rejected cleanly
+        let r_ooo_cke: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(
+            mut srv,
+            t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, cke_hs),
+        )
+        assert r_ooo_cke == .Err(.InvalidHandshake)
+        assert srv.transcript.len() == tr_len_before
+        assert srv.ecdhe_handle == ecdhe_before
+        assert !srv.cke_received
+        assert !hs_seq_seen(srv, 3)
+        assert srv.frag.active
+        assert srv.frag.msg_seq == 2
+        assert srv.frag.received == split
+
+        // Retransmitted ClientHello (different msg_seq) must also not clobber Certificate reassembly
+        let f4_retx: Vec<Vec<u8>> = handle_datagram(mut srv, ch2_dgram)?
+        assert f4_retx.len() == 5
+        assert srv.frag.active
+        assert srv.frag.msg_seq == 2
+        assert srv.frag.received == split
+
+        // (c) Fragment 2 of Certificate arrives -> reassembles and verifies cleanly
+        let f_c2: Vec<Vec<u8>> = handle_datagram(mut srv, t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 4, cert_frag2_hs))?
+        assert f_c2.len() == 0
+        assert !srv.frag.active
+        assert srv.cert_received
+        assert srv.peer_cert_verified
+        assert hs_seq_seen(srv, 2)
+
+        // (d) Retransmitted CKE + CertificateVerify + CCS + Finished completes handshake
+        transcript.push_bytes(cli_cert_hs)
+        transcript.push_bytes(cke_hs)
+
+        let sess_hash: [u8; 32] = [0; 32]
+        let _ps: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(transcript.view_of(), transcript.len().to_u32(), mut sess_hash)
+        let ms: Vec<u8> = tls_prf_sha256(pms, "extended master secret", sess_hash, 48)
+
+        let cv_body: Vec<u8> = t_build_cert_verify_body(cli_id_h, transcript.view_of())
+        let cv_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE_VERIFY, 4, cv_body)
+        transcript.push_bytes(cv_hs)
+
+        let kb_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        kb_seed.push_bytes(srv_random.view_of())
+        kb_seed.push_bytes(cli_random)
+        let kb: Vec<u8> = tls_prf_sha256(ms, "key expansion", kb_seed.view_of(), 40)
+
+        let h_cli: [u8; 32] = [0; 32]
+        let _pc: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(transcript.view_of(), transcript.len().to_u32(), mut h_cli)
+        let cli_verify: Vec<u8> = tls_prf_sha256(ms, "client finished", h_cli, 12)
+        let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 5, cli_verify)
+
+        let ccs_val: [u8; 1] = [1]
+        let f5_retx: std.bytes.Bytes = std.bytes.Bytes.new()
+        f5_retx.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 5, cke_hs))
+        f5_retx.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 6, cv_hs))
+        f5_retx.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 7, ccs_val))
+        f5_retx.push_bytes(t_client_encrypt_rec(kb.view_of()[0..16], kb.view_of()[32..36], DTLS_CT_HANDSHAKE, 1, 0, cli_fin_hs)?)
+
+        let f6: Vec<Vec<u8>> = handle_datagram(mut srv, f5_retx.view_of())?
+        assert f6.len() == 2
+        assert srv.established
+        assert srv.state == .Established
+        let srv_fin_plain: Vec<u8> = t_client_decrypt_rec(kb.view_of()[16..32], kb.view_of()[36..40], f6[1])?
+        assert srv_fin_plain[0] == DTLS_HS_FINISHED
+
+        // Late Certificate arriving after CKE (when no expected_fingerprint) must be rejected cleanly
+        let srv_no_fp: DtlsServer = DtlsServer.new()?
+        defer srv_no_fp.free()
+        let (_sr2, _se2, _tr2, _ch2_2) = t_advance_to_server_flight(mut srv_no_fp, cli_random, true)?
+        let _r_cke2: Vec<Vec<u8>> = handle_datagram(
+            mut srv_no_fp,
+            t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, t_wrap_hs(DTLS_HS_CLIENT_KEY_EXCHANGE, 2, cke_body.view_of())),
+        )?
+        assert srv_no_fp.cke_received
+        let tr2_len_after_cke: u64 = srv_no_fp.transcript.len()
+        let r_late_cert: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(
+            mut srv_no_fp,
+            t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, t_wrap_hs(DTLS_HS_CERTIFICATE, 3, cert_body.view_of())),
+        )
+        assert r_late_cert == .Err(.InvalidHandshake)
+        assert srv_no_fp.transcript.len() == tr2_len_after_cke
+        assert !srv_no_fp.cert_received
+        assert !hs_seq_seen(srv_no_fp, 3)
+    }
+}

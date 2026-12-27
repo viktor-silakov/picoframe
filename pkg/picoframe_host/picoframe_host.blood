@@ -2707,21 +2707,18 @@ priv fn is_allowed_host(state: HostState, host_hdr: str) -> bool {
     false
 }
 
-pub fn host_handle_request(
-    mut state: HostState,
+pub fn host_precheck_request(
+    state: HostState,
     req: Request,
-    body: [u8],
     is_direct: bool,
-) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
-    state.last_active_ns = std.perf.now_ns()
-
+) -> Option<tr_http_server.HttpResponseData> {
     // 0. Host header validation (DNS rebinding guard)
     let has_host: bool = false
     let host_val: str = ""
     match header(req, "host") {
         .Some(h) => {
             if !is_allowed_host(state, h) {
-                return json_error(403i64, "Forbidden Host header.", "FORBIDDEN_HOST", false)
+                return .Some(json_error(403i64, "Forbidden Host header.", "FORBIDDEN_HOST", false))
             }
             has_host = true
             host_val = h.clone()
@@ -2729,12 +2726,12 @@ pub fn host_handle_request(
         .None => {}
     }
 
-    // 0b. CSRF / Sec-Fetch-Site / Origin / Content-Type validation for /api/*
+    // 0b. CSRF / Sec-Fetch-Site / Origin / Content-Type validation and auth gate for /api/*
     if req.path.starts_with("/api/") {
         match header(req, "sec-fetch-site") {
             .Some(sfs) => {
                 if eq_ignore_case(trim_ows(sfs), "cross-site") {
-                    return json_error(403i64, "Cross-site API request rejected.", "CSRF_REJECTED", false)
+                    return .Some(json_error(403i64, "Cross-site API request rejected.", "CSRF_REJECTED", false))
                 }
             }
             .None => {}
@@ -2744,7 +2741,7 @@ pub fn host_handle_request(
             .Some(orig) => {
                 has_origin = true
                 if !has_host || !origin_matches_host(orig, host_val) {
-                    return json_error(403i64, "Cross-origin API request rejected.", "ORIGIN_MISMATCH", false)
+                    return .Some(json_error(403i64, "Cross-origin API request rejected.", "ORIGIN_MISMATCH", false))
                 }
             }
             .None => {}
@@ -2763,12 +2760,12 @@ pub fn host_handle_request(
                         || (header(req, "x-relative-path") is .Some(_))
                         || (header(req, "x-tailremote-local") is .Some(_))
                     if !has_custom {
-                        return json_error(403i64, "Upload requires custom request header.", "CSRF_HEADER_REQUIRED", false)
+                        return .Some(json_error(403i64, "Upload requires custom request header.", "CSRF_HEADER_REQUIRED", false))
                     }
                 }
             } else if req.method == "POST" || req.method == "PUT" || req.method == "PATCH" {
                 if ct_is_simple {
-                    return json_error(415i64, "Unsupported Content-Type.", "UNSUPPORTED_MEDIA_TYPE", false)
+                    return .Some(json_error(415i64, "Unsupported Content-Type.", "UNSUPPORTED_MEDIA_TYPE", false))
                 }
                 if has_origin {
                     let ct_is_json: bool = match ct_opt {
@@ -2777,11 +2774,35 @@ pub fn host_handle_request(
                     }
                     let has_local_hdr: bool = header(req, "x-tailremote-local") is .Some(_)
                     if !ct_is_json && !has_local_hdr {
-                        return json_error(415i64, "Expected application/json Content-Type.", "UNSUPPORTED_MEDIA_TYPE", false)
+                        return .Some(json_error(415i64, "Expected application/json Content-Type.", "UNSUPPORTED_MEDIA_TYPE", false))
                     }
                 }
             }
         }
+
+        let enforce_auth: bool = (is_direct || state.require_primary_auth) && state.direct_token.len() > 0u64
+        if enforce_auth && !(req.method == "POST" && req.path == "/api/auth") {
+            if !tr_http_server.check_direct_auth(req, state.direct_token) {
+                return .Some(json_error(401i64, "Authentication required.", "UNAUTHORIZED", true))
+            }
+        }
+    }
+
+    .None
+}
+
+pub fn host_handle_request(
+    mut state: HostState,
+    req: Request,
+    body: [u8],
+    is_direct: bool,
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    state.last_active_ns = std.perf.now_ns()
+
+    // 0. Pre-body header, CSRF, and /api/* auth gate (also enforced here for direct callers)
+    match host_precheck_request(state, req, is_direct) {
+        .Some(resp) => return resp,
+        .None => {}
     }
 
     let enforce_auth: bool = (is_direct || state.require_primary_auth) && state.direct_token.len() > 0u64
@@ -3603,10 +3624,15 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             max_body_bytes: def_cfg.max_body_bytes,
         }
 
-        let loop_res = try tr_http_server.run_dual_server_loop(
+        let loop_res = try tr_http_server.run_dual_server_loop_with_precheck(
             primary_listener,
             direct_listener,
             loop_cfg,
+            { req, is_direct =>
+                std.sync.Mutex.with(state_lock) { mut st =>
+                    host_precheck_request(st, req, is_direct)
+                }
+            },
             { req, body, is_direct =>
                 std.sync.Mutex.with(state_lock) { mut st =>
                     host_handle_request(mut st, req, body, is_direct)

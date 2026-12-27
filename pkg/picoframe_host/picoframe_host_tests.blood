@@ -1701,3 +1701,175 @@ test "S2-P1-2, S2-P1-3, S2-P1-5, S2-P1-6, S2-P1-7, S2-P1-8: caps, peers cache, d
         assert host_handle_request(mut state, t_make_req("GET", "/api/files/download", "token=$last_tok", ""), empty_body, false).status == 200i64
     }
 }
+
+priv fn t_recv_until_eof(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096u64)?
+        if n == 0u64 {
+            break
+        }
+    }
+    buf.into_str_lossy()
+}
+
+test "R2-S2-P0-1: host_precheck_request and live pre-body gate reject 64 MiB upload before buffering body" {
+    provide { std.tasks.PoolTasks, std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_precheck")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let web_dir: str = dir.path()
+        let settings_path: str = dir.join("settings.ini")?
+
+        // 1. Direct unit checks on host_precheck_request
+        let unit_state: HostState = host_state_new(
+            web_dir,
+            true,
+            7444u16,
+            "prechecktok99",
+            "192.0.2.50",
+            "",
+            settings_path,
+            web_dir,
+            web_dir,
+        )
+        unit_state.require_primary_auth = true
+
+        // Unauthenticated upload rejected with 401
+        match host_precheck_request(
+            unit_state,
+            t_make_raw_req("POST", "/api/files/upload", "Host: 127.0.0.1:17581\r\nX-Filename: a.bin\r\nContent-Length: 67108864\r\n"),
+            false,
+        ) {
+            .Some(r) => assert r.status == 401i64,
+            .None => assert false,
+        }
+        // POST /api/auth bypasses auth gate
+        assert host_precheck_request(
+            unit_state,
+            t_make_raw_req("POST", "/api/auth", "Host: 127.0.0.1:17581\r\nContent-Type: application/json\r\n"),
+            true,
+        ) is .None
+        // Bad Host rejected with 403
+        match host_precheck_request(
+            unit_state,
+            t_make_raw_req("POST", "/api/files/upload", "Host: evil.example:17581\r\nCookie: tr_direct=prechecktok99\r\nX-Filename: a.bin\r\n"),
+            false,
+        ) {
+            .Some(r) => assert r.status == 403i64,
+            .None => assert false,
+        }
+        // Cross-origin rejected with 403
+        match host_precheck_request(
+            unit_state,
+            t_make_raw_req("POST", "/api/files/upload", "Host: 127.0.0.1:17581\r\nOrigin: http://evil.example\r\nCookie: tr_direct=prechecktok99\r\nX-Filename: a.bin\r\n"),
+            false,
+        ) {
+            .Some(r) => assert r.status == 403i64,
+            .None => assert false,
+        }
+        // Sec-Fetch-Site: cross-site rejected with 403
+        match host_precheck_request(
+            unit_state,
+            t_make_raw_req("POST", "/api/files/upload", "Host: 127.0.0.1:17581\r\nSec-Fetch-Site: cross-site\r\nCookie: tr_direct=prechecktok99\r\nX-Filename: a.bin\r\n"),
+            false,
+        ) {
+            .Some(r) => assert r.status == 403i64,
+            .None => assert false,
+        }
+        // Authenticated same-origin upload with custom header passes precheck
+        assert host_precheck_request(
+            unit_state,
+            t_make_raw_req("POST", "/api/files/upload", "Host: 127.0.0.1:17581\r\nOrigin: http://127.0.0.1:17581\r\nCookie: tr_direct=prechecktok99\r\nX-Filename: a.bin\r\n"),
+            false,
+        ) is .None
+        host_state_close(move unit_state)
+
+        // 2. Live loopback integration test: run_dual_server_loop_with_precheck wired with host_precheck_request
+        let listener: std.os.Fd = tr_http_server.bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let def_cfg: tr_http_server.LoopConfig = tr_http_server.loop_config_default()
+        let cfg = tr_http_server.LoopConfig {
+            max_requests: 3u64,
+            tick_ms: 4u64,
+            max_body_bytes: def_cfg.max_body_bytes,
+        }
+
+        let st: HostState = host_state_new(
+            web_dir,
+            true,
+            7444u16,
+            "prechecktok99",
+            "192.0.2.50",
+            "",
+            settings_path,
+            web_dir,
+            web_dir,
+        )
+        st.require_primary_auth = true
+        let state_lock: std.sync.Mutex<HostState> = std.sync.Mutex.new(move st)
+
+        scope {
+            let client_task = fork {
+                try {
+                    let addr = std.sys.SocketAddr.localhost(port)
+
+                    // Unauthenticated 64 MiB upload -> immediate 401 before sending body
+                    let c1: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move c1)
+                    let req1: str = "POST /api/files/upload HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Filename: huge.bin\r\nContent-Length: 67108864\r\n\r\n"
+                    std.sys.Net.send(c1, std.bytes.of_str(req1).view_of())?
+                    let resp1: str = t_recv_until_eof(c1)?
+                    assert resp1.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+                    assert resp1.contains("Connection: close\r\n")
+
+                    // Cross-origin 64 MiB upload -> immediate 403 before sending body
+                    let c2: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move c2)
+                    let req2: str = "POST /api/files/upload HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nOrigin: http://evil.example\r\nCookie: tr_direct=prechecktok99\r\nX-Filename: huge.bin\r\nContent-Length: 67108864\r\n\r\n"
+                    std.sys.Net.send(c2, std.bytes.of_str(req2).view_of())?
+                    let resp2: str = t_recv_until_eof(c2)?
+                    assert resp2.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                    assert resp2.contains("Connection: close\r\n")
+
+                    // Bad Host 64 MiB upload -> immediate 403 before sending body
+                    let c3: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                    defer std.sys.Net.close_quiet(move c3)
+                    let req3: str = "POST /api/files/upload HTTP/1.1\r\nHost: evil.example:$port\r\nCookie: tr_direct=prechecktok99\r\nX-Filename: huge.bin\r\nContent-Length: 67108864\r\n\r\n"
+                    std.sys.Net.send(c3, std.bytes.of_str(req3).view_of())?
+                    let resp3: str = t_recv_until_eof(c3)?
+                    assert resp3.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                    assert resp3.contains("Connection: close\r\n")
+                }
+            }
+
+            let no_direct: Option<std.os.Fd> = .None
+            let srv_res = try tr_http_server.run_dual_server_loop_with_precheck(
+                listener,
+                no_direct,
+                cfg,
+                { req, is_direct =>
+                    std.sync.Mutex.with(state_lock) { mut s =>
+                        host_precheck_request(s, req, is_direct)
+                    }
+                },
+                { req, body, is_direct =>
+                    std.sync.Mutex.with(state_lock) { mut s =>
+                        host_handle_request(mut s, req, body, is_direct)
+                    }
+                },
+                { => true },
+            )
+            match move no_direct {
+                .Some(fd) => std.sys.Net.close_quiet(move fd),
+                .None => {},
+            }
+            let client_res = std.tasks.Task.join_ok(move client_task)
+            let final_st: HostState = std.sync.Mutex.into_inner(move state_lock)
+            host_state_close(move final_st)
+            assert srv_res is .Ok(_)
+            assert client_res is .Ok(_)
+        }
+    }
+}

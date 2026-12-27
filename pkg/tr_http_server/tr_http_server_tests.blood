@@ -562,16 +562,33 @@ test "oversized header returns 431, non-upload body > 1MiB returns 413, and time
 
     // Connection cap & timeout predicates
     assert MAX_CONNS == 128u64
+    assert MAX_TOTAL_UPLOAD_BYTES == 134_217_728u64
+    assert NON_UPLOAD_BODY_TIMEOUT_NS == 30_000_000_000u64
+    assert UPLOAD_BODY_TIMEOUT_NS == 120_000_000_000u64
+    assert can_reserve_upload_bytes(0u64, 67_108_864u64)
+    assert can_reserve_upload_bytes(67_108_864u64, 67_108_864u64)
+    assert !can_reserve_upload_bytes(134_217_728u64, 1u64)
+    assert !can_reserve_upload_bytes(67_108_864u64, 67_108_865u64)
+
     let t0: u64 = 100_000_000_000u64
     // Incomplete header times out at 5s
-    assert !is_conn_timed_out(t0, t0, t0, 0u64, false, true, t0 + 4_999_999_999u64)
-    assert is_conn_timed_out(t0, t0, t0, 0u64, false, true, t0 + 5_000_000_000u64)
+    assert !is_conn_timed_out(t0, t0, t0, 0u64, 0u64, false, true, false, false, t0 + 4_999_999_999u64)
+    assert is_conn_timed_out(t0, t0, t0, 0u64, 0u64, false, true, false, false, t0 + 5_000_000_000u64)
     // Keep-alive idle times out at 30s (not 5s)
-    assert !is_conn_timed_out(t0, t0, 0u64, 0u64, false, false, t0 + 29_999_999_999u64)
-    assert is_conn_timed_out(t0, t0, 0u64, 0u64, false, false, t0 + 30_000_000_000u64)
+    assert !is_conn_timed_out(t0, t0, 0u64, 0u64, 0u64, false, false, false, false, t0 + 29_999_999_999u64)
+    assert is_conn_timed_out(t0, t0, 0u64, 0u64, 0u64, false, false, false, false, t0 + 30_000_000_000u64)
     // Write stall times out at 10s
-    assert !is_conn_timed_out(t0, t0, 0u64, t0, true, false, t0 + 9_999_999_999u64)
-    assert is_conn_timed_out(t0, t0, 0u64, t0, true, false, t0 + 10_000_000_000u64)
+    assert !is_conn_timed_out(t0, t0, 0u64, 0u64, t0, true, false, false, false, t0 + 9_999_999_999u64)
+    assert is_conn_timed_out(t0, t0, 0u64, 0u64, t0, true, false, false, false, t0 + 10_000_000_000u64)
+    // Trickling non-upload body times out at NON_UPLOAD_BODY_TIMEOUT_NS (30s) even when last_activity_ns is fresh
+    assert !is_conn_timed_out(t0, t0 + 29_000_000_000u64, 0u64, t0, 0u64, false, false, true, false, t0 + 29_999_999_999u64)
+    assert is_conn_timed_out(t0, t0 + 29_500_000_000u64, 0u64, t0, 0u64, false, false, true, false, t0 + NON_UPLOAD_BODY_TIMEOUT_NS)
+    // Trickling upload body allowed past 30s, times out at UPLOAD_BODY_TIMEOUT_NS (120s) even when last_activity_ns is fresh
+    assert !is_conn_timed_out(t0, t0 + 59_000_000_000u64, 0u64, t0, 0u64, false, false, true, true, t0 + 60_000_000_000u64)
+    assert !is_conn_timed_out(t0, t0 + 119_000_000_000u64, 0u64, t0, 0u64, false, false, true, true, t0 + 119_999_999_999u64)
+    assert is_conn_timed_out(t0, t0 + 119_500_000_000u64, 0u64, t0, 0u64, false, false, true, true, t0 + UPLOAD_BODY_TIMEOUT_NS)
+    // Pending write suppresses body-read deadline (write stall timeout governs instead)
+    assert !is_conn_timed_out(t0, t0 + 119_500_000_000u64, 0u64, t0, t0 + 119_500_000_000u64, true, false, true, false, t0 + UPLOAD_BODY_TIMEOUT_NS)
 }
 
 test "live loopback server rejects oversized non-upload Content-Length with 413 before buffering body" {
@@ -603,6 +620,293 @@ test "live loopback server rejects oversized non-upload Content-Length with 413 
                 let resp: str = recv_http_response(client)?
                 assert resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n")
                 assert resp.contains("PAYLOAD_TOO_LARGE")
+            }
+            if client_res is .Err(_) {
+                std.tasks.Task.cancel(move server_task)
+                client_res?
+            } else {
+                let srv_res = std.tasks.Task.join_ok(move server_task)
+                assert srv_res is .Ok(_)
+            }
+        }
+    }
+}
+
+priv fn recv_all_until_eof(fd: std.os.Fd) -> std.bytes.Bytes needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    loop {
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 65536u64)?
+        if n == 0u64 {
+            break
+        }
+    }
+    buf
+}
+
+priv fn test_upload_precheck(req: Request, _is_direct: bool) -> Option<HttpResponseData> {
+    match header(req, "host") {
+        .Some(h) => {
+            if h.starts_with("evil.example") {
+                return .Some(HttpResponseData {
+                    status: 403,
+                    content_type: "application/json; charset=utf-8",
+                    body: std.bytes.of_str("{\"code\":\"FORBIDDEN_HOST\"}"),
+                    extra_headers: "",
+                })
+            }
+        }
+        .None => {}
+    }
+    if req.path.starts_with("/api/") && !check_direct_auth(req, "tok99") {
+        return .Some(HttpResponseData {
+            status: 401,
+            content_type: "application/json; charset=utf-8",
+            body: std.bytes.of_str("{\"code\":\"UNAUTHORIZED\"}"),
+            extra_headers: "",
+        })
+    }
+    .None
+}
+
+test "R2-S2-P0-1: precheck rejects unauthenticated and bad-Host 64 MiB upload before buffering body" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let def: LoopConfig = loop_config_default()
+        let cfg = LoopConfig {
+            max_requests: 2u64,
+            tick_ms: 4u64,
+            max_body_bytes: def.max_body_bytes,
+        }
+        let no_direct: Option<std.os.Fd> = .None
+        defer {
+            match move no_direct {
+                .Some(fd) => std.sys.Net.close_quiet(move fd),
+                .None => {},
+            }
+        }
+
+        scope {
+            let server_task = fork {
+                try run_dual_server_loop_with_precheck(
+                    listener,
+                    no_direct,
+                    cfg,
+                    { req, is_direct => test_upload_precheck(req, is_direct) },
+                    { _req, _body, _is_direct =>
+                        HttpResponseData {
+                            status: 200,
+                            content_type: "application/json; charset=utf-8",
+                            body: std.bytes.of_str("{\"ok\":true}"),
+                            extra_headers: "",
+                        }
+                    },
+                    { => true },
+                )
+            }
+
+            let client_res = try {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+
+                // 1. Unauthenticated 64 MiB upload rejected with 401 immediately after headers (no body sent)
+                let c1: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c1)
+                let req1: str = "POST /api/files/upload HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Filename: big.bin\r\nContent-Length: 67108864\r\n\r\n"
+                std.sys.Net.send(c1, std.bytes.of_str(req1).view_of())?
+                let resp1: str = recv_all_until_eof(c1)?.into_str_lossy()
+                assert resp1.starts_with("HTTP/1.1 401 Unauthorized\r\n")
+                assert resp1.contains("Connection: close\r\n")
+                assert resp1.contains("UNAUTHORIZED")
+
+                // 2. Bad Host 64 MiB upload rejected with 403 immediately after headers (no body sent)
+                let c2: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c2)
+                let req2: str = "POST /api/files/upload HTTP/1.1\r\nHost: evil.example:$port\r\nCookie: tr_direct=tok99\r\nX-Filename: big.bin\r\nContent-Length: 67108864\r\n\r\n"
+                std.sys.Net.send(c2, std.bytes.of_str(req2).view_of())?
+                let resp2: str = recv_all_until_eof(c2)?.into_str_lossy()
+                assert resp2.starts_with("HTTP/1.1 403 Forbidden\r\n")
+                assert resp2.contains("Connection: close\r\n")
+                assert resp2.contains("FORBIDDEN_HOST")
+            }
+            if client_res is .Err(_) {
+                std.tasks.Task.cancel(move server_task)
+                client_res?
+            } else {
+                let srv_res = std.tasks.Task.join_ok(move server_task)
+                assert srv_res is .Ok(_)
+            }
+        }
+    }
+}
+
+test "R2-S2-P0-1: global upload byte budget rejects excess concurrent 64 MiB upload with 503" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        let def: LoopConfig = loop_config_default()
+        let cfg = LoopConfig {
+            max_requests: 3u64,
+            tick_ms: 4u64,
+            max_body_bytes: def.max_body_bytes,
+        }
+        let no_direct: Option<std.os.Fd> = .None
+        defer {
+            match move no_direct {
+                .Some(fd) => std.sys.Net.close_quiet(move fd),
+                .None => {},
+            }
+        }
+
+        scope {
+            let server_task = fork {
+                try run_dual_server_loop(
+                    listener,
+                    no_direct,
+                    cfg,
+                    { _req, _body, _is_direct =>
+                        HttpResponseData {
+                            status: 200,
+                            content_type: "text/plain; charset=utf-8",
+                            body: std.bytes.of_str("ok"),
+                            extra_headers: "",
+                        }
+                    },
+                    { => true },
+                )
+            }
+
+            let client_res = try {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+                let hdr_64m: str = "POST /api/files/upload HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nX-Filename: chunk.bin\r\nContent-Length: 67108864\r\n\r\n"
+
+                // Hold two 64 MiB uploads in flight (= 128 MiB global cap)
+                let c1: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c1)
+                std.sys.Net.send(c1, std.bytes.of_str(hdr_64m).view_of())?
+
+                let c2: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c2)
+                std.sys.Net.send(c2, std.bytes.of_str(hdr_64m).view_of())?
+
+                // Two synchronous probe requests guarantee c1 and c2 headers have been polled and reserved
+                let probe: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move probe)
+                std.sys.Net.send(probe, std.bytes.of_str("GET /sync1 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\n").view_of())?
+                assert recv_http_response(probe)?.starts_with("HTTP/1.1 200 OK\r\n")
+                std.sys.Net.send(probe, std.bytes.of_str("GET /sync2 HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n").view_of())?
+                assert recv_http_response(probe)?.starts_with("HTTP/1.1 200 OK\r\n")
+
+                // Third concurrent 64 MiB upload exceeds 128 MiB global cap -> immediate 503 + Connection: close
+                let c3: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move c3)
+                std.sys.Net.send(c3, std.bytes.of_str(hdr_64m).view_of())?
+                let resp3: str = recv_all_until_eof(c3)?.into_str_lossy()
+                assert resp3.starts_with("HTTP/1.1 503 Service Unavailable\r\n")
+                assert resp3.contains("Connection: close\r\n")
+                assert resp3.contains("UPLOAD_CAPACITY_EXCEEDED")
+            }
+            if client_res is .Err(_) {
+                std.tasks.Task.cancel(move server_task)
+                client_res?
+            } else {
+                let srv_res = std.tasks.Task.join_ok(move server_task)
+                assert srv_res is .Ok(_)
+            }
+        }
+    }
+}
+
+test "R2-S2-P1-1: pipelined large-response request plus second request complete without stalling" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+        let big_size: u64 = 4_194_304u64
+
+        scope {
+            let server_task = fork {
+                try run_server_loop(listener, 2u64) { req, _body =>
+                    if req.path == "/big" {
+                        let body: Vec<u8> = Vec.with_capacity(big_size)
+                        let block: Vec<u8> = Vec.with_capacity(65536u64)
+                        let bi: u64 = 0u64
+                        while bi < 65536u64 {
+                            block.push(66u8)
+                            bi = bi + 1u64
+                        }
+                        let chunks: u64 = 0u64
+                        while chunks < 64u64 {
+                            body.push_bytes(block.view_of())
+                            chunks = chunks + 1u64
+                        }
+                        HttpResponseData {
+                            status: 200,
+                            content_type: "application/octet-stream",
+                            body: body,
+                            extra_headers: "",
+                        }
+                    } else {
+                        HttpResponseData {
+                            status: 200,
+                            content_type: "text/plain; charset=utf-8",
+                            body: std.bytes.of_str("pipelined-second-ok"),
+                            extra_headers: "",
+                        }
+                    }
+                }
+            }
+
+            let client_res = try {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+                let client: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move client)
+
+                // Send both requests in a single TCP write so req2 is buffered before resp1 finishes flushing
+                let start_ns: u64 = std.perf.now_ns()
+                let pipelined: str = "GET /big HTTP/1.1\r\nHost: 127.0.0.1:$port\r\n\r\nGET /second HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nConnection: close\r\n\r\n"
+                std.sys.Net.send(client, std.bytes.of_str(pipelined).view_of())?
+
+                let raw: std.bytes.Bytes = recv_all_until_eof(client)?
+                let elapsed_ns: u64 = std.perf.now_ns() - start_ns
+                assert elapsed_ns < 5_000_000_000u64
+
+                let view: [u8] = raw.view_of()
+                let hdr1_end: u64 = match find_header_end(view) {
+                    .Some(p) => p,
+                    .None => {
+                        assert false
+                        0u64
+                    }
+                }
+                let head1: str = match (try std.text.from_utf8_slice(view[0..hdr1_end])) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        assert false
+                        ""
+                    }
+                }
+                assert head1.starts_with("HTTP/1.1 200 OK\r\n")
+                assert head1.contains("Content-Length: 4194304\r\n")
+                assert head1.contains("Connection: keep-alive\r\n")
+                assert view.len() > hdr1_end + big_size
+                assert view[hdr1_end] == 66u8
+                assert view[hdr1_end + big_size - 1u64] == 66u8
+
+                let resp2_start: u64 = hdr1_end + big_size
+                let resp2: str = match (try std.text.from_utf8_slice(view[resp2_start..view.len()])) {
+                    .Ok(s) => s,
+                    .Err(_) => {
+                        assert false
+                        ""
+                    }
+                }
+                assert resp2.starts_with("HTTP/1.1 200 OK\r\n")
+                assert resp2.contains("Connection: close\r\n")
+                assert resp2.ends_with("\r\n\r\npipelined-second-ok")
             }
             if client_res is .Err(_) {
                 std.tasks.Task.cancel(move server_task)
