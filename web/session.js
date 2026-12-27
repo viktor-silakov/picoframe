@@ -512,6 +512,7 @@ export function initSession({
         video.muted = autoplayBlocked || !enabled || vol === 0;
         return { enabled, vol };
       };
+      let nativeUnlockRequested = false;
       const showStartVideoFallback = () => {
         if (current !== session || firstFrameReady) return;
         awaitingUserPlay = true;
@@ -521,7 +522,7 @@ export function initSession({
         startBtn.hidden = false;
         const titleEl = $('connectionTitle');
         if (titleEl) titleEl.textContent = 'Click to start video';
-        startBtn.onclick = () => {
+        const triggerPlay = () => {
           if (current !== session || video.srcObject !== stream) return;
           awaitingUserPlay = false;
           autoplayBlocked = false;
@@ -530,6 +531,8 @@ export function initSession({
           video.play().then(() => {
             if (current === session) {
               startBtn.hidden = true;
+              const connEl = $('connection');
+              if (connEl) connEl.onclick = null;
               checkFirstFrame();
             }
           }).catch(() => {
@@ -540,6 +543,8 @@ export function initSession({
             video.play().then(() => {
               if (current === session) {
                 startBtn.hidden = true;
+                const connEl = $('connection');
+                if (connEl) connEl.onclick = null;
                 checkFirstFrame();
               }
             }).catch(() => {
@@ -550,13 +555,29 @@ export function initSession({
             });
           });
         };
+        startBtn.onclick = triggerPlay;
+        const connEl = $('connection');
+        if (connEl) connEl.onclick = triggerPlay;
+        if (!nativeUnlockRequested) {
+          nativeUnlockRequested = true;
+          try {
+            window.webkit?.messageHandlers?.picoframeSession?.postMessage({ action: 'unlockPlayback' });
+          } catch {}
+        }
       };
       const ensureVideoPlaying = () => {
         if (current !== session || video.srcObject !== stream) return;
         syncVideoAudioState();
         refreshSound();
         video.play().then(() => {
-          if (current === session) checkFirstFrame();
+          if (current === session) {
+            awaitingUserPlay = false;
+            const startBtn = $('startVideoButton');
+            if (startBtn) startBtn.hidden = true;
+            const connEl = $('connection');
+            if (connEl) connEl.onclick = null;
+            checkFirstFrame();
+          }
         }).catch((err) => {
           if (current !== session) return;
           if (!video.muted) {
@@ -564,7 +585,14 @@ export function initSession({
             video.muted = true;
             refreshSound();
             video.play().then(() => {
-              if (current === session) checkFirstFrame();
+              if (current === session) {
+                awaitingUserPlay = false;
+                const startBtn = $('startVideoButton');
+                if (startBtn) startBtn.hidden = true;
+                const connEl = $('connection');
+                if (connEl) connEl.onclick = null;
+                checkFirstFrame();
+              }
             }).catch((err2) => {
               if (current === session && (err2?.name === 'NotAllowedError' || err?.name === 'NotAllowedError')) {
                 showStartVideoFallback();

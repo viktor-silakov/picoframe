@@ -566,9 +566,20 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   }
   const connectionEl = document.getElementById?.('connection') || null;
   const panelEl = document.getElementById?.('panel') || null;
+  const isTextInputEl = (node) => {
+    if (!node || !node.tagName) return false;
+    const tag = node.tagName.toUpperCase();
+    if (tag === 'TEXTAREA' || node.isContentEditable) return true;
+    if (tag === 'INPUT') {
+      const type = String(node.type || 'text').toLowerCase();
+      return !['range', 'button', 'checkbox', 'radio'].includes(type);
+    }
+    return false;
+  };
   const isUnclaimedFocus = (node) =>
     !node || node === window || node === document ||
-    node === document.body || node === document.documentElement;
+    node === document.body || node === document.documentElement ||
+    !isTextInputEl(node);
   function fallbackHardwareKey(event) {
     if (event.defaultPrevented || !keyResolver.hasResolvedKey(event)) return;
     if (!isUnclaimedFocus(document.activeElement) || !isUnclaimedFocus(event.target)) return;

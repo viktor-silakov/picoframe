@@ -2127,9 +2127,42 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
     if (!tr_viewer_is_local_main_frame(message)) return;
     if (![message.body isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *dict = (NSDictionary *)message.body;
-    id rawId = dict[@"id"];
     TrViewerDelegate *del = (TrViewerDelegate *)self.delegate;
     if (!del) return;
+    id action = dict[@"action"];
+    if ([action isKindOfClass:[NSString class]] && [(NSString *)action isEqualToString:@"unlockPlayback"]) {
+        NSWindow *win = del.window;
+        WKWebView *wv = del.webView;
+        if (win && wv) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                NSRect b = wv.bounds;
+                NSPoint pt = [wv convertPoint:NSMakePoint(NSMidX(b), NSMidY(b)) toView:nil];
+                NSTimeInterval ts = [[NSProcessInfo processInfo] systemUptime];
+                NSEvent *down = [NSEvent mouseEventWithType:NSEventTypeLeftMouseDown
+                                                   location:pt
+                                              modifierFlags:0
+                                                  timestamp:ts
+                                               windowNumber:win.windowNumber
+                                                    context:nil
+                                                eventNumber:0
+                                                 clickCount:1
+                                                   pressure:1.0f];
+                NSEvent *up = [NSEvent mouseEventWithType:NSEventTypeLeftMouseUp
+                                                 location:pt
+                                            modifierFlags:0
+                                                timestamp:ts + 0.01
+                                             windowNumber:win.windowNumber
+                                                  context:nil
+                                              eventNumber:0
+                                               clickCount:1
+                                                 pressure:0.0f];
+                if (down) [wv mouseDown:down];
+                if (up) [wv mouseUp:up];
+            });
+        }
+        return;
+    }
+    id rawId = dict[@"id"];
     if ([rawId isKindOfClass:[NSString class]]) {
         NSString *sid = (NSString *)rawId;
         del.activeSessionId = sid.length > 0 ? sid : nil;
@@ -2328,7 +2361,7 @@ int32_t tr_mac_open_viewer(
 
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
         cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
-        cfg.preferences.elementFullscreenEnabled = YES;
+        cfg.preferences.elementFullscreenEnabled = NO;
 
         TrAudioPrefsHandler *audioHandler =
             [[TrAudioPrefsHandler alloc] initWithEnabledKey:enabledKey volumeKey:volumeKey];
