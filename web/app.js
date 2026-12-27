@@ -161,6 +161,7 @@ function startViewer() {
       window.__picoframeNativeAudio.initial.muteHost = muteHost;
     }
     window.__picoframeNativeAudio?.save?.(Boolean(prefs.audio), persistVol, muteHost);
+    syncNativeQuickState();
   }
   const setLabel = (id, text) => {
     const el = $(id);
@@ -398,6 +399,23 @@ function startViewer() {
     }
   }
 
+  function syncNativeQuickState(panelOverride) {
+    if (!window.__picoframeNativeToolbar?.setQuickState || !prefs) return;
+    const volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
+    const active = Boolean(prefs.audio) && volume > 0 && (!video.muted || boostActive);
+    const displayedVolume = active ? volume : 0;
+    const activePanel = panelOverride !== undefined
+      ? String(panelOverride || '')
+      : (panel.open ? String(panel.dataset.kind || '') : '');
+    window.__picoframeNativeToolbar.setQuickState({
+      audio: active,
+      volume: displayedVolume,
+      muteHost: Boolean(prefs.muteHostAudio),
+      hud: Boolean(prefs.hud),
+      panel: activePanel,
+    });
+  }
+
   function refreshSound() {
     if (!prefs) return;
     const volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
@@ -419,6 +437,39 @@ function startViewer() {
     if (valueEl) {
       valueEl.textContent = `${displayedVolume}%`;
       valueEl.classList.toggle('is-boosted', displayedVolume > 100);
+    }
+    syncNativeQuickState();
+  }
+
+  function applySliderVolume(rawValue) {
+    if (!prefs) return;
+    const prevVolume = effectiveAudio(prefs) ? normalizeVolume(prefs.volume, DEFAULTS.volume) : 0;
+    const nextVolume = normalizeVolume(rawValue, DEFAULTS.volume);
+    const activeSession = getCurrent();
+    if (nextVolume === 0) {
+      if (prefs.volume > 0) prefs.lastVolume = prefs.volume;
+      prefs.audio = false;
+      prefs.volume = 0;
+    } else {
+      prefs.audio = true;
+      prefs.volume = nextVolume;
+      prefs.lastVolume = nextVolume;
+      activeSession?.clearAutoplayBlocked?.();
+    }
+    syncAudioOutput();
+    if (nextVolume > 0 && video.srcObject && video.paused) video.play().catch(() => {});
+    save();
+    const wantAudio = effectiveAudio(prefs);
+    refreshSound();
+    if (nextVolume !== prevVolume) {
+      logAudioDiag('volume', {
+        enabled: wantAudio,
+        volume: nextVolume,
+        hasSession: Boolean(activeSession?.id),
+      });
+    }
+    if (activeSession?.id && (activeSession.audioStreaming !== wantAudio || audioSyncInFlight)) {
+      syncHostAudio(wantAudio, 'volume');
     }
   }
 
@@ -484,35 +535,7 @@ function startViewer() {
       pointerSliding = true;
     });
     volumeSlider.addEventListener('input', () => {
-      if (!prefs) return;
-      const prevVolume = effectiveAudio(prefs) ? normalizeVolume(prefs.volume, DEFAULTS.volume) : 0;
-      const nextVolume = normalizeVolume(volumeSlider.value, DEFAULTS.volume);
-      const activeSession = getCurrent();
-      if (nextVolume === 0) {
-        if (prefs.volume > 0) prefs.lastVolume = prefs.volume;
-        prefs.audio = false;
-        prefs.volume = 0;
-      } else {
-        prefs.audio = true;
-        prefs.volume = nextVolume;
-        prefs.lastVolume = nextVolume;
-        activeSession?.clearAutoplayBlocked?.();
-      }
-      syncAudioOutput();
-      if (nextVolume > 0 && video.srcObject && video.paused) video.play().catch(() => {});
-      save();
-      const wantAudio = effectiveAudio(prefs);
-      refreshSound();
-      if (nextVolume !== prevVolume) {
-        logAudioDiag('volume', {
-          enabled: wantAudio,
-          volume: nextVolume,
-          hasSession: Boolean(activeSession?.id),
-        });
-      }
-      if (activeSession?.id && (activeSession.audioStreaming !== wantAudio || audioSyncInFlight)) {
-        syncHostAudio(wantAudio, 'volume');
-      }
+      applySliderVolume(volumeSlider.value);
     });
     const finishSliderPointer = () => {
       if (!pointerSliding) return;
@@ -639,12 +662,45 @@ function startViewer() {
   }
   if (nativeToolbar) {
     window.__picoframeToggleToolbar = () => {
-      if (nativeToolbarOpen) {
-        collapse();
-        stage.focus({ preventScroll: true });
-      } else {
-        syncNativeToolbar(true);
-      }
+      panels?.openStreamPanel?.($('qualityButton'));
+    };
+    window.__picoframeNativeActions = {
+      toggleMute: () => {
+        $('sound')?.onclick?.();
+      },
+      setVolume: (v) => {
+        applySliderVolume(v);
+      },
+      toggleMuteHost: () => {
+        if (!prefs) return;
+        prefs.muteHostAudio = !prefs.muteHostAudio;
+        save();
+        const box = $('muteHostAudioToggle');
+        if (box) box.checked = Boolean(prefs.muteHostAudio);
+        const cur = getCurrent();
+        if (cur?.id) {
+          cur.muteHostAudio = Boolean(prefs.muteHostAudio);
+          api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', {
+            muteHostAudio: Boolean(prefs.muteHostAudio),
+          }).catch(() => {});
+        }
+        syncNativeQuickState();
+      },
+      toggleHud: () => {
+        if (!prefs) return;
+        prefs.hud = !prefs.hud;
+        save();
+        const box = $('statsHudToggle');
+        if (box) box.checked = Boolean(prefs.hud);
+        overlay?.refreshHud?.();
+        syncNativeQuickState();
+      },
+      toggleDisplays: () => {
+        panels?.openDisplayPanel?.($('displayButton'));
+      },
+      toggleStream: () => {
+        panels?.openStreamPanel?.($('qualityButton'));
+      },
     };
   }
   refreshPin();
@@ -975,6 +1031,9 @@ function startViewer() {
     }
   });
   stage.addEventListener('pointerdown', () => {
+    if (prefs && effectiveAudio(prefs) && normalizeVolume(prefs.volume, DEFAULTS.volume) > 100) {
+      syncAudioOutput();
+    }
     if (!toolbar.classList.contains('collapsed') && !panel.open) collapse();
   });
 
@@ -1038,6 +1097,7 @@ function startViewer() {
     onHostUpdate: overlay.receiveHostUpdate,
     showToast: (msg, ms) => transfer.showToast(msg, ms),
     restoreStageFocus,
+    onPanelChange: (kind) => syncNativeQuickState(kind),
   });
   displaySwitcher = installDisplaySwitcher({
     toolbar,

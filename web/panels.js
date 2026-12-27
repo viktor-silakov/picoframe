@@ -62,8 +62,13 @@ export function installPanels({
   onHostUpdate,
   showToast,
   restoreStageFocus,
+  onPanelChange,
 }) {
   const content = $('panelContent');
+  const panelCloseBtn = $('panelClose');
+  if (panelCloseBtn) {
+    panelCloseBtn.onclick = () => closePanel();
+  }
   let activeTrigger = null;
   let disposeStream = null;
   let streamUpdates = Promise.resolve();
@@ -158,6 +163,7 @@ export function installPanels({
     activeTrigger = trigger || null;
     if (activeTrigger) activeTrigger.setAttribute('aria-expanded', 'true');
     if (!panel.open) panel.show();
+    onPanelChange?.(kind || '');
     clearHideTimer();
     return true;
   }
@@ -165,6 +171,7 @@ export function installPanels({
   panel.addEventListener('close', () => {
     if (panel.open) return;
     delete panel.dataset.kind;
+    onPanelChange?.('');
     disposeModes();
     syncDataSaverUi = null;
     syncOpenDisplayPanel = null;
@@ -488,8 +495,8 @@ export function installPanels({
     });
   }
 
-  $('qualityButton').onclick = () => {
-    if (!openPanel(t('toolbar.stream'), $('qualityButton'), 'stream')) return;
+  function openStreamPanel(trigger = $('qualityButton')) {
+    if (!openPanel(t('toolbar.stream'), trigger, 'stream')) return;
     const streamPanel = renderStreamPanel({
       panel,
       content,
@@ -517,9 +524,11 @@ export function installPanels({
     });
     syncDataSaverUi = streamPanel.syncDataSaverUi;
     disposeStream = streamPanel.dispose;
-  };
+  }
 
-  return { closePanel, openDisplayPanel, refreshUpdate, setDataSaver };
+  $('qualityButton').onclick = () => openStreamPanel($('qualityButton'));
+
+  return { closePanel, openDisplayPanel, openStreamPanel, refreshUpdate, setDataSaver };
 }
 
 export function initConnectionAuth({ showConnection, getHost, load }) {

@@ -2487,15 +2487,33 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
 @interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate>
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, weak) WKWebView *webView;
+@property(nonatomic, strong) NSButton *muteButton;
+@property(nonatomic, strong) NSSlider *volumeSlider;
+@property(nonatomic, strong) NSTextField *volumeLabel;
+@property(nonatomic, strong) NSButton *muteHostButton;
+@property(nonatomic, strong) NSButton *hudButton;
+@property(nonatomic, strong) NSButton *displayButton;
 @property(nonatomic, strong) NSButton *controlsButton;
 @property(nonatomic, assign) BOOL controlsVisible;
+@property(nonatomic, assign) BOOL draggingVolumeSlider;
+@property(nonatomic, assign) NSInteger lastSliderSent;
 @property(nonatomic, strong) id<NSObject> activityToken;
 @property(nonatomic, strong) id<NSObject> inputSourceObserver;
 @property(nonatomic, copy) NSString *activeSessionId;
 @property(nonatomic, strong) NSURL *baseURL;
 - (void)quitViewer:(id)sender;
 - (void)toggleControls:(id)sender;
+- (void)toggleMute:(id)sender;
+- (void)volumeSliderChanged:(id)sender;
+- (void)toggleMuteHost:(id)sender;
+- (void)toggleHud:(id)sender;
+- (void)toggleDisplays:(id)sender;
 - (void)syncControlsButton:(BOOL)visible;
+- (void)syncQuickStateAudio:(BOOL)audio
+                     volume:(NSInteger)volume
+                   muteHost:(BOOL)muteHost
+                        hud:(BOOL)hud
+                      panel:(NSString *)panelKind;
 @end
 
 @implementation TrSessionHandler
@@ -2552,6 +2570,19 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
         BOOL vis = [dict[@"visible"] isKindOfClass:[NSNumber class]] && [(NSNumber *)dict[@"visible"] boolValue];
         dispatch_async(dispatch_get_main_queue(), ^{
             [del syncControlsButton:vis];
+        });
+        return;
+    }
+    if ([action isKindOfClass:[NSString class]] && [(NSString *)action isEqualToString:@"quickState"]) {
+        BOOL audioOn = [dict[@"audio"] isKindOfClass:[NSNumber class]] && [(NSNumber *)dict[@"audio"] boolValue];
+        NSInteger vol = [dict[@"volume"] isKindOfClass:[NSNumber class]] ? [(NSNumber *)dict[@"volume"] integerValue] : 0;
+        if (vol < 0) vol = 0;
+        if (vol > 150) vol = 150;
+        BOOL muteHost = [dict[@"muteHost"] isKindOfClass:[NSNumber class]] && [(NSNumber *)dict[@"muteHost"] boolValue];
+        BOOL hudOn = [dict[@"hud"] isKindOfClass:[NSNumber class]] && [(NSNumber *)dict[@"hud"] boolValue];
+        NSString *panelKind = [dict[@"panel"] isKindOfClass:[NSString class]] ? [(NSString *)dict[@"panel"] copy] : @"";
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [del syncQuickStateAudio:audioOn volume:vol muteHost:muteHost hud:hudOn panel:panelKind];
         });
         return;
     }
@@ -2679,11 +2710,92 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     }
 }
 
+static NSImage *tr_viewer_symbol(NSString *name, NSString *fallbackName, NSString *desc) {
+    NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:desc];
+    if (!img && fallbackName) {
+        img = [NSImage imageWithSystemSymbolName:fallbackName accessibilityDescription:desc];
+    }
+    if (!img) return nil;
+    NSImageSymbolConfiguration *cfg =
+        [NSImageSymbolConfiguration configurationWithPointSize:12.0 weight:NSFontWeightMedium];
+    return [img imageWithSymbolConfiguration:cfg] ?: img;
+}
+
+static void tr_viewer_update_volume_ui(NSButton *muteBtn, NSTextField *volLbl, BOOL audioOn, NSInteger vol) {
+    if (muteBtn) {
+        NSImage *img = audioOn && vol > 0
+            ? tr_viewer_symbol(@"speaker.wave.2.fill", @"speaker.wave.2", @"Mute audio")
+            : tr_viewer_symbol(@"speaker.slash.fill", @"speaker.slash", @"Unmute audio");
+        if (img) muteBtn.image = img;
+        muteBtn.toolTip = (audioOn && vol > 0) ? @"Mute sound" : @"Unmute sound";
+    }
+    if (volLbl) {
+        NSInteger disp = (audioOn && vol > 0) ? vol : 0;
+        volLbl.stringValue = [NSString stringWithFormat:@"%ld%%", (long)disp];
+        if (disp > 100) {
+            volLbl.textColor = [NSColor colorWithSRGBRed:0.984 green:0.749 blue:0.141 alpha:1.0];
+        } else if (disp > 0) {
+            volLbl.textColor = [NSColor colorWithWhite:0.90 alpha:0.90];
+        } else {
+            volLbl.textColor = [NSColor colorWithWhite:0.65 alpha:0.70];
+        }
+    }
+}
+
 - (void)toggleControls:(id)sender {
     (void)sender;
     WKWebView *wv = self.webView;
     if (!wv) return;
-    [wv evaluateJavaScript:@"window.__picoframeToggleToolbar && window.__picoframeToggleToolbar();"
+    [wv evaluateJavaScript:@"window.__picoframeNativeActions ? window.__picoframeNativeActions.toggleStream() : (window.__picoframeToggleToolbar && window.__picoframeToggleToolbar());"
+         completionHandler:nil];
+}
+
+- (void)toggleMute:(id)sender {
+    (void)sender;
+    WKWebView *wv = self.webView;
+    if (!wv) return;
+    [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.toggleMute();"
+         completionHandler:nil];
+}
+
+- (void)volumeSliderChanged:(id)sender {
+    NSSlider *slider = (NSSlider *)sender;
+    if (!slider) return;
+    NSEvent *ev = [NSApp currentEvent];
+    self.draggingVolumeSlider = (ev && (ev.type == NSEventTypeLeftMouseDown || ev.type == NSEventTypeLeftMouseDragged));
+    NSInteger val = (NSInteger)llround(slider.doubleValue);
+    if (val < 0) val = 0;
+    if (val > 150) val = 150;
+    tr_viewer_update_volume_ui(self.muteButton, self.volumeLabel, val > 0, val);
+    if (val == self.lastSliderSent && self.draggingVolumeSlider) return;
+    self.lastSliderSent = val;
+    WKWebView *wv = self.webView;
+    if (!wv) return;
+    NSString *js = [NSString stringWithFormat:@"window.__picoframeNativeActions && window.__picoframeNativeActions.setVolume(%ld);", (long)val];
+    [wv evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)toggleMuteHost:(id)sender {
+    (void)sender;
+    WKWebView *wv = self.webView;
+    if (!wv) return;
+    [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.toggleMuteHost();"
+         completionHandler:nil];
+}
+
+- (void)toggleHud:(id)sender {
+    (void)sender;
+    WKWebView *wv = self.webView;
+    if (!wv) return;
+    [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.toggleHud();"
+         completionHandler:nil];
+}
+
+- (void)toggleDisplays:(id)sender {
+    (void)sender;
+    WKWebView *wv = self.webView;
+    if (!wv) return;
+    [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.toggleDisplays();"
          completionHandler:nil];
 }
 
@@ -2692,6 +2804,35 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     NSButton *btn = self.controlsButton;
     if (btn) {
         btn.state = visible ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+}
+
+- (void)syncQuickStateAudio:(BOOL)audio
+                     volume:(NSInteger)volume
+                   muteHost:(BOOL)muteHost
+                        hud:(BOOL)hud
+                      panel:(NSString *)panelKind {
+    NSInteger disp = (audio && volume > 0) ? volume : 0;
+    if (!self.draggingVolumeSlider && self.volumeSlider) {
+        self.volumeSlider.doubleValue = (double)disp;
+        self.lastSliderSent = disp;
+    }
+    tr_viewer_update_volume_ui(self.muteButton, self.volumeLabel, audio, disp);
+    if (self.muteHostButton) {
+        self.muteHostButton.state = muteHost ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (self.hudButton) {
+        self.hudButton.state = hud ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (self.displayButton) {
+        self.displayButton.state = [panelKind isEqualToString:@"display"]
+            ? NSControlStateValueOn
+            : NSControlStateValueOff;
+    }
+    if (self.controlsButton) {
+        BOOL streamOpen = [panelKind isEqualToString:@"stream"];
+        self.controlsVisible = streamOpen;
+        self.controlsButton.state = streamOpen ? NSControlStateValueOn : NSControlStateValueOff;
     }
 }
 @end
@@ -2840,6 +2981,20 @@ int32_t tr_mac_open_viewer_ex(
             @"        window.webkit.messageHandlers.picoframeSession.postMessage({\n"
             @"          action: 'toolbarState',\n"
             @"          visible: !!visible\n"
+            @"        });\n"
+            @"      }\n"
+            @"    } catch (_) {}\n"
+            @"  },\n"
+            @"  setQuickState: function(st) {\n"
+            @"    try {\n"
+            @"      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeSession && st) {\n"
+            @"        window.webkit.messageHandlers.picoframeSession.postMessage({\n"
+            @"          action: 'quickState',\n"
+            @"          audio: !!st.audio,\n"
+            @"          volume: Math.max(0, Math.min(150, Math.round(Number(st.volume) || 0))),\n"
+            @"          muteHost: !!st.muteHost,\n"
+            @"          hud: !!st.hud,\n"
+            @"          panel: String(st.panel || '')\n"
             @"        });\n"
             @"      }\n"
             @"    } catch (_) {}\n"
@@ -3030,29 +3185,102 @@ int32_t tr_mac_open_viewer_ex(
             [app setMainMenu:tr_viewer_build_menu(title, delegate)];
             NSTitlebarAccessoryViewController *acc = [[NSTitlebarAccessoryViewController alloc] init];
             acc.layoutAttribute = NSLayoutAttributeRight;
-            NSView *accView = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 38.0, 24.0)];
-            NSButton *ctrlBtn = [[NSButton alloc] initWithFrame:NSMakeRect(4.0, 2.0, 28.0, 20.0)];
-            [ctrlBtn setButtonType:NSButtonTypePushOnPushOff];
-            ctrlBtn.bezelStyle = NSBezelStyleAccessoryBarAction;
-            ctrlBtn.bordered = YES;
-            ctrlBtn.focusRingType = NSFocusRingTypeNone;
-            ctrlBtn.refusesFirstResponder = YES;
-            ctrlBtn.toolTip = @"Toggle Controls (⌥⌘M)";
-            ctrlBtn.target = delegate;
-            ctrlBtn.action = @selector(toggleControls:);
-            NSImage *sym = [NSImage imageWithSystemSymbolName:@"slider.horizontal.3"
-                                     accessibilityDescription:@"Toggle Controls"];
-            if (sym) {
-                NSImageSymbolConfiguration *symCfg =
-                    [NSImageSymbolConfiguration configurationWithPointSize:12.0 weight:NSFontWeightMedium];
-                ctrlBtn.image = [sym imageWithSymbolConfiguration:symCfg] ?: sym;
-                ctrlBtn.imagePosition = NSImageOnly;
-            } else {
-                ctrlBtn.title = @"≡";
-            }
+            NSView *accView = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 278.0, 24.0)];
+
+            NSButton * (^makeIconBtn)(CGFloat, CGFloat, NSButtonType, NSString *, NSString *, NSString *, NSString *, SEL) =
+                ^NSButton *(CGFloat x, CGFloat w, NSButtonType btype, NSString *symName, NSString *fallbackSym, NSString *fallbackTitle, NSString *tip, SEL sel) {
+                    NSButton *b = [[NSButton alloc] initWithFrame:NSMakeRect(x, 2.0, w, 20.0)];
+                    [b setButtonType:btype];
+                    b.bezelStyle = NSBezelStyleAccessoryBarAction;
+                    b.bordered = YES;
+                    b.focusRingType = NSFocusRingTypeNone;
+                    b.refusesFirstResponder = YES;
+                    b.toolTip = tip;
+                    b.target = delegate;
+                    b.action = sel;
+                    NSImage *img = tr_viewer_symbol(symName, fallbackSym, tip);
+                    if (img) {
+                        b.image = img;
+                        b.imagePosition = NSImageOnly;
+                    } else {
+                        b.title = fallbackTitle;
+                    }
+                    return b;
+                };
+
+            NSInteger initDispVol = initialAudio ? initialVolume : 0;
+            NSButton *muteBtn = makeIconBtn(
+                4.0, 24.0, NSButtonTypeMomentaryPushIn,
+                initDispVol > 0 ? @"speaker.wave.2.fill" : @"speaker.slash.fill",
+                initDispVol > 0 ? @"speaker.wave.2" : @"speaker.slash",
+                @"♪", @"Mute / Unmute sound", @selector(toggleMute:)
+            );
+            [accView addSubview:muteBtn];
+            delegate.muteButton = muteBtn;
+
+            NSSlider *volSlider = [[NSSlider alloc] initWithFrame:NSMakeRect(32.0, 4.0, 76.0, 16.0)];
+            volSlider.minValue = 0.0;
+            volSlider.maxValue = 150.0;
+            volSlider.doubleValue = (double)initDispVol;
+            volSlider.continuous = YES;
+            volSlider.controlSize = NSControlSizeMini;
+            volSlider.focusRingType = NSFocusRingTypeNone;
+            volSlider.refusesFirstResponder = YES;
+            volSlider.toolTip = @"Volume (0–150%)";
+            volSlider.target = delegate;
+            volSlider.action = @selector(volumeSliderChanged:);
+            [accView addSubview:volSlider];
+            delegate.volumeSlider = volSlider;
+            delegate.lastSliderSent = initDispVol;
+
+            NSTextField *volLbl = [NSTextField labelWithString:[NSString stringWithFormat:@"%ld%%", (long)initDispVol]];
+            volLbl.frame = NSMakeRect(111.0, 4.0, 36.0, 16.0);
+            volLbl.alignment = NSTextAlignmentRight;
+            volLbl.font = [NSFont monospacedDigitSystemFontOfSize:11.0 weight:NSFontWeightMedium];
+            tr_viewer_update_volume_ui(muteBtn, volLbl, initialAudio, initDispVol);
+            [accView addSubview:volLbl];
+            delegate.volumeLabel = volLbl;
+
+            NSBox *sep = [[NSBox alloc] initWithFrame:NSMakeRect(152.0, 5.0, 1.0, 14.0)];
+            sep.boxType = NSBoxCustom;
+            sep.borderWidth = 0.0;
+            sep.fillColor = [NSColor colorWithWhite:1.0 alpha:0.16];
+            [accView addSubview:sep];
+
+            NSButton *muteHostBtn = makeIconBtn(
+                158.0, 26.0, NSButtonTypePushOnPushOff,
+                @"hifispeaker.slash", @"speaker.badge.exclamationmark",
+                @"H", @"Mute remote Mac speakers (capture audio only)", @selector(toggleMuteHost:)
+            );
+            muteHostBtn.state = initialMuteHost ? NSControlStateValueOn : NSControlStateValueOff;
+            [accView addSubview:muteHostBtn];
+            delegate.muteHostButton = muteHostBtn;
+
+            NSButton *hudBtn = makeIconBtn(
+                188.0, 26.0, NSButtonTypePushOnPushOff,
+                @"speedometer", @"chart.bar",
+                @"S", @"Toggle Stats HUD overlay", @selector(toggleHud:)
+            );
+            [accView addSubview:hudBtn];
+            delegate.hudButton = hudBtn;
+
+            NSButton *dispBtn = makeIconBtn(
+                218.0, 26.0, NSButtonTypePushOnPushOff,
+                @"display", @"rectangle.on.rectangle",
+                @"D", @"Displays", @selector(toggleDisplays:)
+            );
+            [accView addSubview:dispBtn];
+            delegate.displayButton = dispBtn;
+
+            NSButton *ctrlBtn = makeIconBtn(
+                248.0, 26.0, NSButtonTypePushOnPushOff,
+                @"slider.horizontal.3", @"gearshape",
+                @"≡", @"Stream & Telemetry (⌥⌘M)", @selector(toggleControls:)
+            );
             [accView addSubview:ctrlBtn];
-            acc.view = accView;
             delegate.controlsButton = ctrlBtn;
+
+            acc.view = accView;
             [win addTitlebarAccessoryViewController:acc];
         }
 
