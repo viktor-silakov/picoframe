@@ -75,6 +75,7 @@ export function createPresentationWatchdog({
     running &&
     isSessionActive() &&
     getVisibilityState() === 'visible' &&
+    (typeof document === 'undefined' || typeof document.hasFocus !== 'function' || document.hasFocus()) &&
     !video.paused &&
     Boolean(video.srcObject) &&
     !isSuppressed()
@@ -112,6 +113,10 @@ export function createPresentationWatchdog({
       if (deltaDecoded >= minDecodedDelta && deltaPresented === 0) {
         if (stage === 0) {
           stage = 1;
+          onRequestKeyframe?.();
+          onResumeVideo?.();
+        } else if (stage === 1) {
+          stage = 2;
           const activeStream = video.srcObject;
           pendingRebindStream = activeStream;
           rebinding = true;
@@ -129,8 +134,8 @@ export function createPresentationWatchdog({
             onResumeVideo?.();
           });
           onRequestKeyframe?.();
-        } else if (stage === 1) {
-          stage = 2;
+        } else if (stage === 2) {
+          stage = 3;
           stop();
           onReconnect?.();
         }

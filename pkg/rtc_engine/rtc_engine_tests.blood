@@ -701,6 +701,7 @@ test "end-to-end loopback DTLS handshake, SRTP video send, RTCP PLI/NACK, and SC
 
         // 1 & 2 & 3. ICE STUN nomination + DTLS 1.2 handshake + SRTP context derivation
         let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+        assert sess.keyframe_requested
 
         // Annex-B SPS + IDR NALU
         let annexb: [u8; 16] = [

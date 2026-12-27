@@ -974,11 +974,13 @@ export function initSession({
             if (current !== session || document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect) return;
             const after = await readSessionVideoDiag(session.pc);
             if (current !== session || document.visibilityState !== 'visible') return;
-            if (after?.framesDecoded != null && after.framesDecoded <= before.framesDecoded) {
+            const pktsArrived = after?.packetsReceived != null && before?.packetsReceived != null
+              && after.packetsReceived > before.packetsReceived;
+            if (pktsArrived && after?.framesDecoded != null && after.framesDecoded <= before.framesDecoded) {
               clearAutoReconnect(true);
               connect();
             }
-          }, 1200);
+          }, 2500);
         });
       } else if (video.paused) {
         playVideo();

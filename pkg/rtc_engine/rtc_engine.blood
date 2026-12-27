@@ -893,6 +893,9 @@ priv fn handle_dtls_packet(
             .None => {}
         }
         sess.stats.dtls_established = sess.dtls.established
+        if sess.dtls.established {
+            sess.keyframe_requested = true
+        }
     }
 }
 

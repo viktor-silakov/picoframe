@@ -1243,7 +1243,7 @@ priv fn tick_one_session(
         pi = pi + 1u64
     }
 
-    if sess.capture_handle > 0i64 {
+    if sess.capture_handle > 0i64 && sess.rtc.dtls.established {
         if rtc_session_take_keyframe_request(mut sess.rtc) {
             tr_macos.capture_request_keyframe(sess.capture_handle)
         }
