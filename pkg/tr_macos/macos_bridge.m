@@ -2442,15 +2442,24 @@ static NSMenu *tr_viewer_build_menu(NSString *appTitle, TrViewerDelegate *delega
     return mainMenu;
 }
 
-int32_t tr_mac_open_viewer(
+int32_t tr_mac_open_viewer_ex(
     const uint8_t *url_utf8,
     size_t url_len,
     const uint8_t *title_utf8,
-    size_t title_len
+    size_t title_len,
+    int32_t headless
 ) {
     if (!url_utf8 || url_len == 0) return -1;
 
     @autoreleasepool {
+        BOOL isHeadless = (headless != 0);
+        if (!isHeadless) {
+            const char *envHeadless = getenv("PICOFRAME_VIEWER_HEADLESS");
+            if (envHeadless && envHeadless[0] == '1') {
+                isHeadless = YES;
+            }
+        }
+
         NSString *urlStr = [[NSString alloc] initWithBytes:url_utf8
                                                     length:url_len
                                                   encoding:NSUTF8StringEncoding];
@@ -2491,7 +2500,9 @@ int32_t tr_mac_open_viewer(
         }
 
         NSApplication *app = [NSApplication sharedApplication];
-        [app setActivationPolicy:NSApplicationActivationPolicyRegular];
+        [app setActivationPolicy:isHeadless
+            ? NSApplicationActivationPolicyAccessory
+            : NSApplicationActivationPolicyRegular];
 
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
         cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
@@ -2644,11 +2655,30 @@ int32_t tr_mac_open_viewer(
                                 forMainFrameOnly:YES];
         [cfg.userContentController addUserScript:diagScript];
 
-        NSRect frame = NSMakeRect(0.0, 0.0, 1280.0, 820.0);
-        NSWindowStyleMask style = NSWindowStyleMaskTitled
-                                | NSWindowStyleMaskClosable
-                                | NSWindowStyleMaskMiniaturizable
-                                | NSWindowStyleMaskResizable;
+        if (isHeadless) {
+            NSString *visScriptSrc =
+                @"(function(){\n"
+                @"  try {\n"
+                @"    Object.defineProperty(document, 'visibilityState', { get: function(){ return 'visible'; }, configurable: true });\n"
+                @"    Object.defineProperty(document, 'hidden', { get: function(){ return false; }, configurable: true });\n"
+                @"  } catch (_) {}\n"
+                @"})();";
+            WKUserScript *visScript =
+                [[WKUserScript alloc] initWithSource:visScriptSrc
+                                       injectionTime:WKUserScriptInjectionTimeAtDocumentStart
+                                    forMainFrameOnly:YES];
+            [cfg.userContentController addUserScript:visScript];
+        }
+
+        NSRect frame = isHeadless
+            ? NSMakeRect(-16000.0, -16000.0, 1280.0, 820.0)
+            : NSMakeRect(0.0, 0.0, 1280.0, 820.0);
+        NSWindowStyleMask style = isHeadless
+            ? NSWindowStyleMaskBorderless
+            : (NSWindowStyleMaskTitled
+               | NSWindowStyleMaskClosable
+               | NSWindowStyleMaskMiniaturizable
+               | NSWindowStyleMaskResizable);
         NSWindow *win = [[NSWindow alloc] initWithContentRect:frame
                                                     styleMask:style
                                                       backing:NSBackingStoreBuffered
@@ -2657,10 +2687,19 @@ int32_t tr_mac_open_viewer(
                                           green:(0x0c / 255.0)
                                            blue:(0x10 / 255.0)
                                           alpha:1.0];
-        [win center];
-        [win setTitle:title];
-        win.titleVisibility = NSWindowTitleVisible;
-        win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+        if (isHeadless) {
+            win.alphaValue = 0.0;
+            win.ignoresMouseEvents = YES;
+            win.sharingType = NSWindowSharingNone;
+            win.collectionBehavior = NSWindowCollectionBehaviorTransient
+                                   | NSWindowCollectionBehaviorIgnoresCycle
+                                   | NSWindowCollectionBehaviorStationary;
+        } else {
+            [win center];
+            [win setTitle:title];
+            win.titleVisibility = NSWindowTitleVisible;
+            win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+        }
         win.backgroundColor = bg;
         win.appearance = [NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
         win.releasedWhenClosed = NO;
@@ -2673,38 +2712,46 @@ int32_t tr_mac_open_viewer(
             beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
                               reason:@"PicoFrame live remote desktop viewer"];
         [win setDelegate:delegate];
-        [app setMainMenu:tr_viewer_build_menu(title, delegate)];
+        if (!isHeadless) {
+            [app setMainMenu:tr_viewer_build_menu(title, delegate)];
+        }
 
         TrViewerWebView *webView = [[TrViewerWebView alloc] initWithFrame:win.contentView.bounds
                                                             configuration:cfg];
         delegate.webView = webView;
         __weak TrViewerDelegate *weakDelegate = delegate;
-        delegate.inputSourceObserver = [[NSNotificationCenter defaultCenter]
-            addObserverForName:NSTextInputContextKeyboardSelectionDidChangeNotification
-                        object:nil
-                         queue:[NSOperationQueue mainQueue]
-                    usingBlock:^(NSNotification *note) {
-                        (void)note;
-                        TrViewerDelegate *strongDelegate = weakDelegate;
-                        if (!strongDelegate) return;
-                        NSWindow *w = strongDelegate.window;
-                        WKWebView *wv = strongDelegate.webView;
-                        if (w && w.isKeyWindow && wv && tr_mac_tis_roman_switch_enabled()) {
-                            [wv evaluateJavaScript:@"window.__picoframeCapsLockTap && window.__picoframeCapsLockTap();"
-                                 completionHandler:nil];
-                        }
-                    }];
+        if (!isHeadless) {
+            delegate.inputSourceObserver = [[NSNotificationCenter defaultCenter]
+                addObserverForName:NSTextInputContextKeyboardSelectionDidChangeNotification
+                            object:nil
+                             queue:[NSOperationQueue mainQueue]
+                        usingBlock:^(NSNotification *note) {
+                            (void)note;
+                            TrViewerDelegate *strongDelegate = weakDelegate;
+                            if (!strongDelegate) return;
+                            NSWindow *w = strongDelegate.window;
+                            WKWebView *wv = strongDelegate.webView;
+                            if (w && w.isKeyWindow && wv && tr_mac_tis_roman_switch_enabled()) {
+                                [wv evaluateJavaScript:@"window.__picoframeCapsLockTap && window.__picoframeCapsLockTap();"
+                                     completionHandler:nil];
+                            }
+                        }];
+        }
         webView.navigationDelegate = delegate;
         webView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
         if (@available(macOS 12.0, *)) {
             webView.underPageBackgroundColor = bg;
         }
         [win setContentView:webView];
-        [win makeFirstResponder:webView];
 
         [app finishLaunching];
-        [win makeKeyAndOrderFront:nil];
-        [app activateIgnoringOtherApps:YES];
+        if (isHeadless) {
+            [win orderBack:nil];
+        } else {
+            [win makeFirstResponder:webView];
+            [win makeKeyAndOrderFront:nil];
+            [app activateIgnoringOtherApps:YES];
+        }
 
         NSURLRequest *req = [NSURLRequest requestWithURL:url];
         [webView loadRequest:req];
@@ -2727,4 +2774,13 @@ int32_t tr_mac_open_viewer(
         [app setMainMenu:nil];
         return 0;
     }
+}
+
+int32_t tr_mac_open_viewer(
+    const uint8_t *url_utf8,
+    size_t url_len,
+    const uint8_t *title_utf8,
+    size_t title_len
+) {
+    return tr_mac_open_viewer_ex(url_utf8, url_len, title_utf8, title_len, 0);
 }

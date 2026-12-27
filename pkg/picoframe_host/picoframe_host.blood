@@ -36,6 +36,7 @@ pub struct CliArgs {
     pub max_requests: u64,
     pub view_url: str,
     pub view_title: str,
+    pub view_headless: bool,
     pub link_file: str,
     pub idle_exit_secs: u64,
     pub tcp_media_enabled: bool,
@@ -126,6 +127,7 @@ priv fn default_cli_args() -> CliArgs {
         max_requests: 0u64,
         view_url: "",
         view_title: "",
+        view_headless: false,
         link_file: "",
         idle_exit_secs: 0u64,
         tcp_media_enabled: false,
@@ -214,6 +216,10 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
                 continue
             } else if varg.starts_with("--title=") {
                 out.view_title = str_slice_range(varg, 8u64, varg.len())
+                vi = vi + 1u64
+                continue
+            } else if varg == "--headless" {
+                out.view_headless = true
                 vi = vi + 1u64
                 continue
             } else if !varg.starts_with("-") && out.view_url.len() == 0u64 {
@@ -3501,7 +3507,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
                 return ()
             }
             let title: str = if cli.view_title.len() > 0u64 { cli.view_title } else { "PicoFrame" }
-            if !tr_macos.open_viewer(cli.view_url, title) {
+            if !tr_macos.open_viewer_ex(cli.view_url, title, cli.view_headless) {
                 std.sys.Stdio.eprintln("view: failed to open viewer for ${cli.view_url}")
             }
             return ()

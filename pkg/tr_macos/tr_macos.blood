@@ -94,6 +94,13 @@ pub extern service MacSys {
         @ptr title_utf8: [u8],
         title_len: std.ffi.CSize,
     ) -> i32 = "tr_mac_open_viewer";
+    fn open_viewer_ex(
+        @ptr url_utf8: [u8],
+        url_len: std.ffi.CSize,
+        @ptr title_utf8: [u8],
+        title_len: std.ffi.CSize,
+        headless: i32,
+    ) -> i32 = "tr_mac_open_viewer_ex";
 }
 
 @derive(Copy, Eq, std.Show)
@@ -467,12 +474,17 @@ pub fn test_opus_encode_sine() -> Vec<u8> needs { MacSys } fails { MacError } {
 }
 
 pub fn open_viewer(url: str, title: str) -> bool needs { MacSys } {
+    open_viewer_ex(url, title, false)
+}
+
+pub fn open_viewer_ex(url: str, title: str, headless: bool) -> bool needs { MacSys } {
     let url_bytes = std.bytes.of_str(url)
     let title_bytes = std.bytes.of_str(title)
-    MacSys.open_viewer(
+    MacSys.open_viewer_ex(
         url_bytes,
         std.ffi.CSize.from_u64(url_bytes.len()),
         title_bytes,
         std.ffi.CSize.from_u64(title_bytes.len()),
+        if headless { 1 } else { 0 },
     ) == 0
 }

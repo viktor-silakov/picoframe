@@ -67,7 +67,7 @@ def main() -> int:
             return 1
 
         viewer = subprocess.Popen(
-            [BIN, "view", f"{BASE_URL}/?tcpPort={TCP_PORT}", "--title", "e2e-reconnect"],
+            [BIN, "view", f"{BASE_URL}/?tcpPort={TCP_PORT}", "--title", "e2e-reconnect", "--headless"],
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
@@ -99,17 +99,6 @@ def main() -> int:
         with urllib.request.urlopen(req, timeout=3) as r:
             r.read()
         print(f"Dropped {sid1} on host; waiting for auto-reconnect...")
-        # Keep test viewer window visible so document.visibilityState stays 'visible'
-        subprocess.run(
-            [
-                "osascript",
-                "-e",
-                f'tell application "System Events" to set frontmost of (first process whose unix id is {viewer.pid}) to true',
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            check=False,
-        )
 
         # 3. Verify auto-reconnect to session 2 within 12s
         sid2 = None

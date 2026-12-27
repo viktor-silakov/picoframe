@@ -20,4 +20,5 @@ Before every `git commit` or `git push`, inspect `git diff --cached` and verify 
   1. Run `blood check && blood test` locally.
   2. Run `clang -Wall -Wextra -Werror -fsyntax-only pkg/rtc_dtls/dtls_p256.c` and `clang -Wall -Wextra -fobjc-arc -Oz -fsyntax-only pkg/tr_macos/macos_bridge.m` if C/ObjC files changed.
   3. Inspect `git diff --cached` against the Zero Sensitive Information Policy above.
+- Keep all E2E tests strictly headless (`scripts/e2e-security.py`, `scripts/e2e-reconnect.py` using `picoframe view --headless`): never show visible test windows or steal window focus during tests.
 - Keep `build-app.sh` self-contained (no `../` references outside this repository).
