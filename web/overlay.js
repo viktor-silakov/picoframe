@@ -559,8 +559,10 @@ export function initOverlay({
     const seq = ++connectionShowSeq;
     $('connectionSub').hidden = true;
     clearConnectOverlay();
-    $('connection').hidden = false;
-    $('connection').classList.toggle('failed', failed);
+    const connEl = $('connection');
+    connEl.hidden = false;
+    connEl.onclick = null;
+    connEl.classList.toggle('failed', failed);
     $('connectionTitle').textContent = title;
     $('unlockForm').reset();
     $('unlockForm').hidden = true;
@@ -571,6 +573,11 @@ export function initOverlay({
     $('addVirtualButton').hidden = true;
     $('dataSaverButton').hidden = true;
     $('fallbackH264Button').hidden = true;
+    const startBtn = $('startVideoButton');
+    if (startBtn) {
+      startBtn.hidden = true;
+      startBtn.onclick = null;
+    }
     $('reconnect').hidden = !failed;
     const copyBtn = $('copyForAI');
     clearTimeout(aiCopyResetTimer);

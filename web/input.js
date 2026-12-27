@@ -32,14 +32,22 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   const queuedTaps = [];
   function enqueue(command) {
     if (!pendingInput) {
-      const result = command();
+      let result;
+      try {
+        result = command();
+      } catch {
+        return;
+      }
       if (!result?.then) return result;
-      pendingInput = result;
+      pendingInput = Promise.resolve(result).catch(() => {});
     } else {
       const generation = inputGeneration;
-      pendingInput = pendingInput.then(() => {
-        if (generation === inputGeneration) return command();
-      });
+      pendingInput = pendingInput
+        .catch(() => {})
+        .then(() => {
+          if (generation === inputGeneration) return command();
+        })
+        .catch(() => {});
     }
     const tail = pendingInput;
     tail.finally(() => { if (pendingInput === tail) pendingInput = null; });

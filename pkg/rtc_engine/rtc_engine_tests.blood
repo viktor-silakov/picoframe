@@ -386,6 +386,32 @@ priv fn t_vec_from_slice(src: [u8]) -> Vec<u8> {
     std.bytes.Bytes.into_vec(move b)
 }
 
+priv fn t_build_client_cert_body(cert_der: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6 + cert_der.len())
+    b.push_u24_be((3 + cert_der.len()).to_u32())
+    b.push_u24_be(cert_der.len().to_u32())
+    b.push_bytes(cert_der)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_build_client_cert_verify_body(key_handle: i32, transcript_bytes: [u8]) -> Vec<u8> needs { DtlsCryptoSys } {
+    let sig: [u8; 128] = [0; 128]
+    let sig_len: i32 = DtlsCryptoSys.tr_p256_sign_sha256(
+        key_handle,
+        transcript_bytes,
+        std.ffi.CSize.from_u64(transcript_bytes.len()),
+        mut sig,
+        std.ffi.CSize.from_u64(128),
+    )
+    assert sig_len > 0
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + sig_len.to_u64())
+    body.push_byte(4) // SHA-256
+    body.push_byte(3) // ECDSA
+    body.push_u16_be(sig_len.to_u16())
+    body.push_bytes(sig[0..sig_len.to_u64()])
+    std.bytes.Bytes.into_vec(move body)
+}
+
 priv fn t_setup_dtls_and_srtp(
     mut sess: RtcSession,
     cli_fd: std.os.Fd,
@@ -393,6 +419,15 @@ priv fn t_setup_dtls_and_srtp(
     srv_addr: std.sys.SocketAddr,
 ) -> t_LoopbackPeer needs { std.sys.Net, DtlsCryptoSys, CryptoSys } fails { std.sys.IoError, StunError, DtlsError, SrtpError } {
     t_do_stun_nomination(mut sess, cli_fd, cli_port, srv_addr)?
+
+    // Generate real client P-256 identity keypair & self-signed cert matching session expected fingerprint
+    let cli_id_pub: [u8; 65] = [0; 65]
+    let cli_id_h: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_id_pub)
+    assert cli_id_h > 0
+    defer DtlsCryptoSys.tr_p256_keypair_free(cli_id_h)
+    let cli_cert_der: Vec<u8> = build_self_signed_cert_der(cli_id_h, cli_id_pub)?
+    let cli_fp: str = fingerprint_sha256(cli_cert_der)
+    sess.dtls.set_expected_fingerprint(cli_fp)
 
     let cli_random: [u8; 32] = [
         0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37,
@@ -455,7 +490,7 @@ priv fn t_setup_dtls_and_srtp(
     let pms: [u8; 32] = [0; 32]
     assert DtlsCryptoSys.tr_p256_ecdh(cli_eh, srv_ecdhe_pub, mut pms) == 32
 
-    let cli_cert_body: [u8; 3] = [0, 0, 0]
+    let cli_cert_body: Vec<u8> = t_build_client_cert_body(cli_cert_der)
     let cli_cert_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE, 2, cli_cert_body)
     transcript.push_bytes(cli_cert_hs)
 
@@ -473,6 +508,10 @@ priv fn t_setup_dtls_and_srtp(
     )
     let master_vec: Vec<u8> = tls_prf_sha256(pms, "extended master secret", sess_hash, 48)
 
+    let cv_body: Vec<u8> = t_build_client_cert_verify_body(cli_id_h, transcript.view_of())
+    let cv_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE_VERIFY, 4, cv_body)
+    transcript.push_bytes(cv_hs)
+
     let kb_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
     kb_seed.push_bytes(srv_random)
     kb_seed.push_bytes(cli_random)
@@ -489,13 +528,14 @@ priv fn t_setup_dtls_and_srtp(
         mut h_cli,
     )
     let cli_verify: Vec<u8> = tls_prf_sha256(master_vec, "client finished", h_cli, 12)
-    let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 4, cli_verify)
+    let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 5, cli_verify)
 
     let ccs_val: [u8; 1] = [1]
     let flight3: std.bytes.Bytes = std.bytes.Bytes.new()
     flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cli_cert_hs))
     flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, cke_hs))
-    flight3.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 4, ccs_val))
+    flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 4, cv_hs))
+    flight3.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 5, ccs_val))
     flight3.push_bytes(t_client_encrypt_rec(cli_key, cli_iv, DTLS_CT_HANDSHAKE, 1, 0, cli_fin_hs)?)
 
     let r3: u64 = sess.stats.packets_recv
@@ -1494,7 +1534,14 @@ test "e2e loopback passive ice-tcp stun, dtls handshake, and srtp video send" {
         let expected_mac: [u8; 20] = t_hmac_sha1(pwd_bytes.view_of(), mi_in.view_of())
         assert ct_eq(stun_resp.view_of(), parsed_resp.mi_val_off, expected_mac, 0, 20)
 
-        // DTLS 1.2 handshake over RFC 4571 TCP framing
+        // DTLS 1.2 handshake over RFC 4571 TCP framing (with real client cert + CertificateVerify)
+        let cli_id_pub: [u8; 65] = [0; 65]
+        let cli_id_h: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_id_pub)
+        assert cli_id_h > 0
+        defer DtlsCryptoSys.tr_p256_keypair_free(cli_id_h)
+        let cli_cert_der: Vec<u8> = build_self_signed_cert_der(cli_id_h, cli_id_pub)?
+        sess.dtls.set_expected_fingerprint(fingerprint_sha256(cli_cert_der))
+
         let cli_random: [u8; 32] = [
             0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57,
             0x58, 0x59, 0x5A, 0x5B, 0x5C, 0x5D, 0x5E, 0x5F,
@@ -1553,7 +1600,7 @@ test "e2e loopback passive ice-tcp stun, dtls handshake, and srtp video send" {
         let pms: [u8; 32] = [0; 32]
         assert DtlsCryptoSys.tr_p256_ecdh(cli_eh, srv_ecdhe_pub, mut pms) == 32
 
-        let cli_cert_body: [u8; 3] = [0, 0, 0]
+        let cli_cert_body: Vec<u8> = t_build_client_cert_body(cli_cert_der)
         let cli_cert_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE, 2, cli_cert_body)
         transcript.push_bytes(cli_cert_hs)
 
@@ -1571,6 +1618,10 @@ test "e2e loopback passive ice-tcp stun, dtls handshake, and srtp video send" {
         )
         let master_vec: Vec<u8> = tls_prf_sha256(pms, "extended master secret", sess_hash, 48)
 
+        let cv_body: Vec<u8> = t_build_client_cert_verify_body(cli_id_h, transcript.view_of())
+        let cv_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE_VERIFY, 4, cv_body)
+        transcript.push_bytes(cv_hs)
+
         let kb_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
         kb_seed.push_bytes(srv_random)
         kb_seed.push_bytes(cli_random)
@@ -1587,13 +1638,14 @@ test "e2e loopback passive ice-tcp stun, dtls handshake, and srtp video send" {
             mut h_cli,
         )
         let cli_verify: Vec<u8> = tls_prf_sha256(master_vec, "client finished", h_cli, 12)
-        let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 4, cli_verify)
+        let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 5, cli_verify)
 
         let ccs_val: [u8; 1] = [1]
         let flight3: std.bytes.Bytes = std.bytes.Bytes.new()
         flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cli_cert_hs))
         flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, cke_hs))
-        flight3.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 4, ccs_val))
+        flight3.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 4, cv_hs))
+        flight3.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 5, ccs_val))
         flight3.push_bytes(t_client_encrypt_rec(cli_key, cli_iv, DTLS_CT_HANDSHAKE, 1, 0, cli_fin_hs)?)
 
         let r3: u64 = sess.stats.packets_recv
@@ -1723,5 +1775,216 @@ test "non-nominated udp stun check does not hijack active ice-tcp session" {
         }
         let parsed_udp_resp: ParsedBindingResponse = parse_binding_response(udp_resp.view_of())?
         assert !parsed_udp_resp.is_error
+    }
+}
+
+test "S3-P0-3 unauthenticated UDP DTLS packet cannot hijack peer_addr before or after ICE nomination" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+        assert sess.dtls.expected_fingerprint == "11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00"
+
+        let (attacker_fd, _attacker_port): (std.os.Fd, u16) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move attacker_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        // 1. Before ICE nomination: DTLS ClientHello from attacker must be dropped without setting peer_addr
+        let cli_random: [u8; 32] = [0x61; 32]
+        let empty_cookie: [u8; 0] = []
+        let ch1_dgram: Vec<u8> = t_wrap_rec(
+            DTLS_CT_HANDSHAKE,
+            0,
+            0,
+            t_wrap_hs(DTLS_HS_CLIENT_HELLO, 0, t_build_client_hello_body(cli_random, empty_cookie)),
+        )
+        let _ = std.sys.Net.send_to(attacker_fd, srv_addr, ch1_dgram.view_of())?
+        let _ = t_poll_until_recv(mut sess, 1)
+        assert !sess.stats.ice_nominated
+        assert sess.peer_addr.is_none()
+        assert sess.stats.packets_sent == 0
+
+        // 2. Legitimate peer nominates via authenticated STUN
+        let (legit_fd, legit_port): (std.os.Fd, u16) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move legit_fd)
+        t_do_stun_nomination(mut sess, legit_fd, legit_port, srv_addr)?
+        assert sess.stats.ice_nominated
+        let sent_after_stun: u64 = sess.stats.packets_sent
+
+        // 3. Attacker sends DTLS from different UDP port -> dropped, peer_addr unchanged, no reply sent
+        let _ = std.sys.Net.send_to(attacker_fd, srv_addr, ch1_dgram.view_of())?
+        let _ = t_poll_until_recv(mut sess, 3)
+        assert sess.stats.packets_sent == sent_after_stun
+        match sess.peer_addr {
+            .Some(pa) => {
+                assert peer_addr_eq(
+                    socket_addr_to_peer_addr(pa),
+                    peer_addr_v4(ipv4_from_octets(127, 0, 0, 1), legit_port),
+                )
+            }
+            .None => {
+                assert false
+            }
+        }
+    }
+}
+
+test "S3-P1-2 passive ICE-TCP closes oversized 65535 frame without deadlock and bounds 0-len frames" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let host_ips: Vec<str> = Vec.new()
+        host_ips.push("127.0.0.1")
+        let sess: RtcSession = rtc_session_new_ex("127.0.0.1", host_ips, true, "127.0.0.1", 0)?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let tcp_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.tcp_local_port)
+
+        // 1. Burst of 10 zero-length RFC 4571 frames with max_packets=4 must only consume 4 frames per tick
+        let cli1: std.os.Fd = std.sys.Net.connect(tcp_addr, .None)?
+        defer std.sys.Net.close_quiet(move cli1)
+        let zeros: [u8; 20] = [0; 20]
+        std.sys.Net.send(cli1, zeros)?
+
+        let accepted: bool = false
+        let tries: u64 = 0
+        while tries < 200 {
+            let _ = rtc_session_poll_udp(mut sess, 4)
+            if sess.tcp_conn.is_some() {
+                accepted = true
+                break
+            }
+            tries = tries + 1
+        }
+        assert accepted
+        // After polling with max_packets=4, remaining buffer must still have 12 bytes (6 frames) if all 20 arrived
+        // Drain remaining zero-len frames cleanly
+        let _ = rtc_session_poll_udp(mut sess, 16)
+        assert sess.tcp_conn.is_some()
+
+        // 2. Oversized RFC 4571 frame_len == 65535 must immediately close tcp_conn (no deadlock)
+        let huge_hdr: [u8; 4] = [0xFF, 0xFF, 0x00, 0x01]
+        std.sys.Net.send(cli1, huge_hdr)?
+        let closed: bool = false
+        let t2: u64 = 0
+        while t2 < 200 {
+            let _ = rtc_session_poll_udp(mut sess, 8)
+            if sess.tcp_conn.is_none() {
+                closed = true
+                break
+            }
+            t2 = t2 + 1
+        }
+        assert closed
+        assert !sess.use_tcp_transport
+    }
+}
+
+test "S3-P1-1 and S3-P1-3 passive ICE-TCP tx_buf flush, disconnect clears use_tcp_transport and falls back to UDP" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let host_ips: Vec<str> = Vec.new()
+        host_ips.push("127.0.0.1")
+        let sess: RtcSession = rtc_session_new_ex("127.0.0.1", host_ips, true, "127.0.0.1", 0)?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let tcp_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.tcp_local_port)
+        let (cli_udp, cli_udp_port): (std.os.Fd, u16) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_udp)
+        let srv_udp_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+
+        // Scope cli_tcp inside a block so defer closes it cleanly before the fallback checks.
+        {
+            let cli_tcp: std.os.Fd = std.sys.Net.connect(tcp_addr, .None)?
+            defer std.sys.Net.close_quiet(move cli_tcp)
+            std.sys.Net.set_nonblocking(cli_tcp, true)?
+            let cli_rx: std.bytes.Bytes = std.bytes.Bytes.new()
+
+            // Nominate over ICE-TCP
+            let tcp_tx: [u8; 12] = [31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42]
+            let tcp_req: Vec<u8> = t_build_stun_request_with_use_candidate(
+                sess.ice_ufrag,
+                sess.remote_ufrag,
+                sess.ice_pwd,
+                tcp_tx,
+            )?
+            t_send_tcp_frame(cli_tcp, tcp_req.view_of())?
+            let _ = t_poll_until_recv(mut sess, 1)
+            assert sess.use_tcp_transport
+            assert sess.tcp_conn.is_some()
+            let .Some(_tcp_resp) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else {
+                assert false
+                return ()
+            }
+
+            // S3-P1-1: Verify pending tcp_tx_buf tail bytes flush cleanly on poll_udp without RFC 4571 desync
+            let queued_frame: [u8; 6] = [0x00, 0x04, 0xDE, 0xAD, 0xBE, 0xEF]
+            sess.tcp_tx_buf.push_bytes(queued_frame)
+            let _ = rtc_session_poll_udp(mut sess, 4)
+            assert sess.tcp_tx_buf.len() == 0
+            let .Some(flushed_payload) = t_recv_tcp_frame(cli_tcp, mut cli_rx) else {
+                assert false
+                return ()
+            }
+            let want_payload: [u8; 4] = [0xDE, 0xAD, 0xBE, 0xEF]
+            t_assert_bytes_eq(flushed_payload.view_of(), want_payload)
+
+            // Send a routine UDP STUN check (records last_udp_peer_addr while staying on TCP)
+            let udp_tx1: [u8; 12] = [51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62]
+            let udp_req1: Vec<u8> = t_build_stun_request(sess.ice_ufrag, sess.remote_ufrag, sess.ice_pwd, udp_tx1)?
+            let _ = std.sys.Net.send_to(cli_udp, srv_udp_addr, udp_req1.view_of())?
+            let _ = t_poll_until_recv(mut sess, 2)
+            assert sess.use_tcp_transport
+            let .Some(_u1) = t_recv_dgram(cli_udp) else {
+                assert false
+                return ()
+            }
+        }
+
+        // Client TCP socket is now closed -> server must detect EOF, clear use_tcp_transport, and restore UDP peer_addr
+        let fell_back: bool = false
+        let tries: u64 = 0
+        while tries < 200 {
+            let _ = rtc_session_poll_udp(mut sess, 8)
+            if sess.tcp_conn.is_none() && !sess.use_tcp_transport {
+                fell_back = true
+                break
+            }
+            tries = tries + 1
+        }
+        assert fell_back
+        assert sess.tcp_tx_buf.len() == 0
+        match sess.peer_addr {
+            .Some(pa) => {
+                assert peer_addr_eq(
+                    socket_addr_to_peer_addr(pa),
+                    peer_addr_v4(ipv4_from_octets(127, 0, 0, 1), cli_udp_port),
+                )
+            }
+            .None => {
+                assert false
+            }
+        }
+
+        // Also verify a new UDP peer sending a routine STUN Binding Request (without USE-CANDIDATE)
+        // updates peer_addr when tcp_conn is None.
+        let (cli_udp2, cli_udp2_port): (std.os.Fd, u16) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_udp2)
+        let udp_tx2: [u8; 12] = [61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72]
+        let udp_req2: Vec<u8> = t_build_stun_request(sess.ice_ufrag, sess.remote_ufrag, sess.ice_pwd, udp_tx2)?
+        let _ = std.sys.Net.send_to(cli_udp2, srv_udp_addr, udp_req2.view_of())?
+        let _ = t_poll_until_recv(mut sess, 3)
+        assert !sess.use_tcp_transport
+        match sess.peer_addr {
+            .Some(pa2) => {
+                assert peer_addr_eq(
+                    socket_addr_to_peer_addr(pa2),
+                    peer_addr_v4(ipv4_from_octets(127, 0, 0, 1), cli_udp2_port),
+                )
+            }
+            .None => {
+                assert false
+            }
+        }
+        let .Some(_u2) = t_recv_dgram(cli_udp2) else { assert false; return () }
     }
 }

@@ -367,3 +367,87 @@ test "sha256 NIST vector and random_bytes" {
         assert !same
     }
 }
+
+test "S3-P1-5 per-SSRC inbound SRTCP replay isolation and same-SSRC replay rejection" {
+    provide { CryptoSys } {
+        let mk: [u8; 16] = [0x71; 16]
+        let ms: [u8; 14] = [0x82; 14]
+        let tx_a: SrtpContext = SrtpContext.new(mk, ms)?
+        let tx_b: SrtpContext = SrtpContext.new(mk, ms)?
+        let rx: SrtpContext = SrtpContext.new(mk, ms)?
+
+        let body_a0: [u8; 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+        let body_b0: [u8; 8] = [9, 10, 11, 12, 13, 14, 15, 16]
+        let body_a1: [u8; 8] = [21, 22, 23, 24, 25, 26, 27, 28]
+        let body_b1: [u8; 8] = [31, 32, 33, 34, 35, 36, 37, 38]
+
+        // Both senders start at srtcp_index == 0 with distinct SSRCs
+        let p_a0: std.bytes.Bytes = build_rtcp_sr_packet(0x11111111, body_a0)
+        let p_b0: std.bytes.Bytes = build_rtcp_sr_packet(0x22222222, body_b0)
+        let p_a1: std.bytes.Bytes = build_rtcp_sr_packet(0x11111111, body_a1)
+        let p_b1: std.bytes.Bytes = build_rtcp_sr_packet(0x22222222, body_b1)
+
+        protect_rtcp(mut tx_a, mut p_a0)?
+        protect_rtcp(mut tx_b, mut p_b0)?
+        protect_rtcp(mut tx_a, mut p_a1)?
+        protect_rtcp(mut tx_b, mut p_b1)?
+
+        let p_a0_dup: std.bytes.Bytes = std.bytes.Bytes.new()
+        p_a0_dup.push_bytes(p_a0.view_of())
+
+        // Unprotect SSRC A index 0, then SSRC B index 0 -> both succeed independently
+        unprotect_rtcp(mut rx, mut p_a0)?
+        assert_bytes_eq(p_a0.view_range(8, 16), body_a0)
+
+        unprotect_rtcp(mut rx, mut p_b0)?
+        assert_bytes_eq(p_b0.view_range(8, 16), body_b0)
+        assert rx.rtcp_slot_count == 2
+
+        // Interleaved index 1 on both SSRCs succeeds
+        unprotect_rtcp(mut rx, mut p_b1)?
+        assert_bytes_eq(p_b1.view_range(8, 16), body_b1)
+        unprotect_rtcp(mut rx, mut p_a1)?
+        assert_bytes_eq(p_a1.view_range(8, 16), body_a1)
+
+        // Duplicate on SSRC A index 0 must still fail with Replay
+        let dup_res: Result<(), SrtpError> = try unprotect_rtcp(mut rx, mut p_a0_dup)
+        assert dup_res == .Err(.Replay)
+
+        // Spoofed unauthenticated SSRC must fail AuthFailed and NOT allocate a replay slot
+        let forged: std.bytes.Bytes = build_rtcp_sr_packet(0x99999999, body_a0)
+        forged.push_u32_be(0x8000_0000)
+        let ztag: [u8; 10] = [0; 10]
+        forged.push_bytes(ztag)
+        let forge_res: Result<(), SrtpError> = try unprotect_rtcp(mut rx, mut forged)
+        assert forge_res == .Err(.AuthFailed)
+        assert rx.rtcp_slot_count == 2
+    }
+}
+
+test "S3-P1-6 batched AES-CM handles multi-block MTU RTP payload with partial tail block" {
+    provide { CryptoSys } {
+        let mk: [u8; 16] = [
+            0xE1, 0xF9, 0x7A, 0x0D, 0x3E, 0x01, 0x8B, 0xE0,
+            0xD6, 0x4F, 0xA3, 0x2C, 0x06, 0xDE, 0x41, 0x39,
+        ]
+        let ms: [u8; 14] = [
+            0x0E, 0xC6, 0x75, 0xAD, 0x49, 0x8A, 0xFE, 0xEB,
+            0xB6, 0x96, 0x0B, 0x3A, 0xAB, 0xE6,
+        ]
+        let tx: SrtpContext = SrtpContext.new(mk, ms)?
+        let rx: SrtpContext = SrtpContext.new(mk, ms)?
+
+        let payload: Vec<u8> = Vec.with_capacity(1237)
+        let i: u64 = 0
+        while i < 1237 {
+            payload.push(((i * 37 + 13) & 0xFF).to_u8())
+            i = i + 1
+        }
+        let pkt: std.bytes.Bytes = build_rtp_packet(1234, 900000, 0x55AA33CC, payload.view_of())
+        protect_rtp(mut tx, mut pkt)?
+        assert pkt.len() == 12 + 1237 + 10
+        unprotect_rtp(mut rx, mut pkt)?
+        assert pkt.len() == 12 + 1237
+        assert_bytes_eq(pkt.view_range(12, 12 + 1237), payload.view_of())
+    }
+}

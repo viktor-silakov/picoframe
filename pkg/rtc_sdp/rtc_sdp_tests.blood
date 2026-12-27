@@ -550,3 +550,94 @@ test "generate_answer_with_tcp emits multi-ip udp candidates and passive ice-tcp
     }
     assert !ans_no_tcp.contains("tcptype passive")
 }
+
+test "reject oversized sdp and excessive lines" {
+    let base = sample_offer()
+    let pad_len: u64 = MAX_SDP_LEN - base.len() + 1u64
+    let pad_a = repeat_char("a", pad_len)
+    let oversized = "${base}a=x:${pad_a}\r\n"
+    assert oversized.len() > MAX_SDP_LEN
+    match (try parse_offer(oversized)) {
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
+
+    let many_lines = ""
+    many_lines.push("v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\n")
+    many_lines.push("a=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\n")
+    many_lines.push("a=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n")
+    let li: u64 = 7u64
+    while li <= MAX_SDP_LINES {
+        many_lines.push("a=x:1\r\n")
+        li = li + 1u64
+    }
+    assert many_lines.len() <= MAX_SDP_LEN
+    match (try parse_offer(many_lines)) {
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
+}
+
+test "attribute length bounds for mid fingerprint and fmtp" {
+    let mid_ok = repeat_char("m", MAX_SDP_MID_LEN)
+    let mid_bad = repeat_char("m", MAX_SDP_MID_LEN + 1u64)
+    let ok_mid_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=mid:$mid_ok\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n"
+    let offer_mid = expect_offer(ok_mid_sdp)
+    assert offer_mid.video_mid == mid_ok
+
+    let bad_mid_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=mid:$mid_bad\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n"
+    match (try parse_offer(bad_mid_sdp)) {
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
+
+    let fp_ok = repeat_char("A", MAX_SDP_FINGERPRINT_LEN)
+    let fp_bad = repeat_char("A", MAX_SDP_FINGERPRINT_LEN + 1u64)
+    let ok_fp_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 $fp_ok\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n"
+    let offer_fp = expect_offer(ok_fp_sdp)
+    assert offer_fp.remote_fingerprint.len() == MAX_SDP_FINGERPRINT_LEN
+
+    let bad_fp_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 $fp_bad\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n"
+    match (try parse_offer(bad_fp_sdp)) {
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
+
+    let fmtp_prefix = "packetization-mode=1;profile-level-id=640032;x="
+    let fmtp_pad_ok = repeat_char("x", MAX_SDP_FMTP_LEN - fmtp_prefix.len())
+    let fmtp_pad_bad = repeat_char("x", MAX_SDP_FMTP_LEN - fmtp_prefix.len() + 1u64)
+    let fmtp_ok = "$fmtp_prefix$fmtp_pad_ok"
+    let fmtp_bad = "$fmtp_prefix$fmtp_pad_bad"
+    assert fmtp_ok.len() == MAX_SDP_FMTP_LEN
+    assert fmtp_bad.len() == MAX_SDP_FMTP_LEN + 1u64
+
+    let ok_fmtp_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 $fmtp_ok\r\n"
+    let offer_fmtp = expect_offer(ok_fmtp_sdp)
+    assert offer_fmtp.video_fmtp.len() == MAX_SDP_FMTP_LEN
+
+    let bad_fmtp_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 $fmtp_bad\r\n"
+    match (try parse_offer(bad_fmtp_sdp)) {
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
+
+    let bad_audio_fmtp_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 $fmtp_bad\r\n"
+    match (try parse_offer(bad_audio_fmtp_sdp)) {
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
+
+    // Excessive semicolon-separated tokens in fmtp (within 1024 bytes) are capped cleanly
+    let many_params = ""
+    let pi: u64 = 0u64
+    while pi < 70u64 {
+        many_params.push("k=1;")
+        pi = pi + 1u64
+    }
+    many_params.push("packetization-mode=1")
+    let capped_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 AA\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 $many_params\r\n"
+    match (try parse_offer(capped_sdp)) {
+        .Err(.NoSupportedCodec) => assert true,
+        _ => assert false,
+    }
+}

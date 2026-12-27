@@ -738,10 +738,25 @@ pub fn JsonValue.as_bool(v: JsonValue, fallback: bool) -> bool {
     }
 }
 
-pub fn JsonValue.as_i64(v: JsonValue, fallback: i64) -> i64 {
+pub fn JsonValue.as_i64_opt(v: JsonValue) -> Option<i64> {
     match v {
-        .Number(num) => if num.is_int { num.i } else { num.d.to_i64() },
-        _ => fallback,
+        .Number(num) => {
+            if num.is_int {
+                .Some(num.i)
+            } else if std.f64.is_finite(num.d) && num.d >= -9223372036854775808.0 && num.d < 9223372036854775808.0 {
+                .Some(num.d.to_i64())
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn JsonValue.as_i64(v: JsonValue, fallback: i64) -> i64 {
+    match v.as_i64_opt() {
+        .Some(n) => n,
+        .None => fallback,
     }
 }
 

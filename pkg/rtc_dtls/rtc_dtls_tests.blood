@@ -534,3 +534,383 @@ test "DTLS 1.2 rejects invalid cookie and unsupported cipher" {
         assert res2 == .Err(.UnsupportedCipher)
     }
 }
+
+priv fn t_build_cert_body(cert_der: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6 + cert_der.len())
+    b.push_u24_be((3 + cert_der.len()).to_u32())
+    b.push_u24_be(cert_der.len().to_u32())
+    b.push_bytes(cert_der)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn t_build_cert_verify_body(key_handle: i32, transcript_bytes: [u8]) -> Vec<u8> needs { DtlsCryptoSys } {
+    let sig: [u8; 128] = [0; 128]
+    let sig_len: i32 = DtlsCryptoSys.tr_p256_sign_sha256(
+        key_handle,
+        transcript_bytes,
+        std.ffi.CSize.from_u64(transcript_bytes.len()),
+        mut sig,
+        std.ffi.CSize.from_u64(128),
+    )
+    assert sig_len > 0
+    let body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4 + sig_len.to_u64())
+    body.push_byte(4) // SHA-256
+    body.push_byte(3) // ECDSA
+    body.push_u16_be(sig_len.to_u16())
+    body.push_bytes(sig[0..sig_len.to_u64()])
+    std.bytes.Bytes.into_vec(move body)
+}
+
+priv fn t_advance_to_server_flight(
+    mut srv: DtlsServer,
+    cli_random: [u8],
+    with_ems: bool,
+) -> (Vec<u8>, Vec<u8>, std.bytes.Bytes, Vec<u8>) needs { DtlsCryptoSys } fails { DtlsError } {
+    let empty_cookie: [u8; 0] = []
+    let ch1_body: Vec<u8> = t_build_client_hello_body(cli_random, empty_cookie, with_ems)
+    let f1: Vec<Vec<u8>> = handle_datagram(
+        mut srv,
+        t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 0, t_wrap_hs(DTLS_HS_CLIENT_HELLO, 0, ch1_body)),
+    )?
+    assert f1.len() == 1
+    let cookie: Vec<u8> = Vec.filled(32, 0u8)
+    let c_dst: [u8] = cookie.items.slice_mut(0, 32)
+    for i in 0..32u64 {
+        c_dst[i] = f1[0][28 + i]
+    }
+
+    let ch2_body: Vec<u8> = t_build_client_hello_body(cli_random, cookie.view_of(), with_ems)
+    let ch2_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CLIENT_HELLO, 1, ch2_body)
+    let ch2_dgram: Vec<u8> = t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 1, ch2_hs)
+
+    let transcript: std.bytes.Bytes = std.bytes.Bytes.new()
+    transcript.push_bytes(ch2_hs)
+
+    let f2: Vec<Vec<u8>> = handle_datagram(mut srv, ch2_dgram)?
+    assert f2.len() == 5
+    for i in 0..5u64 {
+        transcript.push_bytes(f2[i].view_of()[13..f2[i].len()])
+    }
+
+    let sh_hs: [u8] = f2[0].view_of()[13..f2[0].len()]
+    let srv_random: Vec<u8> = Vec.filled(32, 0u8)
+    let sr_dst: [u8] = srv_random.items.slice_mut(0, 32)
+    for i in 0..32u64 {
+        sr_dst[i] = sh_hs[14 + i]
+    }
+
+    let ske_hs: [u8] = f2[2].view_of()[13..f2[2].len()]
+    let srv_ecdhe: Vec<u8> = Vec.filled(65, 0u8)
+    let se_dst: [u8] = srv_ecdhe.items.slice_mut(0, 65)
+    for i in 0..65u64 {
+        se_dst[i] = ske_hs[16 + i]
+    }
+
+    (srv_random, srv_ecdhe, transcript, ch2_dgram)
+}
+
+test "S3-P0-1 rejects skip-CKE early-CCS and plaintext epoch-0 Finished bypass" {
+    provide { DtlsCryptoSys } {
+        // 1. Skip ClientKeyExchange -> CCS must be rejected
+        let srv1: DtlsServer = DtlsServer.new()?
+        defer srv1.free()
+        let cli_random: [u8; 32] = [0x11; 32]
+        let (srv_random1, _srv_ecdhe1, transcript1, _ch2_1) = t_advance_to_server_flight(mut srv1, cli_random, true)?
+
+        let ccs_val: [u8; 1] = [1]
+        let early_ccs: Vec<u8> = t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 2, ccs_val)
+        let r_early: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(mut srv1, early_ccs)
+        assert r_early == .Err(.InvalidHandshake)
+        assert !srv1.established
+
+        // Even with forged zero-master-secret Finished after early CCS, must fail
+        let zero_ms: [u8; 48] = [0; 48]
+        let kb_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        kb_seed.push_bytes(srv_random1.view_of())
+        kb_seed.push_bytes(cli_random)
+        let kb0: Vec<u8> = tls_prf_sha256(zero_ms, "key expansion", kb_seed.view_of(), 40)
+        let h0: [u8; 32] = [0; 32]
+        let _p0: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(transcript1.view_of(), transcript1.len().to_u32(), mut h0)
+        let fin0_verify: Vec<u8> = tls_prf_sha256(zero_ms, "client finished", h0, 12)
+        let fin0_rec: Vec<u8> = t_client_encrypt_rec(
+            kb0.view_of()[0..16],
+            kb0.view_of()[32..36],
+            DTLS_CT_HANDSHAKE,
+            1,
+            0,
+            t_wrap_hs(DTLS_HS_FINISHED, 2, fin0_verify),
+        )?
+        let r_fin0: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(mut srv1, fin0_rec)
+        assert r_fin0.is_err()
+        assert !srv1.established
+
+        // 2. Valid CKE + CCS, then plaintext epoch-0 Finished -> MUST be rejected
+        let srv2: DtlsServer = DtlsServer.new()?
+        defer srv2.free()
+        let (srv_random2, srv_ecdhe2, transcript2, _ch2_2) = t_advance_to_server_flight(mut srv2, cli_random, true)?
+
+        let cli_pub65: [u8; 65] = [0; 65]
+        let cli_eh: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_pub65)
+        assert cli_eh > 0
+        defer DtlsCryptoSys.tr_p256_keypair_free(cli_eh)
+        let pms: [u8; 32] = [0; 32]
+        assert DtlsCryptoSys.tr_p256_ecdh(cli_eh, srv_ecdhe2.view_of(), mut pms) == 32
+
+        let cke_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66)
+        cke_body.push_byte(65)
+        cke_body.push_bytes(cli_pub65)
+        let cke_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CLIENT_KEY_EXCHANGE, 2, cke_body.view_of())
+        transcript2.push_bytes(cke_hs)
+
+        let sess_hash: [u8; 32] = [0; 32]
+        let _ph: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(transcript2.view_of(), transcript2.len().to_u32(), mut sess_hash)
+        let ms: Vec<u8> = tls_prf_sha256(pms, "extended master secret", sess_hash, 48)
+        let h_cli: [u8; 32] = [0; 32]
+        let _pc: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(transcript2.view_of(), transcript2.len().to_u32(), mut h_cli)
+        let cli_verify: Vec<u8> = tls_prf_sha256(ms, "client finished", h_cli, 12)
+        let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 3, cli_verify)
+
+        let flight_plain_fin: std.bytes.Bytes = std.bytes.Bytes.new()
+        flight_plain_fin.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cke_hs))
+        flight_plain_fin.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 3, ccs_val))
+        flight_plain_fin.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 4, cli_fin_hs))
+
+        let r_plain: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(mut srv2, flight_plain_fin.view_of())
+        assert r_plain == .Err(.InvalidHandshake)
+        assert !srv2.established
+        let _unused = srv_random2.len()
+    }
+}
+
+test "S3-P0-2 client certificate fingerprint and CertificateVerify signature enforcement" {
+    provide { DtlsCryptoSys } {
+        // Generate real client P-256 identity keypair & self-signed cert
+        let cli_id_pub: [u8; 65] = [0; 65]
+        let cli_id_h: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_id_pub)
+        assert cli_id_h > 0
+        defer DtlsCryptoSys.tr_p256_keypair_free(cli_id_h)
+        let cli_cert: Vec<u8> = build_self_signed_cert_der(cli_id_h, cli_id_pub)?
+        let cli_fp: str = fingerprint_sha256(cli_cert)
+
+        // 1. Positive path: expected_fingerprint (with "sha-256 " prefix) + valid cert + valid CertificateVerify
+        let srv: DtlsServer = DtlsServer.new()?
+        defer srv.free()
+        srv.set_expected_fingerprint("sha-256 $cli_fp")
+
+        let cli_random: [u8; 32] = [0x22; 32]
+        let (srv_random, srv_ecdhe, transcript, _ch2) = t_advance_to_server_flight(mut srv, cli_random, true)?
+
+        let cli_pub65: [u8; 65] = [0; 65]
+        let cli_eh: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_pub65)
+        assert cli_eh > 0
+        defer DtlsCryptoSys.tr_p256_keypair_free(cli_eh)
+        let pms: [u8; 32] = [0; 32]
+        assert DtlsCryptoSys.tr_p256_ecdh(cli_eh, srv_ecdhe.view_of(), mut pms) == 32
+
+        let cli_cert_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE, 2, t_build_cert_body(cli_cert))
+        transcript.push_bytes(cli_cert_hs)
+
+        let cke_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66)
+        cke_body.push_byte(65)
+        cke_body.push_bytes(cli_pub65)
+        let cke_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CLIENT_KEY_EXCHANGE, 3, cke_body.view_of())
+        transcript.push_bytes(cke_hs)
+
+        // Extended Master Secret hash covers up to CKE (RFC 7627 §3)
+        let sess_hash: [u8; 32] = [0; 32]
+        let _ps: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(transcript.view_of(), transcript.len().to_u32(), mut sess_hash)
+        let ms: Vec<u8> = tls_prf_sha256(pms, "extended master secret", sess_hash, 48)
+
+        // CertificateVerify signs transcript BEFORE appending CertificateVerify
+        let cv_body: Vec<u8> = t_build_cert_verify_body(cli_id_h, transcript.view_of())
+        let cv_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE_VERIFY, 4, cv_body)
+        transcript.push_bytes(cv_hs)
+
+        let kb_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        kb_seed.push_bytes(srv_random.view_of())
+        kb_seed.push_bytes(cli_random)
+        let kb: Vec<u8> = tls_prf_sha256(ms, "key expansion", kb_seed.view_of(), 40)
+
+        let h_cli: [u8; 32] = [0; 32]
+        let _pc: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(transcript.view_of(), transcript.len().to_u32(), mut h_cli)
+        let cli_verify: Vec<u8> = tls_prf_sha256(ms, "client finished", h_cli, 12)
+        let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 5, cli_verify)
+
+        let ccs_val: [u8; 1] = [1]
+        let f5: std.bytes.Bytes = std.bytes.Bytes.new()
+        f5.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cli_cert_hs))
+        f5.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, cke_hs))
+        f5.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 4, cv_hs))
+        f5.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 5, ccs_val))
+        f5.push_bytes(t_client_encrypt_rec(kb.view_of()[0..16], kb.view_of()[32..36], DTLS_CT_HANDSHAKE, 1, 0, cli_fin_hs)?)
+
+        let f6: Vec<Vec<u8>> = handle_datagram(mut srv, f5.view_of())?
+        assert f6.len() == 2
+        assert srv.established
+
+        // 2. Negative: wrong fingerprint rejected
+        let srv_bad_fp: DtlsServer = DtlsServer.new()?
+        defer srv_bad_fp.free()
+        srv_bad_fp.set_expected_fingerprint("00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00:00")
+        let _st2 = t_advance_to_server_flight(mut srv_bad_fp, cli_random, true)?
+        let r_bad_fp: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(
+            mut srv_bad_fp,
+            t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cli_cert_hs),
+        )
+        assert r_bad_fp == .Err(.AuthFailed)
+
+        // 3. Negative: empty cert rejected when expected_fingerprint is set
+        let srv_empty: DtlsServer = DtlsServer.new()?
+        defer srv_empty.free()
+        srv_empty.set_expected_fingerprint(cli_fp)
+        let _st3 = t_advance_to_server_flight(mut srv_empty, cli_random, true)?
+        let empty_cert_body: [u8; 3] = [0, 0, 0]
+        let r_empty: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(
+            mut srv_empty,
+            t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, t_wrap_hs(DTLS_HS_CERTIFICATE, 2, empty_cert_body)),
+        )
+        assert r_empty == .Err(.AuthFailed)
+
+        // 4. Negative: corrupted CertificateVerify signature rejected
+        let srv_bad_sig: DtlsServer = DtlsServer.new()?
+        defer srv_bad_sig.free()
+        srv_bad_sig.set_expected_fingerprint(cli_fp)
+        let (_sr4, _se4, tr4, _ch4) = t_advance_to_server_flight(mut srv_bad_sig, cli_random, true)?
+        tr4.push_bytes(cli_cert_hs)
+        tr4.push_bytes(cke_hs)
+        let bad_cv: Vec<u8> = t_build_cert_verify_body(cli_id_h, tr4.view_of())
+        let last_idx: u64 = bad_cv.len() - 1
+        bad_cv[last_idx] = bad_cv[last_idx] ^ 0xFF
+        let f5_bad_sig: std.bytes.Bytes = std.bytes.Bytes.new()
+        f5_bad_sig.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cli_cert_hs))
+        f5_bad_sig.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, cke_hs))
+        f5_bad_sig.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 4, t_wrap_hs(DTLS_HS_CERTIFICATE_VERIFY, 4, bad_cv)))
+        let r_bad_sig: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(mut srv_bad_sig, f5_bad_sig.view_of())
+        assert r_bad_sig == .Err(.AuthFailed)
+
+        // 5. Negative: missing CertificateVerify before CCS rejected when expected_fingerprint is set
+        let srv_no_cv: DtlsServer = DtlsServer.new()?
+        defer srv_no_cv.free()
+        srv_no_cv.set_expected_fingerprint(cli_fp)
+        let _st5 = t_advance_to_server_flight(mut srv_no_cv, cli_random, true)?
+        let f5_no_cv: std.bytes.Bytes = std.bytes.Bytes.new()
+        f5_no_cv.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cli_cert_hs))
+        f5_no_cv.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, cke_hs))
+        f5_no_cv.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 4, ccs_val))
+        let r_no_cv: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(mut srv_no_cv, f5_no_cv.view_of())
+        assert r_no_cv == .Err(.AuthFailed)
+    }
+}
+
+test "S3-P0-4 rejects oversized handshake fragments, zero-len fragments, and post-established epoch-0 fragments" {
+    provide { DtlsCryptoSys } {
+        let srv: DtlsServer = DtlsServer.new()?
+        defer srv.free()
+
+        // Oversized msg_len (MAX_DTLS_HS_MSG_LEN + 1)
+        let big_hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
+        big_hdr.push_byte(DTLS_HS_CLIENT_HELLO)
+        big_hdr.push_u24_be((MAX_DTLS_HS_MSG_LEN + 1).to_u32())
+        big_hdr.push_u16_be(0)
+        big_hdr.push_u24_be(0)
+        big_hdr.push_u24_be(1)
+        big_hdr.push_byte(0xAA)
+        let r_big: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(
+            mut srv,
+            t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 0, big_hdr.view_of()),
+        )
+        assert r_big == .Err(.InvalidHandshake)
+
+        // Zero-length fragment with msg_len > 0
+        let zfrag_hdr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(12)
+        zfrag_hdr.push_byte(DTLS_HS_CLIENT_HELLO)
+        zfrag_hdr.push_u24_be(64)
+        zfrag_hdr.push_u16_be(0)
+        zfrag_hdr.push_u24_be(0)
+        zfrag_hdr.push_u24_be(0)
+        let r_zero: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(
+            mut srv,
+            t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 1, zfrag_hdr.view_of()),
+        )
+        assert r_zero == .Err(.InvalidHandshake)
+    }
+}
+
+test "S3-P1-4 DTLS 1.2 Flight 4 retransmit, duplicate Flight 5 dedup, and Flight 6 retransmit" {
+    provide { DtlsCryptoSys } {
+        let srv: DtlsServer = DtlsServer.new()?
+        defer srv.free()
+        let cli_random: [u8; 32] = [0x33; 32]
+        let (srv_random, srv_ecdhe, transcript, ch2_dgram) = t_advance_to_server_flight(mut srv, cli_random, true)?
+
+        // 1. Retransmitted ClientHello while in ServerFlightSent must re-emit cached Flight 4
+        //    with identical server_random and ServerKeyExchange pubkey, and incremented record seq.
+        let f4_retx: Vec<Vec<u8>> = handle_datagram(mut srv, ch2_dgram)?
+        assert f4_retx.len() == 5
+        assert_bytes_eq(f4_retx[0].view_of()[27..59], srv_random.view_of())
+        assert_bytes_eq(f4_retx[2].view_of()[29..94], srv_ecdhe.view_of())
+
+        // 2. Duplicate client Flight 5 Certificate + CKE (same msg_seq) must be ignored cleanly
+        let cli_pub65: [u8; 65] = [0; 65]
+        let cli_eh: i32 = DtlsCryptoSys.tr_p256_keypair_new(mut cli_pub65)
+        assert cli_eh > 0
+        defer DtlsCryptoSys.tr_p256_keypair_free(cli_eh)
+        let pms: [u8; 32] = [0; 32]
+        assert DtlsCryptoSys.tr_p256_ecdh(cli_eh, srv_ecdhe.view_of(), mut pms) == 32
+
+        let empty_cert_body: [u8; 3] = [0, 0, 0]
+        let cli_cert_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CERTIFICATE, 2, empty_cert_body)
+        transcript.push_bytes(cli_cert_hs)
+
+        let cke_body: std.bytes.Bytes = std.bytes.Bytes.with_capacity(66)
+        cke_body.push_byte(65)
+        cke_body.push_bytes(cli_pub65)
+        let cke_hs: Vec<u8> = t_wrap_hs(DTLS_HS_CLIENT_KEY_EXCHANGE, 3, cke_body.view_of())
+        transcript.push_bytes(cke_hs)
+
+        // Deliver Cert + CKE once, then deliver duplicate Cert + CKE before CCS + Finished
+        let f5_part: std.bytes.Bytes = std.bytes.Bytes.new()
+        f5_part.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, cli_cert_hs))
+        f5_part.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 3, cke_hs))
+        let _d1: Vec<Vec<u8>> = handle_datagram(mut srv, f5_part.view_of())?
+        let _d2: Vec<Vec<u8>> = handle_datagram(mut srv, f5_part.view_of())?
+
+        let sess_hash: [u8; 32] = [0; 32]
+        let _ps: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(transcript.view_of(), transcript.len().to_u32(), mut sess_hash)
+        let ms: Vec<u8> = tls_prf_sha256(pms, "extended master secret", sess_hash, 48)
+        let kb_seed: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64)
+        kb_seed.push_bytes(srv_random.view_of())
+        kb_seed.push_bytes(cli_random)
+        let kb: Vec<u8> = tls_prf_sha256(ms, "key expansion", kb_seed.view_of(), 40)
+
+        let h_cli: [u8; 32] = [0; 32]
+        let _pc: std.ffi.Ptr<u8> = DtlsCryptoSys.cc_sha256(transcript.view_of(), transcript.len().to_u32(), mut h_cli)
+        let cli_verify: Vec<u8> = tls_prf_sha256(ms, "client finished", h_cli, 12)
+        let cli_fin_hs: Vec<u8> = t_wrap_hs(DTLS_HS_FINISHED, 4, cli_verify)
+
+        let ccs_val: [u8; 1] = [1]
+        let f5_end: std.bytes.Bytes = std.bytes.Bytes.new()
+        f5_end.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 4, ccs_val))
+        f5_end.push_bytes(t_client_encrypt_rec(kb.view_of()[0..16], kb.view_of()[32..36], DTLS_CT_HANDSHAKE, 1, 0, cli_fin_hs)?)
+        let f6: Vec<Vec<u8>> = handle_datagram(mut srv, f5_end.view_of())?
+        assert f6.len() == 2
+        assert srv.established
+
+        // 3. Unauthenticated unseen epoch-0 fragment after Established must be rejected
+        let bogus_e0: Vec<u8> = t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 99, t_wrap_hs(DTLS_HS_CERTIFICATE, 19, empty_cert_body))
+        let r_e0: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(mut srv, bogus_e0)
+        assert r_e0 == .Err(.InvalidHandshake)
+
+        // 4. Retransmitted Flight 5 (coalesced seen e0 + fresh-seq e1 Finished) re-emits cached Flight 6
+        let f5_retx: std.bytes.Bytes = std.bytes.Bytes.new()
+        f5_retx.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 5, cli_cert_hs))
+        f5_retx.push_bytes(t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 6, cke_hs))
+        f5_retx.push_bytes(t_wrap_rec(DTLS_CT_CHANGE_CIPHER_SPEC, 0, 7, ccs_val))
+        f5_retx.push_bytes(t_client_encrypt_rec(kb.view_of()[0..16], kb.view_of()[32..36], DTLS_CT_HANDSHAKE, 1, 1, cli_fin_hs)?)
+        let f6_retx: Vec<Vec<u8>> = handle_datagram(mut srv, f5_retx.view_of())?
+        assert f6_retx.len() == 2
+        assert f6_retx[0][0] == DTLS_CT_CHANGE_CIPHER_SPEC
+        let dec_fin: Vec<u8> = t_client_decrypt_rec(kb.view_of()[16..32], kb.view_of()[36..40], f6_retx[1])?
+        assert dec_fin[0] == DTLS_HS_FINISHED
+    }
+}

@@ -32,9 +32,17 @@ pub fn loop_config_default() -> LoopConfig {
     }
 }
 
+pub const MAX_CONNS: u64 = 128u64
+pub const DEFAULT_NON_UPLOAD_MAX_BODY_BYTES: u64 = 1048576u64
+
 priv const PRIMARY_LISTENER_TOKEN: u64 = 0u64
 priv const DIRECT_LISTENER_TOKEN: u64 = 1u64
 priv const FIRST_CONN_TOKEN: u64 = 2u64
+priv const MAX_ACCEPTS_PER_TICK: u64 = 64u64
+priv const HEADER_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const KEEPALIVE_IDLE_TIMEOUT_NS: u64 = 30_000_000_000u64
+priv const WRITE_STALL_TIMEOUT_NS: u64 = 10_000_000_000u64
+priv const ACCEPT_BACKOFF_NS: u64 = 50_000_000u64
 
 priv enum FrameResult {
     NeedMore,
@@ -60,6 +68,11 @@ priv linear struct HttpConn {
     peer_closed: bool,
     close_after_write: bool,
     want_write: bool,
+    created_ns: u64,
+    last_activity_ns: u64,
+    header_start_ns: u64,
+    write_start_ns: u64,
+    requests_served: u64,
 }
 
 // ---------- String & byte helpers ----------
@@ -360,6 +373,73 @@ priv fn find_header_end(bytes: [u8]) -> Option<u64> {
     .None
 }
 
+priv fn effective_max_body_bytes(method: str, path: str, max_body_bytes: u64) -> u64 {
+    if method == "POST" && path == "/api/files/upload" {
+        return max_body_bytes
+    }
+    if max_body_bytes < DEFAULT_NON_UPLOAD_MAX_BODY_BYTES {
+        max_body_bytes
+    } else {
+        DEFAULT_NON_UPLOAD_MAX_BODY_BYTES
+    }
+}
+
+priv fn should_stop_reading(buf: std.bytes.Bytes, max_body_bytes: u64) -> bool {
+    let view: [u8] = buf.view_of()
+    let head_end: u64 = match find_header_end(view) {
+        .Some(pos) => pos,
+        .None => return buf.len() > TAILHTTP_MAX_HEADER_BYTES,
+    }
+    if head_end > TAILHTTP_MAX_HEADER_BYTES {
+        return true
+    }
+    let head_str: str = match (try std.text.from_utf8_slice(view[0..head_end])) {
+        .Ok(s) => s,
+        .Err(_) => return true,
+    }
+    let req: Request = match parse_request_head(head_str, "", 0u16) {
+        .Ok(r) => r,
+        .Err(_) => return true,
+    }
+    if req.chunked || req.content_length < -1 {
+        return true
+    }
+    let body_len: u64 = if req.content_length > 0 {
+        req.content_length.to_u64()
+    } else {
+        0u64
+    }
+    let limit: u64 = effective_max_body_bytes(req.method, req.path, max_body_bytes)
+    if body_len > limit {
+        return true
+    }
+    buf.len() >= head_end + body_len
+}
+
+pub fn is_conn_timed_out(
+    created_ns: u64,
+    last_activity_ns: u64,
+    header_start_ns: u64,
+    write_start_ns: u64,
+    has_pending_write: bool,
+    has_incomplete_header: bool,
+    now_ns: u64,
+) -> bool {
+    if has_pending_write && write_start_ns > 0u64 && now_ns >= write_start_ns && (now_ns - write_start_ns) >= WRITE_STALL_TIMEOUT_NS {
+        return true
+    }
+    if has_incomplete_header {
+        let start: u64 = if header_start_ns > 0u64 { header_start_ns } else { created_ns }
+        if now_ns >= start && (now_ns - start) >= HEADER_TIMEOUT_NS {
+            return true
+        }
+    }
+    if now_ns >= last_activity_ns && (now_ns - last_activity_ns) >= KEEPALIVE_IDLE_TIMEOUT_NS {
+        return true
+    }
+    false
+}
+
 priv fn try_frame_request(
     buf: std.bytes.Bytes,
     peer_ip: str,
@@ -452,7 +532,8 @@ priv fn try_frame_request(
     } else {
         0u64
     }
-    if body_len > max_body_bytes {
+    let limit: u64 = effective_max_body_bytes(req.method, req.path, max_body_bytes)
+    if body_len > limit {
         return .Bad {
             status: 413,
             message: "Request body too large",
@@ -644,6 +725,9 @@ priv fn flush_conn_write(mut conn: HttpConn) -> (bool, u64) needs { std.sys.Net 
                     return (false, 0u64)
                 }
                 conn.write_off = conn.write_off + n
+                let now_ns: u64 = std.perf.now_ns()
+                conn.last_activity_ns = now_ns
+                conn.write_start_ns = now_ns
             }
             .Err(e) => {
                 if e.kind is .WouldBlock {
@@ -655,6 +739,7 @@ priv fn flush_conn_write(mut conn: HttpConn) -> (bool, u64) needs { std.sys.Net 
     }
     conn.write_buf.clear()
     conn.write_off = 0u64
+    conn.write_start_ns = 0u64
     let done: u64 = if total > 0 { 1u64 } else { 0u64 }
     (!conn.close_after_write, done)
 }
@@ -687,6 +772,7 @@ priv fn process_conn_requests(
             .Bad { status, message, code } => {
                 conn.write_buf = build_error_bytes(status, message, code)
                 conn.write_off = 0u64
+                conn.write_start_ns = std.perf.now_ns()
                 conn.close_after_write = true
                 conn.read_buf.clear()
                 let (ok, done) = flush_conn_write(mut conn)
@@ -697,10 +783,13 @@ priv fn process_conn_requests(
                 let keep: bool = req.keep_alive
                 let resp: HttpResponseData = handler(req, body.view_of(), conn.is_direct)
                 let should_keep: bool = keep && resp.status < 400
+                conn.requests_served = conn.requests_served + 1u64
                 conn.write_buf = build_response_bytes(req, resp)
                 conn.write_off = 0u64
+                conn.write_start_ns = std.perf.now_ns()
                 conn.close_after_write = !should_keep
                 consume_bytes_prefix(mut conn.read_buf, consumed)
+                conn.header_start_ns = if conn.read_buf.len() > 0u64 { std.perf.now_ns() } else { 0u64 }
                 let (ok, done) = flush_conn_write(mut conn)
                 completed = completed + done
                 if !ok {
@@ -734,11 +823,18 @@ priv fn accept_pending(
     mut poller: std.sys.Poller,
     mut conns: Vec<HttpConn>,
     next_id: u64,
-) -> u64 needs { std.sys.Net, std.sys.Poll } {
+) -> (u64, bool) needs { std.sys.Net, std.sys.Poll } {
     let id: u64 = next_id
-    loop {
+    let accepted: u64 = 0u64
+    let hit_error: bool = false
+    while accepted < MAX_ACCEPTS_PER_TICK {
         match (try std.sys.Net.accept_nonblocking(listener)) {
             .Ok(client_fd) => {
+                accepted = accepted + 1u64
+                if conns.len_linear() >= MAX_CONNS {
+                    std.sys.Net.close_quiet(move client_fd)
+                    continue
+                }
                 let nb_ok: bool = match (try std.sys.Net.set_nonblocking(client_fd, true)) {
                     .Ok(_) => true,
                     .Err(_) => false,
@@ -762,6 +858,7 @@ priv fn accept_pending(
                     std.sys.Net.close_quiet(move client_fd)
                     continue
                 }
+                let now_ns: u64 = std.perf.now_ns()
                 conns.push_linear(HttpConn {
                     id: conn_id,
                     fd: client_fd,
@@ -772,17 +869,94 @@ priv fn accept_pending(
                     peer_closed: false,
                     close_after_write: false,
                     want_write: false,
+                    created_ns: now_ns,
+                    last_activity_ns: now_ns,
+                    header_start_ns: now_ns,
+                    write_start_ns: 0u64,
+                    requests_served: 0u64,
                 })
             }
             .Err(e) => {
-                if e.kind is .WouldBlock {
-                    break
+                if !(e.kind is .WouldBlock) {
+                    hit_error = true
                 }
                 break
             }
         }
     }
-    id
+    (id, hit_error)
+}
+
+priv fn sweep_timed_out_conns(
+    mut poller: std.sys.Poller,
+    mut conns: Vec<HttpConn>,
+    now_ns: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    if conns.len_linear() == 0u64 {
+        return
+    }
+    let kept: Vec<HttpConn> = Vec.new_linear<HttpConn>()
+    while conns.len_linear() > 0u64 {
+        match (try Vec.pop_linear(mut conns)) {
+            .Ok(conn) => {
+                let has_pending_write: bool = conn.write_off < conn.write_buf.len()
+                let has_incomplete_header: bool = !has_pending_write && (if conn.read_buf.len() > 0u64 {
+                    find_header_end(conn.read_buf.view_of()) is .None
+                } else {
+                    conn.requests_served == 0u64
+                })
+                if is_conn_timed_out(
+                    conn.created_ns,
+                    conn.last_activity_ns,
+                    conn.header_start_ns,
+                    conn.write_start_ns,
+                    has_pending_write,
+                    has_incomplete_header,
+                    now_ns,
+                ) {
+                    close_conn(mut poller, move conn)
+                } else {
+                    kept.push_linear(move conn)
+                }
+            }
+            .Err(_) => break,
+        }
+    }
+    let leftover: Vec<HttpConn> = std.mem.replace(mut conns, move kept)
+    Vec.drain_with(move leftover) { move c => close_conn(mut poller, move c) }
+}
+
+priv fn register_listeners(
+    mut poller: std.sys.Poller,
+    primary_listener: std.os.Fd,
+    direct_listener: Option<std.os.Fd>,
+) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.register_fd(
+        mut poller,
+        primary_listener.borrow(),
+        std.sys.Token { raw: PRIMARY_LISTENER_TOKEN },
+        std.sys.Interest.of(.Readable),
+    )?
+    match direct_listener {
+        .Some(dl) => {
+            match (try std.sys.Poll.register_fd(
+                mut poller,
+                dl.borrow(),
+                std.sys.Token { raw: DIRECT_LISTENER_TOKEN },
+                std.sys.Interest.of(.Readable),
+            )) {
+                .Ok(_) => {}
+                .Err(e) => {
+                    match (try std.sys.Poll.deregister_fd(mut poller, primary_listener.borrow())) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    fail e
+                }
+            }
+        }
+        .None => {}
+    }
 }
 
 priv fn deregister_listeners(
@@ -871,9 +1045,16 @@ priv fn run_dual_loop_impl(
     let handled: u64 = 0u64
     let loop_err: Option<std.sys.IoError> = .None
     let max_read_buf: u64 = TAILHTTP_MAX_HEADER_BYTES + config.max_body_bytes
+    let listeners_paused: bool = false
+    let resume_listeners_ns: u64 = 0u64
 
     while config.max_requests == 0u64 || handled < config.max_requests {
-        match (try std.sys.Poll.wait(mut poller, mut events, timeout_ns)) {
+        let wait_timeout: Option<u64> = if listeners_paused {
+            .Some(ACCEPT_BACKOFF_NS)
+        } else {
+            timeout_ns
+        }
+        match (try std.sys.Poll.wait(mut poller, mut events, wait_timeout)) {
             .Ok(_) => {}
             .Err(e) => {
                 loop_err = .Some(e)
@@ -888,13 +1069,25 @@ priv fn run_dual_loop_impl(
             let ev: std.sys.PollEvent = events[ei]
             ei = ei + 1u64
             if ev.token.raw == PRIMARY_LISTENER_TOKEN {
-                next_id = accept_pending(primary_listener, false, mut poller, mut conns, next_id)
+                let (nid, acc_err) = accept_pending(primary_listener, false, mut poller, mut conns, next_id)
+                next_id = nid
+                if acc_err && !listeners_paused {
+                    deregister_listeners(mut poller, primary_listener, direct_listener)
+                    listeners_paused = true
+                    resume_listeners_ns = std.perf.now_ns() + ACCEPT_BACKOFF_NS
+                }
                 continue
             }
             if ev.token.raw == DIRECT_LISTENER_TOKEN {
                 match direct_listener {
                     .Some(dl) => {
-                        next_id = accept_pending(dl, true, mut poller, mut conns, next_id)
+                        let (nid, acc_err) = accept_pending(dl, true, mut poller, mut conns, next_id)
+                        next_id = nid
+                        if acc_err && !listeners_paused {
+                            deregister_listeners(mut poller, primary_listener, direct_listener)
+                            listeners_paused = true
+                            resume_listeners_ns = std.perf.now_ns() + ACCEPT_BACKOFF_NS
+                        }
                     }
                     .None => {}
                 }
@@ -927,7 +1120,12 @@ priv fn run_dual_loop_impl(
                                 conn.peer_closed = true
                                 break
                             }
-                            if conn.read_buf.len() > max_read_buf {
+                            let now_ns: u64 = std.perf.now_ns()
+                            if conn.header_start_ns == 0u64 {
+                                conn.header_start_ns = now_ns
+                            }
+                            conn.last_activity_ns = now_ns
+                            if conn.read_buf.len() > max_read_buf || should_stop_reading(conn.read_buf, config.max_body_bytes) {
                                 break
                             }
                         }
@@ -957,13 +1155,23 @@ priv fn run_dual_loop_impl(
                 close_conn(mut poller, move conn)
             }
         }
+        let tick_now_ns: u64 = std.perf.now_ns()
+        sweep_timed_out_conns(mut poller, mut conns, tick_now_ns)
+        if listeners_paused && tick_now_ns >= resume_listeners_ns {
+            match (try register_listeners(mut poller, primary_listener, direct_listener)) {
+                .Ok(_) => { listeners_paused = false }
+                .Err(_) => { resume_listeners_ns = tick_now_ns + ACCEPT_BACKOFF_NS }
+            }
+        }
         if !on_tick() {
             break
         }
     }
 
     Vec.drain_with(move conns) { move c => close_conn(mut poller, move c) }
-    deregister_listeners(mut poller, primary_listener, direct_listener)
+    if !listeners_paused {
+        deregister_listeners(mut poller, primary_listener, direct_listener)
+    }
     match loop_err {
         .Some(e) => {
             match (try std.sys.Poll.close(mut poller)) {

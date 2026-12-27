@@ -1,4 +1,5 @@
 import { api } from './api.js';
+import { resolveOfferMaxSize } from './display-mode.js';
 import { t } from './i18n.js';
 import { canSwapCtrlCmd } from './input.js';
 
@@ -97,6 +98,30 @@ export function renderStreamPanel({
     (v) => preference('codec', v),
   );
 
+  const applyStreamControlChange = (exitedDataSaver) => {
+    const currentPrefs = getPrefs();
+    if (!currentPrefs) return;
+    const mode = streamMode(currentPrefs);
+    currentPrefs.fps = mode.fps;
+    save();
+    refreshBadges?.();
+    const payload = {
+      fps: mode.fps,
+      updateBitrate: true,
+      maxBitrateMbps: mode.maxBitrateMbps,
+    };
+    const nextMaxSize = exitedDataSaver ? resolveOfferMaxSize(touchViewer, getDisplay(), false) : null;
+    if (exitedDataSaver) {
+      payload.updateMaxSize = true;
+      payload.maxWidth = nextMaxSize?.maxWidth ?? 0;
+      payload.maxHeight = nextMaxSize?.maxHeight ?? 0;
+    }
+    updateLiveStream?.(payload, (session) => {
+      if (exitedDataSaver) session.offerMaxSize = nextMaxSize;
+      session.fps = mode.fps;
+    });
+  };
+
   const fpsCurrent = [30, 60, 90, 120].includes(Number(prefs.fpsMode)) ? String(prefs.fpsMode) : 'auto';
   const fpsRow = segmentedField(
     wrap,
@@ -112,19 +137,10 @@ export function renderStreamPanel({
     (v) => {
       const currentPrefs = getPrefs();
       if (!currentPrefs) return;
+      const exitedDataSaver = Boolean(currentPrefs.dataSaver);
       currentPrefs.fpsMode = v === 'auto' ? 'auto' : Number(v);
       currentPrefs.dataSaver = false;
-      const mode = streamMode(currentPrefs);
-      currentPrefs.fps = mode.fps;
-      save();
-      refreshBadges?.();
-      updateLiveStream?.({
-        fps: mode.fps,
-        updateBitrate: true,
-        maxBitrateMbps: mode.maxBitrateMbps,
-      }, (session) => {
-        session.fps = mode.fps;
-      });
+      applyStreamControlChange(exitedDataSaver);
     },
   );
   fpsRow.classList.add('engCompactField');
@@ -149,17 +165,11 @@ export function renderStreamPanel({
   bitrateSlider.addEventListener('change', () => {
     const currentPrefs = getPrefs();
     if (!currentPrefs) return;
+    const exitedDataSaver = Boolean(currentPrefs.dataSaver);
     const nextMbps = Number(bitrateSlider.value) || 0;
     currentPrefs.maxBitrateMbps = nextMbps;
     currentPrefs.dataSaver = false;
-    const mode = streamMode(currentPrefs);
-    save();
-    refreshBadges?.();
-    updateLiveStream?.({
-      fps: mode.fps,
-      updateBitrate: true,
-      maxBitrateMbps: mode.maxBitrateMbps,
-    });
+    applyStreamControlChange(exitedDataSaver);
   });
   bitrateCtrl.append(bitrateSlider, bitrateVal);
   bitrateField.append(bitrateLabel, bitrateCtrl);

@@ -45,7 +45,7 @@ test "parse valid GET HTTP/1.1 request" {
 
 test "parse POST with Content-Length and HEAD" {
     let raw_post: str = "POST /upload HTTP/1.1\r\nContent-Length: 42\r\nConnection: close\r\n\r\n"
-    let req: Request = match parse_request_head(raw_post, "10.0.0.2", 9000) {
+    let req: Request = match parse_request_head(raw_post, "192.0.2.2", 9000) {
         .Ok(r) => r,
         .Err(_) => {
             assert false
@@ -57,7 +57,7 @@ test "parse POST with Content-Length and HEAD" {
     assert req.chunked == false
 
     let raw_head: str = "HEAD /index.html HTTP/1.0\r\nConnection: keep-alive\r\n\r\n"
-    let hreq: Request = match parse_request_head(raw_head, "10.0.0.2", 9001) {
+    let hreq: Request = match parse_request_head(raw_head, "192.0.2.2", 9001) {
         .Ok(r) => r,
         .Err(_) => {
             assert false
@@ -177,4 +177,41 @@ test "response formatting and MIME types" {
         .Some(_) => assert true,
         .None => assert false,
     }
+}
+
+test "host parsing, origin_matches_host, and content-type classification" {
+    match parse_host_header("127.0.0.1:17581") {
+        .Some(h) => assert h == "127.0.0.1",
+        .None => assert false,
+    }
+    match parse_host_header("[::1]:17581") {
+        .Some(h) => assert h == "::1",
+        .None => assert false,
+    }
+    match parse_host_header("LOCALHOST") {
+        .Some(h) => assert h == "LOCALHOST",
+        .None => assert false,
+    }
+    assert parse_host_header("evil.test:99999") is .None
+    assert parse_host_header("evil.test/path") is .None
+    assert parse_host_header("") is .None
+
+    assert origin_matches_host("http://127.0.0.1:17581", "127.0.0.1:17581")
+    assert origin_matches_host("https://box.example.ts.net:7443", "BOX.example.ts.net:7443")
+    assert origin_matches_host("https://box.example.ts.net", "box.example.ts.net:443")
+    assert origin_matches_host("http://[::1]:17581", "[::1]:17581")
+    assert !origin_matches_host("null", "127.0.0.1:17581")
+    assert !origin_matches_host("http://evil.example", "127.0.0.1:17581")
+    assert !origin_matches_host("http://127.0.0.1:9999", "127.0.0.1:17581")
+    assert !origin_matches_host("http://127.0.0.1:17581", "")
+
+    assert is_cors_safelisted_content_type("text/plain; charset=utf-8")
+    assert is_cors_safelisted_content_type("application/x-www-form-urlencoded")
+    assert is_cors_safelisted_content_type("Multipart/Form-Data; boundary=abc")
+    assert !is_cors_safelisted_content_type("application/json")
+
+    assert is_json_content_type("application/json")
+    assert is_json_content_type("Application/JSON; charset=utf-8")
+    assert !is_json_content_type("text/plain")
+    assert status_text(415) == "Unsupported Media Type"
 }

@@ -144,3 +144,92 @@ int32_t tr_p256_ecdh(int32_t handle, const uint8_t *peer_pub65, uint8_t *shared3
     CFRelease(shared);
     return 32;
 }
+
+static SecKeyAlgorithm tr_select_verify_alg(uint8_t hash_alg, uint8_t sig_alg) {
+    if (sig_alg == 3) {
+        // ECDSA (RFC 5246 §7.4.1.4.1)
+        if (hash_alg == 4) return kSecKeyAlgorithmECDSASignatureMessageX962SHA256;
+        if (hash_alg == 5) return kSecKeyAlgorithmECDSASignatureMessageX962SHA384;
+        if (hash_alg == 6) return kSecKeyAlgorithmECDSASignatureMessageX962SHA512;
+        return NULL;
+    }
+    if (sig_alg == 1) {
+        // RSA PKCS#1 v1.5
+        if (hash_alg == 4) return kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA256;
+        if (hash_alg == 5) return kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA384;
+        if (hash_alg == 6) return kSecKeyAlgorithmRSASignatureMessagePKCS1v15SHA512;
+        return NULL;
+    }
+    if (hash_alg == 8) {
+        // RSA-PSS (RFC 8446 §4.2.3: 0x0804..0x0806 rsae, 0x0809..0x080b pss)
+        if (sig_alg == 4 || sig_alg == 9) return kSecKeyAlgorithmRSASignatureMessagePSSSHA256;
+        if (sig_alg == 5 || sig_alg == 10) return kSecKeyAlgorithmRSASignatureMessagePSSSHA384;
+        if (sig_alg == 6 || sig_alg == 11) return kSecKeyAlgorithmRSASignatureMessagePSSSHA512;
+        return NULL;
+    }
+    return NULL;
+}
+
+int32_t tr_p256_verify_cert_sig(
+    const uint8_t *cert_der,
+    size_t cert_len,
+    uint8_t hash_alg,
+    uint8_t sig_alg,
+    const uint8_t *msg,
+    size_t msg_len,
+    const uint8_t *sig,
+    size_t sig_len
+) {
+    if (cert_der == NULL || cert_len == 0 || sig == NULL || sig_len == 0) {
+        return -1;
+    }
+    if (msg == NULL && msg_len > 0) {
+        return -1;
+    }
+
+    SecKeyAlgorithm alg = tr_select_verify_alg(hash_alg, sig_alg);
+    if (alg == NULL) {
+        return -2;
+    }
+
+    CFDataRef cert_data = CFDataCreate(kCFAllocatorDefault, cert_der, (CFIndex)cert_len);
+    if (cert_data == NULL) {
+        return -4;
+    }
+    SecCertificateRef cert = SecCertificateCreateWithData(kCFAllocatorDefault, cert_data);
+    CFRelease(cert_data);
+    if (cert == NULL) {
+        return -3;
+    }
+
+    SecKeyRef pub_key = SecCertificateCopyKey(cert);
+    CFRelease(cert);
+    if (pub_key == NULL) {
+        return -3;
+    }
+
+    if (!SecKeyIsAlgorithmSupported(pub_key, kSecKeyOperationTypeVerify, alg)) {
+        CFRelease(pub_key);
+        return -5;
+    }
+
+    static const uint8_t empty = 0;
+    CFDataRef msg_data = CFDataCreate(
+        kCFAllocatorDefault, msg_len > 0 ? msg : &empty, (CFIndex)msg_len);
+    CFDataRef sig_data = CFDataCreate(kCFAllocatorDefault, sig, (CFIndex)sig_len);
+    if (msg_data == NULL || sig_data == NULL) {
+        if (msg_data != NULL) CFRelease(msg_data);
+        if (sig_data != NULL) CFRelease(sig_data);
+        CFRelease(pub_key);
+        return -4;
+    }
+
+    CFErrorRef err = NULL;
+    Boolean ok = SecKeyVerifySignature(pub_key, alg, msg_data, sig_data, &err);
+    if (err != NULL) CFRelease(err);
+    CFRelease(msg_data);
+    CFRelease(sig_data);
+    CFRelease(pub_key);
+
+    return ok ? 1 : 0;
+}

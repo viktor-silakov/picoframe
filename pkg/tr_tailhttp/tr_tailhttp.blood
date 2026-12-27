@@ -257,6 +257,144 @@ pub fn origin_matches(origin_hdr: str, expected_origin: str) -> bool {
     eq_ignore_case(origin_hdr, expected_origin)
 }
 
+fn parse_port_str(s: str) -> Option<u16> {
+    if s.len() == 0 || s.len() > 5 {
+        return .None
+    }
+    let acc: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if !is_digit(b) {
+            return .None
+        }
+        acc = acc * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    if acc == 0 || acc > 65535 {
+        return .None
+    }
+    .Some(acc.to_u16())
+}
+
+fn parse_authority(raw: str) -> Option<(str, Option<u16>)> {
+    let s: str = trim_ows(raw)
+    if s.len() == 0 {
+        return .None
+    }
+    let i: u64 = 0
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        // Reject whitespace, CTL, '/', '\', '@', '?', '#'
+        if b <= 32 || b == 127 || b == 47 || b == 92 || b == 64 || b == 63 || b == 35 {
+            return .None
+        }
+        i = i + 1
+    }
+    if s.byte(0) == 91 {
+        // Bracketed IPv6 literal: [::1] or [::1]:port
+        let rb: u64 = match find_opt(s, "]") {
+            .Some(pos) => pos,
+            .None => return .None,
+        }
+        if rb <= 1 {
+            return .None
+        }
+        let host: str = str_slice(s, 1, rb)
+        if rb + 1 == s.len() {
+            return .Some((host, .None))
+        }
+        if s.byte(rb + 1) != 58 {
+            return .None
+        }
+        let port_str: str = str_slice(s, rb + 2, s.len())
+        match parse_port_str(port_str) {
+            .Some(p) => .Some((host, .Some(p))),
+            .None => .None,
+        }
+    } else {
+        match find_opt(s, ":") {
+            .Some(colon) => {
+                if colon == 0 {
+                    return .None
+                }
+                let host: str = str_slice(s, 0, colon)
+                let port_str: str = str_slice(s, colon + 1, s.len())
+                match parse_port_str(port_str) {
+                    .Some(p) => .Some((host, .Some(p))),
+                    .None => .None,
+                }
+            }
+            .None => .Some((s, .None)),
+        }
+    }
+}
+
+pub fn parse_host_header(host_hdr: str) -> Option<str> {
+    match parse_authority(host_hdr) {
+        .Some((host, _port)) => .Some(host.clone()),
+        .None => .None,
+    }
+}
+
+pub fn origin_matches_host(origin_hdr: str, host_hdr: str) -> bool {
+    let orig: str = trim_ows(origin_hdr)
+    let host: str = trim_ows(host_hdr)
+    if orig.len() == 0 || host.len() == 0 || eq_ignore_case(orig, "null") {
+        return false
+    }
+    let default_port: u16 = 0u16
+    let auth: str = ""
+    if orig.len() > 7 && eq_ignore_case(str_slice(orig, 0, 7), "http://") {
+        default_port = 80u16
+        auth = str_slice(orig, 7, orig.len())
+    } else if orig.len() > 8 && eq_ignore_case(str_slice(orig, 0, 8), "https://") {
+        default_port = 443u16
+        auth = str_slice(orig, 8, orig.len())
+    } else {
+        return false
+    }
+    let orig_parsed = match parse_authority(auth) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let hdr_parsed = match parse_authority(host) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    if !eq_ignore_case(orig_parsed.0, hdr_parsed.0) {
+        return false
+    }
+    let orig_port: u16 = match orig_parsed.1 {
+        .Some(p) => p,
+        .None => default_port,
+    }
+    let hdr_port: u16 = match hdr_parsed.1 {
+        .Some(p) => p,
+        .None => default_port,
+    }
+    orig_port == hdr_port
+}
+
+fn media_type_base(ct_hdr: str) -> str {
+    match find_opt(ct_hdr, ";") {
+        .Some(semi) => trim_ows(str_slice(ct_hdr, 0, semi)),
+        .None => trim_ows(ct_hdr),
+    }
+}
+
+pub fn is_cors_safelisted_content_type(ct_hdr: str) -> bool {
+    let base: str = media_type_base(ct_hdr)
+    eq_ignore_case(base, "text/plain")
+        || eq_ignore_case(base, "application/x-www-form-urlencoded")
+        || eq_ignore_case(base, "multipart/form-data")
+}
+
+pub fn is_json_content_type(ct_hdr: str) -> bool {
+    let base: str = media_type_base(ct_hdr)
+    eq_ignore_case(base, "application/json")
+}
+
 pub fn is_valid_header_name(name: str) -> bool {
     if name.len() == 0 {
         return false
@@ -632,6 +770,7 @@ pub fn status_text(status: i64) -> str {
     else if status == 411 { "Length Required" }
     else if status == 412 { "Precondition Failed" }
     else if status == 413 { "Payload Too Large" }
+    else if status == 415 { "Unsupported Media Type" }
     else if status == 422 { "Unprocessable Entity" }
     else if status == 429 { "Too Many Requests" }
     else if status == 431 { "Request Header Fields Too Large" }

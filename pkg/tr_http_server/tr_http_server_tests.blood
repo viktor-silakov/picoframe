@@ -507,3 +507,110 @@ test "large bodies up to max_body_bytes succeed and invalid or oversized reject"
         .Ready { .. } => assert false,
     }
 }
+
+test "oversized header returns 431, non-upload body > 1MiB returns 413, and timeouts enforce bounds" {
+    let def: LoopConfig = loop_config_default()
+
+    // Pre-header exhaustion guard: > 64 KiB without \r\n\r\n -> 431 immediately
+    let huge_hdr = std.bytes.Bytes.with_capacity(70000u64)
+    huge_hdr.push_str("GET / HTTP/1.1\r\nHost: localhost\r\nX-Pad: ")
+    let pad: Vec<u8> = Vec.with_capacity(1024u64)
+    let pi: u64 = 0u64
+    while pi < 1024u64 {
+        pad.push(65u8)
+        pi = pi + 1u64
+    }
+    let pk: u64 = 0u64
+    while pk < 66u64 {
+        huge_hdr.push_bytes(pad.view_of())
+        pk = pk + 1u64
+    }
+    assert should_stop_reading(huge_hdr, def.max_body_bytes)
+    match try_frame_request(huge_hdr, "127.0.0.1", 1000u16, false, def.max_body_bytes) {
+        .Bad { status, code, .. } => {
+            assert status == 431
+            assert code == "HEADER_TOO_LARGE"
+        }
+        .NeedMore => assert false,
+        .Ready { .. } => assert false,
+    }
+
+    // Non-upload route (POST /api/offer) with Content-Length > 1 MiB -> 413 immediately before reading body
+    let non_upload_over = std.bytes.Bytes.with_capacity(256u64)
+    non_upload_over.push_str("POST /api/offer HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2097152\r\n\r\n")
+    assert should_stop_reading(non_upload_over, def.max_body_bytes)
+    match try_frame_request(non_upload_over, "127.0.0.1", 1000u16, false, def.max_body_bytes) {
+        .Bad { status, code, .. } => {
+            assert status == 413
+            assert code == "PAYLOAD_TOO_LARGE"
+        }
+        .NeedMore => assert false,
+        .Ready { .. } => assert false,
+    }
+
+    // Non-upload route with Content-Length <= 1 MiB is allowed
+    let non_upload_ok = std.bytes.Bytes.with_capacity(256u64)
+    non_upload_ok.push_str("POST /api/offer HTTP/1.1\r\nHost: localhost\r\nContent-Length: 4\r\n\r\n{  }")
+    match try_frame_request(non_upload_ok, "127.0.0.1", 1000u16, false, def.max_body_bytes) {
+        .Ready { req, body, .. } => {
+            assert req.path == "/api/offer"
+            assert body.len() == 4u64
+        }
+        .NeedMore => assert false,
+        .Bad { .. } => assert false,
+    }
+
+    // Connection cap & timeout predicates
+    assert MAX_CONNS == 128u64
+    let t0: u64 = 100_000_000_000u64
+    // Incomplete header times out at 5s
+    assert !is_conn_timed_out(t0, t0, t0, 0u64, false, true, t0 + 4_999_999_999u64)
+    assert is_conn_timed_out(t0, t0, t0, 0u64, false, true, t0 + 5_000_000_000u64)
+    // Keep-alive idle times out at 30s (not 5s)
+    assert !is_conn_timed_out(t0, t0, 0u64, 0u64, false, false, t0 + 29_999_999_999u64)
+    assert is_conn_timed_out(t0, t0, 0u64, 0u64, false, false, t0 + 30_000_000_000u64)
+    // Write stall times out at 10s
+    assert !is_conn_timed_out(t0, t0, 0u64, t0, true, false, t0 + 9_999_999_999u64)
+    assert is_conn_timed_out(t0, t0, 0u64, t0, true, false, t0 + 10_000_000_000u64)
+}
+
+test "live loopback server rejects oversized non-upload Content-Length with 413 before buffering body" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let listener: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port: u16 = std.sys.Net.local_port(listener)?
+
+        scope {
+            let server_task = fork {
+                try run_server_loop(listener, 1u64) { _req, _body =>
+                    HttpResponseData {
+                        status: 200,
+                        content_type: "application/json; charset=utf-8",
+                        body: std.bytes.of_str("{}"),
+                        extra_headers: "",
+                    }
+                }
+            }
+
+            let client_res = try {
+                let addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+                let client: std.os.Fd = std.sys.Net.connect(addr, .None)?
+                defer std.sys.Net.close_quiet(move client)
+
+                // Declare 2 MiB on non-upload route without sending the body -> must get 413 immediately
+                let req: str = "POST /api/offer HTTP/1.1\r\nHost: 127.0.0.1:$port\r\nContent-Length: 2097152\r\n\r\n"
+                std.sys.Net.send(client, std.bytes.of_str(req).view_of())?
+                let resp: str = recv_http_response(client)?
+                assert resp.starts_with("HTTP/1.1 413 Payload Too Large\r\n")
+                assert resp.contains("PAYLOAD_TOO_LARGE")
+            }
+            if client_res is .Err(_) {
+                std.tasks.Task.cancel(move server_task)
+                client_res?
+            } else {
+                let srv_res = std.tasks.Task.join_ok(move server_task)
+                assert srv_res is .Ok(_)
+            }
+        }
+    }
+}

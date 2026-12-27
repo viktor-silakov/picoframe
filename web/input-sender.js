@@ -225,7 +225,7 @@ export function inputSender(channel, mouseChannel) {
     if (settleStage < settleSchedule.length) {
       if ((mouseChannel.bufferedAmount || 0) === 0 && (channel.bufferedAmount || 0) === 0) {
         settleNeedsFlush = false;
-        sendMoveRaw(mouseChannel, settleMove);
+        if (!sendMoveRaw(mouseChannel, settleMove)) return;
       } else {
         settleNeedsFlush = true;
       }
@@ -254,7 +254,13 @@ export function inputSender(channel, mouseChannel) {
       if (target === mouseChannel) lastSendStart = performance.now();
       else lastRelSendStart = performance.now();
     }
-    target.send(moveBuf);
+    try {
+      target.send(moveBuf);
+    } catch {
+      clearMovePending();
+      cancelSettle();
+      return false;
+    }
     lastSentX = ux;
     lastSentY = uy;
     lastSentMods = mods;
@@ -265,6 +271,7 @@ export function inputSender(channel, mouseChannel) {
     } else {
       unreliableSinceBarrier = false;
     }
+    return true;
   }
   function sendMove(target, event) {
     const ux = toU16(event.x);
@@ -272,10 +279,10 @@ export function inputSender(channel, mouseChannel) {
     const mods = (event.modifiers || 0) & 0xff;
     const isReliable = target === channel;
     const atEdge = ux === 0 || ux === 65535 || uy === 0 || uy === 65535;
-    if (!atEdge && ux === lastSentX && uy === lastSentY && mods === lastSentMods && (!isReliable || lastSentOnReliable)) return;
+    if (!atEdge && ux === lastSentX && uy === lastSentY && mods === lastSentMods && (!isReliable || lastSentOnReliable)) return true;
     const hadPrevPos = lastSentX >= 0;
     const jumped = target === mouseChannel && isLargeJump(event);
-    sendMoveRaw(target, event);
+    if (!sendMoveRaw(target, event)) return false;
     const now = performance.now();
     if (target === mouseChannel) {
       const idleJump = jumped && (!hadPrevPos || now - lastMoveTime >= SETTLE_JUMP_IDLE_MS);
@@ -291,6 +298,7 @@ export function inputSender(channel, mouseChannel) {
       lastDragMoveTime = now;
       cancelSettle();
     }
+    return true;
   }
   function sendButton(event) {
     const ux = toU16(event.x);
@@ -302,12 +310,18 @@ export function inputSender(channel, mouseChannel) {
     buttonView.setUint16(3, ux, true);
     buttonView.setUint16(5, uy, true);
     buttonView.setUint32(7, nextPointerSeq(), true);
-    channel.send(buttonBuf);
+    try {
+      channel.send(buttonBuf);
+    } catch {
+      cancelPending();
+      return false;
+    }
     lastSentX = ux;
     lastSentY = uy;
     lastSentMods = mods;
     lastSentOnReliable = true;
     unreliableSinceBarrier = false;
+    return true;
   }
   function sendWheel(event) {
     const hasCoords = Number.isFinite(event.x) && Number.isFinite(event.y);
@@ -319,21 +333,37 @@ export function inputSender(channel, mouseChannel) {
     wheelView.setUint16(5, hasCoords ? toU16(event.y) : 0, true);
     wheelView.setFloat32(7, event.dx || 0, true);
     wheelView.setFloat32(11, event.dy || 0, true);
-    channel.send(wheelBuf);
+    try {
+      channel.send(wheelBuf);
+    } catch {
+      pendingWheel = null;
+      if (wheelPaceTimer) {
+        clearTimeout(wheelPaceTimer);
+        wheelPaceTimer = 0;
+      }
+      return false;
+    }
     if (hasCoords) {
       lastSentX = -1;
       lastSentY = -1;
       lastSentOnReliable = false;
     }
+    return true;
   }
   function sendKey(event) {
     const { written } = textEncoder.encodeInto(event.code, keyBytes.subarray(4, 259));
-    if (written === 0) return;
+    if (written === 0) return false;
     keyBytes[0] = event.action === 'down' ? BIN_KEY_DOWN : BIN_KEY_UP;
     keyBytes[1] = (event.modifiers || 0) & 0xff;
     keyBytes[2] = event.repeat ? 1 : 0;
     keyBytes[3] = written;
-    channel.send(keyBytes.subarray(0, 4 + written));
+    try {
+      channel.send(keyBytes.subarray(0, 4 + written));
+    } catch {
+      cancelPending();
+      return false;
+    }
+    return true;
   }
   channel.bufferedAmountLowThreshold = 0;
   if (mouseChannel) mouseChannel.bufferedAmountLowThreshold = 0;
@@ -363,10 +393,13 @@ export function inputSender(channel, mouseChannel) {
     return dx * dx + dy * dy >= JUMP_BYPASS_U16 * JUMP_BYPASS_U16;
   }
   function flushMove(force = false) {
-    if (!pendingMove) return;
+    if (!pendingMove) return true;
     const target = moveChannel(pendingMove);
-    if (target.readyState !== 'open') return;
-    if (!force && !canSendMove(target)) return;
+    if (target.readyState !== 'open') {
+      clearMovePending();
+      return false;
+    }
+    if (!force && !canSendMove(target)) return true;
     const isReliable = target !== mouseChannel;
     const now = performance.now();
     const elapsed = now - (isReliable ? lastDragMoveTime : lastMoveTime);
@@ -378,7 +411,7 @@ export function inputSender(channel, mouseChannel) {
           flushMove();
         }, Math.max(0.5, interval - elapsed));
       }
-      return;
+      return true;
     }
     if (movePaceTimer) {
       clearTimeout(movePaceTimer);
@@ -386,18 +419,26 @@ export function inputSender(channel, mouseChannel) {
     }
     const ev = pendingMove;
     pendingMove = null;
-    sendMove(target, ev);
+    return sendMove(target, ev);
   }
   function flushWheel(force = false) {
-    if (!pendingWheel || channel.readyState !== 'open') return;
-    if (!force && (channel.bufferedAmount || 0) > 0) return;
+    if (!pendingWheel) return true;
+    if (channel.readyState !== 'open') {
+      pendingWheel = null;
+      if (wheelPaceTimer) {
+        clearTimeout(wheelPaceTimer);
+        wheelPaceTimer = 0;
+      }
+      return false;
+    }
+    if (!force && (channel.bufferedAmount || 0) > 0) return true;
     if (wheelPaceTimer) {
       clearTimeout(wheelPaceTimer);
       wheelPaceTimer = 0;
     }
     const ev = pendingWheel;
     pendingWheel = null;
-    sendWheel(ev);
+    return sendWheel(ev);
   }
   channel.onbufferedamountlow = () => {
     if (lastRelSendStart > 0) {
@@ -508,8 +549,7 @@ export function inputSender(channel, mouseChannel) {
         flushMove(true);
       }
       pendingMove = event;
-      flushMove();
-      return true;
+      return flushMove();
     }
     if (channel.readyState !== 'open') return false;
     if (event.type === 'wheel') {
@@ -525,7 +565,7 @@ export function inputSender(channel, mouseChannel) {
         pendingWheel = event;
       }
       if ((channel.bufferedAmount || 0) === 0) {
-        flushWheel();
+        return flushWheel();
       } else if (!wheelPaceTimer) {
         wheelPaceTimer = setTimeout(() => {
           wheelPaceTimer = 0;
@@ -540,7 +580,7 @@ export function inputSender(channel, mouseChannel) {
         dragArrivalEmaMs = 12.0;
       }
       flushWheel(true);
-      sendButton(event);
+      return sendButton(event);
     } else if (
       event.type === 'key' &&
       (event.action === 'down' || event.action === 'up') &&
@@ -550,7 +590,7 @@ export function inputSender(channel, mouseChannel) {
     ) {
       flushMoveReliable();
       flushWheel(true);
-      sendKey(event);
+      return sendKey(event);
     } else if (event.type === 'magnify') {
       flushMoveReliable();
       flushWheel(true);
@@ -564,7 +604,12 @@ export function inputSender(channel, mouseChannel) {
       view.setUint16(3, hasPos ? toU16(event.x) : 0, true);
       view.setUint16(5, hasPos ? toU16(event.y) : 0, true);
       view.setFloat32(7, Number.isFinite(event.amount) ? event.amount : 0, true);
-      channel.send(buf);
+      try {
+        channel.send(buf);
+      } catch {
+        cancelPending();
+        return false;
+      }
     } else if (event.type === 'text' && typeof event.text === 'string' && event.text.length > 0) {
       flushMoveReliable();
       flushWheel(true);
@@ -575,12 +620,22 @@ export function inputSender(channel, mouseChannel) {
         view.setUint8(0, BIN_TEXT);
         view.setUint16(1, encoded.byteLength, true);
         new Uint8Array(buf, 3).set(encoded);
-        channel.send(buf);
+        try {
+          channel.send(buf);
+        } catch {
+          cancelPending();
+          return false;
+        }
       }
     } else if (event.type === 'sas') {
       flushMoveReliable();
       flushWheel(true);
-      channel.send('sas');
+      try {
+        channel.send('sas');
+      } catch {
+        cancelPending();
+        return false;
+      }
     }
     return true;
   };

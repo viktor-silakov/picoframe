@@ -7,6 +7,7 @@ pub const MAX_PROBED_FOLDERS: u64 = 64
 pub const PROBED_TTL_MS: u64 = 900000
 pub const MAX_SEGMENTS: u64 = 32
 pub const MAX_DOWNLOADS: u64 = 64
+pub const MAX_DOWNLOAD_BYTES: u64 = 67108864
 pub const MAX_EXPORT_FILES: u64 = 16
 pub const MAX_SCAN_URIS: u64 = 64
 pub const MAX_NAME_LEN: u64 = 255

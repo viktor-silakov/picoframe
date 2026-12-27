@@ -97,11 +97,11 @@ test "parse_cli_args handles version, displays, qr, wake, and start flags" {
     let w_args: Vec<str> = Vec.new()
     w_args.push("wake")
     w_args.push("AA:BB:CC:DD:EE:FF")
-    w_args.push("192.168.1.255")
+    w_args.push("192.0.2.255")
     let w_parsed = parse_cli_args(w_args)
     assert w_parsed.cmd == "wake"
     assert w_parsed.mac_addr == "AA:BB:CC:DD:EE:FF"
-    assert w_parsed.broadcast_ip == "192.168.1.255"
+    assert w_parsed.broadcast_ip == "192.0.2.255"
 
     let s_args: Vec<str> = Vec.new()
     s_args.push("start")
@@ -284,7 +284,7 @@ test "handle_http_request serves status, device, auth, offer SDP answer, and sta
             offer_bytes.view_of(),
             web_dir,
             "secret42",
-            "10.20.30.40",
+            "198.51.100.40",
         )
         assert offer_resp.status == 200i64
         let offer_txt: str = std.text.from_utf8_slice(offer_resp.body.view_of())?
@@ -295,7 +295,7 @@ test "handle_http_request serves status, device, auth, offer SDP answer, and sta
         assert ans_sdp.contains("a=fingerprint:sha-256 ")
         assert ans_sdp.contains("a=ice-ufrag:")
         assert ans_sdp.contains("a=ice-pwd:")
-        assert ans_sdp.contains("10.20.30.40")
+        assert ans_sdp.contains("198.51.100.40")
 
         // Direct bootstrap /T/<token> and /t/<token>
         let boot_ok = handle_http_request(t_make_req("GET", "/T/secret42", "", ""), empty_body, web_dir, "secret42", "127.0.0.1")
@@ -587,7 +587,7 @@ test "peers, direct settings persistence, drop-target, direct auth gating, and 0
             false,
             7444u16,
             "directtok",
-            "192.168.1.50",
+            "192.0.2.50",
             "",
             settings_path,
             dir.path(),
@@ -786,7 +786,7 @@ test "compute_adapted_bitrate_kbps enforces clamping and 10 percent hysteresis" 
     }
 }
 
-test "bwe adaptation updates session bitrate on 62nd host_tick and stream update" {
+test "bwe adaptation updates session bitrate on 1s monotonic host_tick_at and stream update" {
     provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_bwe")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -819,18 +819,13 @@ test "bwe adaptation updates session bitrate on 62nd host_tick and stream update
         assert state.sessions[0].applied_bitrate_kbps == 10000u32
         assert state.sessions[0].max_bitrate_kbps == 10000u32
 
-        // Tick 61 times: not yet at 62nd tick, applied_bitrate_kbps stays 10000
-        let i: u64 = 0u64
-        while i < 61u64 {
-            host_tick(mut state)
-            i = i + 1u64
-        }
-        assert state.tick_count == 61u64
+        let bwe_due: u64 = state.next_bwe_ns
+        // 1 ms before 1s interval: applied_bitrate_kbps stays 10000
+        assert host_tick_at(mut state, bwe_due - 1_000_000u64)
         assert state.sessions[0].applied_bitrate_kbps == 10000u32
 
-        // 62nd tick runs BWE adaptation (initial RtcSession BWE target is 4000 kbps)
-        host_tick(mut state)
-        assert state.tick_count == 62u64
+        // At 1s monotonic boundary: BWE adaptation runs (initial RtcSession BWE target is 4000 kbps)
+        assert host_tick_at(mut state, bwe_due)
         assert state.sessions[0].applied_bitrate_kbps == 4000u32
         assert state.sessions[0].bitrate_kbps == 4000u32
         assert state.sessions[0].max_bitrate_kbps == 10000u32
@@ -926,29 +921,21 @@ test "build_link_json formats expected fields and host_tick handles idle exit" {
         defer host_state_close(move state)
 
         state.idle_exit_secs = 1u64
-        let i: u64 = 0u64
-        while i < 499u64 {
-            assert host_tick(mut state)
-            i = i + 1u64
-        }
-        assert state.tick_count == 499u64
-        assert !host_tick(mut state)
-        assert state.tick_count == 500u64
+        let base_ns: u64 = state.last_active_ns
+        assert host_tick_at(mut state, base_ns + 999_000_000u64)
+        assert !host_tick_at(mut state, base_ns + 1_000_000_000u64)
 
-        // An HTTP request resets the idle timer
+        // An HTTP request resets the monotonic idle timer
         let empty_body: [u8; 0] = []
         let cs_resp = host_handle_request(mut state, t_make_req("GET", "/api/control-state", "", ""), empty_body, false)
         assert cs_resp.status == 200i64
-        let j: u64 = 0u64
-        while j < 499u64 {
-            assert host_tick(mut state)
-            j = j + 1u64
-        }
-        assert !host_tick(mut state)
+        let reset_ns: u64 = state.last_active_ns
+        assert host_tick_at(mut state, reset_ns + 999_000_000u64)
+        assert !host_tick_at(mut state, reset_ns + 1_000_000_000u64)
     }
 }
 
-test "dead-peer session reaper closes stale session after 60000 ticks and offer emits tcpCandidatePort" {
+test "dead-peer session reaper closes stale session after 120s monotonic wall time and offer emits tcpCandidatePort" {
     provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_reap")?
         defer std.r#test.TempDir.close_quiet(move dir)
@@ -980,12 +967,12 @@ test "dead-peer session reaper closes stale session after 60000 ticks and offer 
         assert state.sessions.len_linear() == 1u64
         assert state.power_asserted
 
-        // Jump tick_count to 59999 so the next tick is 60000 (120 s at 2 ms/tick)
-        state.tick_count = 59998u64
-        assert host_tick(mut state)
+        // 119.999s -> session still alive; 120.000s -> session reaped
+        let sess_start_ns: u64 = state.sessions[0].last_recv_ns
+        assert host_tick_at(mut state, sess_start_ns + 119_999_000_000u64)
         assert state.sessions.len_linear() == 1u64
 
-        assert host_tick(mut state)
+        assert host_tick_at(mut state, sess_start_ns + 120_000_000_000u64)
         assert state.sessions.len_linear() == 0u64
         assert !state.power_asserted
     }
@@ -1278,5 +1265,439 @@ test "stream forceKeyframe, auto bitrate reset and engineer stats fields" {
         assert t_field_str(stats_val, "codec") == "h264"
         assert t_field_i64(stats_val, "fps") == 60i64
         assert t_field_i64(stats_val, "maxBitrateKbps") == 30000i64
+    }
+}
+
+priv fn t_make_raw_req(method: str, path: str, hdrs: str) -> Request {
+    let raw_req: str = "$method $path HTTP/1.1\r\n$hdrs\r\n"
+    match parse_request_head(raw_req, "127.0.0.1", 12345u16) {
+        .Ok(r) => r,
+        .Err(_) => {
+            assert false
+            Request {
+                method: method,
+                raw_target: "/",
+                path: "/",
+                query: "",
+                version: "HTTP/1.1",
+                peer_ip: "127.0.0.1",
+                peer_port: 12345u16,
+                headers: Vec.new<Header>(),
+                content_length: -1,
+                chunked: false,
+                keep_alive: true,
+                is_head: false,
+            }
+        }
+    }
+}
+
+test "S2-P0-1: Host, Origin, Sec-Fetch-Site, and Content-Type CSRF guards" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_csrf")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state: HostState = host_state_new(
+            dir.path(),
+            true,
+            7444u16,
+            "",
+            "192.0.2.50",
+            "https://box.example.ts.net:7443",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+
+        // DNS rebinding Host rejected with 403
+        let bad_host = host_handle_request(mut state, t_make_raw_req("GET", "/api/status", "Host: evil.example:17581\r\n"), empty_body, false)
+        assert bad_host.status == 403i64
+
+        // Allowed Host values succeed (loopback, IPv6 loopback, advertised IP, Tailscale DNS)
+        assert host_handle_request(mut state, t_make_raw_req("GET", "/api/status", "Host: 127.0.0.1:17581\r\n"), empty_body, false).status == 200i64
+        assert host_handle_request(mut state, t_make_raw_req("GET", "/api/status", "Host: [::1]:17581\r\n"), empty_body, false).status == 200i64
+        assert host_handle_request(mut state, t_make_raw_req("GET", "/api/status", "Host: 192.0.2.50:7444\r\n"), empty_body, false).status == 200i64
+        assert host_handle_request(mut state, t_make_raw_req("GET", "/api/status", "Host: box.example.ts.net:7443\r\n"), empty_body, false).status == 200i64
+
+        // Sec-Fetch-Site: cross-site rejected with 403
+        let cross_site = host_handle_request(
+            mut state,
+            t_make_raw_req("GET", "/api/status", "Host: 127.0.0.1:17581\r\nSec-Fetch-Site: cross-site\r\n"),
+            empty_body,
+            false,
+        )
+        assert cross_site.status == 403i64
+
+        // Origin mismatch / null / missing Host rejected with 403
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("GET", "/api/status", "Host: 127.0.0.1:17581\r\nOrigin: http://evil.example\r\n"),
+            empty_body,
+            false,
+        ).status == 403i64
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("GET", "/api/status", "Host: 127.0.0.1:17581\r\nOrigin: null\r\n"),
+            empty_body,
+            false,
+        ).status == 403i64
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("GET", "/api/status", "Origin: http://127.0.0.1:17581\r\n"),
+            empty_body,
+            false,
+        ).status == 403i64
+
+        // Matching Origin succeeds on GET
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("GET", "/api/status", "Host: 127.0.0.1:17581\r\nOrigin: http://127.0.0.1:17581\r\n"),
+            empty_body,
+            false,
+        ).status == 200i64
+
+        // CORS-safelisted Content-Type rejected with 415 on mutating API endpoints
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("POST", "/api/control-state", "Host: 127.0.0.1:17581\r\nContent-Type: text/plain\r\n"),
+            empty_body,
+            false,
+        ).status == 415i64
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("POST", "/api/control-state", "Host: 127.0.0.1:17581\r\nContent-Type: application/x-www-form-urlencoded\r\n"),
+            empty_body,
+            false,
+        ).status == 415i64
+
+        // Browser POST with Origin and no Content-Type rejected with 415; with application/json succeeds
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("POST", "/api/control-state", "Host: 127.0.0.1:17581\r\nOrigin: http://127.0.0.1:17581\r\n"),
+            empty_body,
+            false,
+        ).status == 415i64
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("POST", "/api/control-state", "Host: 127.0.0.1:17581\r\nOrigin: http://127.0.0.1:17581\r\nContent-Type: application/json\r\n"),
+            empty_body,
+            false,
+        ).status == 200i64
+
+        // Upload with Origin requires custom header (X-Filename/X-Destination/etc.)
+        let payload: Vec<u8> = std.bytes.of_str("data")
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("POST", "/api/files/upload", "Host: 127.0.0.1:17581\r\nOrigin: http://127.0.0.1:17581\r\nContent-Type: text/plain\r\n"),
+            payload.view_of(),
+            false,
+        ).status == 403i64
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("POST", "/api/files/upload", "Host: 127.0.0.1:17581\r\nOrigin: http://127.0.0.1:17581\r\nX-Filename: ok.txt\r\n"),
+            payload.view_of(),
+            false,
+        ).status == 200i64
+
+        // Browser DELETE /api/sessions/<id> with Origin and no Content-Type is allowed (reaches route handler -> 404 for unknown ID)
+        assert host_handle_request(
+            mut state,
+            t_make_raw_req("DELETE", "/api/sessions/does-not-exist", "Host: 127.0.0.1:17581\r\nOrigin: http://127.0.0.1:17581\r\n"),
+            empty_body,
+            false,
+        ).status == 404i64
+    }
+}
+
+test "S2-P0-2 and S2-P1-4: primary auth enforcement and POST /api/direct guard" {
+    assert !compute_primary_auth_required("127.0.0.1", "")
+    assert !compute_primary_auth_required("::1", "")
+    assert !compute_primary_auth_required("localhost", "")
+    assert compute_primary_auth_required("127.0.0.1", "tok123")
+    assert compute_primary_auth_required("0.0.0.0", "")
+    assert compute_primary_auth_required("192.0.2.10", "")
+
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_auth")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state: HostState = host_state_new(
+            dir.path(),
+            true,
+            7444u16,
+            "primtok99",
+            "192.0.2.10",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+        state.require_primary_auth = true
+
+        let empty_body: [u8; 0] = []
+        // Primary listener now requires auth when require_primary_auth == true
+        assert host_handle_request(mut state, t_make_req("GET", "/api/status", "", ""), empty_body, false).status == 401i64
+        assert host_handle_request(mut state, t_make_req("GET", "/api/status", "", "tr_direct=primtok99"), empty_body, false).status == 200i64
+        assert host_handle_request(mut state, t_make_req("GET", "/api/status", "token=primtok99", ""), empty_body, false).status == 200i64
+
+        // S2-P1-4: POST /api/direct is rejected with 403 on direct listener even when authenticated
+        let dir_body: Vec<u8> = std.bytes.of_str("{\"enabled\":true,\"port\":8444}")
+        assert host_handle_request(mut state, t_make_req("POST", "/api/direct", "", "tr_direct=primtok99"), dir_body.view_of(), true).status == 403i64
+    }
+}
+
+test "S2-P0-3: upload and download reject symlink traversal and out-of-root escapes" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_sym")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let dl_dir: str = dir.join("Downloads")?
+        let out_dir: str = dir.join("Outside")?
+        std.sys.Fs.make_dir_all(dl_dir)?
+        std.sys.Fs.make_dir_all(out_dir)?
+
+        let secret_file: str = "$out_dir/secret.txt"
+        std.sys.write_text(secret_file, "ORIGINAL_SECRET")?
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            7444u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dl_dir,
+            dl_dir,
+        )
+        defer host_state_close(move state)
+
+        // 1. Symlink directory inside Downloads -> Outside must be rejected
+        let sym_sub: str = "$dl_dir/escape"
+        std.sys.Fs.symlink(out_dir, sym_sub)?
+        let payload: Vec<u8> = std.bytes.of_str("OVERWRITTEN")
+        let req_dir_sym = t_make_req_with_headers(
+            "POST",
+            "/api/files/upload",
+            "",
+            "X-Filename: pwn.txt\r\nX-Relative-Path: escape/pwn.txt\r\nX-Destination: downloads\r\n",
+        )
+        assert host_handle_request(mut state, req_dir_sym, payload.view_of(), false).status == 400i64
+        assert !(std.sys.Fs.exists("$out_dir/pwn.txt")?)
+
+        // 2. Symlink leaf file inside Downloads -> Outside/secret.txt must be rejected
+        let sym_leaf: str = "$dl_dir/link.txt"
+        std.sys.Fs.symlink(secret_file, sym_leaf)?
+        let req_leaf_sym = t_make_req_with_headers(
+            "POST",
+            "/api/files/upload",
+            "",
+            "X-Filename: link.txt\r\nX-Destination: downloads\r\n",
+        )
+        assert host_handle_request(mut state, req_leaf_sym, payload.view_of(), false).status == 400i64
+        assert std.sys.Fs.read_text(secret_file)? == "ORIGINAL_SECRET"
+
+        // 3. Download token whose target is swapped to a symlink -> Outside/secret.txt must be rejected
+        let ok_req = t_make_req_with_headers(
+            "POST",
+            "/api/files/upload",
+            "",
+            "X-Filename: legit.txt\r\nX-Destination: downloads\r\n",
+        )
+        let ok_resp = host_handle_request(mut state, ok_req, std.bytes.of_str("safe-bytes").view_of(), false)
+        assert ok_resp.status == 200i64
+        let ok_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(ok_resp.body.view_of())?)?
+        let tok: str = t_field_str(ok_val, "token")
+        let legit_path: str = t_field_str(ok_val, "path")
+
+        std.sys.Fs.remove(legit_path)?
+        std.sys.Fs.symlink(secret_file, legit_path)?
+        let empty_body: [u8; 0] = []
+        let dl_sym = host_handle_request(mut state, t_make_req("GET", "/api/files/download", "token=$tok", ""), empty_body, false)
+        assert dl_sym.status == 403i64
+    }
+}
+
+test "S2-P1-2, S2-P1-3, S2-P1-5, S2-P1-6, S2-P1-7, S2-P1-8: caps, peers cache, display refresh, tcp FIFO, redaction, and bounds" {
+    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_p1")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let settings_path: str = dir.join("settings.ini")?
+        let link_path: str = dir.join("link.json")?
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            true,
+            7444u16,
+            "SUPERSECRET99",
+            "192.0.2.10",
+            "",
+            settings_path,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+        state.direct_listening = true
+
+        // S2-P1-7: Startup banner redacts token; secret files written with 0600 permissions
+        let banner: str = format_startup_banner("127.0.0.1", 17581u16, state)
+        assert !banner.contains("SUPERSECRET99")
+        assert banner.contains("/T/<redacted>")
+
+        let cfg = Settings {
+            direct: DirectSettings { enabled: true, has_enabled: true, port: 7444i64, token: "SUPERSECRET99" },
+            share_tab_is_direct: true,
+        }
+        save_settings_file(settings_path, cfg)?
+        let st_set: std.sys.Stat = std.sys.Fs.stat(settings_path)?
+        assert (st_set.mode & 0x1FFu16) == 384u16
+
+        write_link_file(link_path, "{\"token\":\"SUPERSECRET99\"}")?
+        let st_link: std.sys.Stat = std.sys.Fs.stat(link_path)?
+        assert (st_link.mode & 0x1FFu16) == 384u16
+
+        // S2-P1-8: Display bounds validation rejects oversized width/height/refreshRate and float overflow
+        assert host_handle_request(mut state, t_make_req("POST", "/api/displays", "", ""), std.bytes.of_str("{\"width\":20000,\"height\":1080}").view_of(), false).status == 400i64
+        assert host_handle_request(mut state, t_make_req("POST", "/api/displays", "", ""), std.bytes.of_str("{\"width\":1920,\"height\":1e30}").view_of(), false).status == 400i64
+        assert host_handle_request(mut state, t_make_req("POST", "/api/displays", "", ""), std.bytes.of_str("{\"width\":1920,\"height\":1080,\"refreshRate\":500}").view_of(), false).status == 400i64
+        assert host_handle_request(mut state, t_make_req("POST", "/api/displays/1/mode", "", ""), std.bytes.of_str("{\"width\":99999,\"height\":1080}").view_of(), false).status == 400i64
+        assert host_handle_request(mut state, t_make_req("POST", "/api/displays/1/mode", "", ""), std.bytes.of_str("{\"width\":1920,\"height\":1080,\"refreshRate\":1000}").view_of(), false).status == 400i64
+
+        // S2-P1-8: Huge maxBitrateMbps clamps safely to 200000 kbps without signed i64 overflow
+        let offer_big_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_big_jb.obj_begin()
+        offer_big_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_big_jb.kv_int("fps", 60i64)
+        offer_big_jb.kv_int("maxBitrateMbps", 9223372036854775807i64)
+        offer_big_jb.obj_end()
+        let offer_big_resp = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), std.bytes.of_str(offer_big_jb.take() ?? "{}").view_of(), false)
+        assert offer_big_resp.status == 200i64
+        assert state.sessions[0].bitrate_kbps == 200000u32
+        let sid0: str = state.sessions[0].id.clone()
+        let stream_big_resp = host_handle_request(
+            mut state,
+            t_make_req("POST", "/api/sessions/$sid0/stream", "", ""),
+            std.bytes.of_str("{\"maxBitrateMbps\":9223372036854775807}").view_of(),
+            false,
+        )
+        assert stream_big_resp.status == 200i64
+        assert state.sessions[0].max_bitrate_kbps == 200000u32
+
+        // S2-P1-5: refresh_sessions_for_display updates disp_w/disp_h for matching active sessions
+        let target_did: u32 = state.sessions[0].display_id
+        let upd_displays: Vec<tr_macos.MacDisplay> = Vec.new()
+        upd_displays.push(tr_macos.MacDisplay {
+            id: target_did,
+            width: 1920u32,
+            height: 1080u32,
+            scale_x100: 100u32,
+            hz: 60u32,
+            is_primary: true,
+        })
+        refresh_sessions_for_display(mut state, target_did, upd_displays.view_of(), 0.0, 0.0)
+        assert state.sessions[0].disp_w == 1920.0
+        assert state.sessions[0].disp_h == 1080.0
+
+        // S2-P1-3: GET /api/peers serves cached JSON immediately while sessions are active (even if expired)
+        state.cached_peers_json = "[{\"hostName\":\"cached-peer\",\"online\":true}]"
+        state.cached_peers_ns = 0u64
+        let empty_body: [u8; 0] = []
+        let peers_resp = host_handle_request(mut state, t_make_req("GET", "/api/peers", "", ""), empty_body, false)
+        assert peers_resp.status == 200i64
+        assert std.text.from_utf8_slice(peers_resp.body.view_of())? == "[{\"hostName\":\"cached-peer\",\"online\":true}]"
+
+        // S2-P1-6: poll_tcp_media_accept attaches in FIFO order (oldest first) and never clobbers existing tcp_conn
+        let tl: std.os.Fd = tr_http_server.bind_listener("127.0.0.1", 0u16)?
+        let tp: u16 = std.sys.Net.local_port(tl) ?? 0u16
+        let old_tl: Option<std.os.Fd> = std.mem.replace(mut state.tcp_media_listener, .Some(move tl))
+        match move old_tl {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => {}
+        }
+        state.tcp_media_port = tp
+
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.kv_int("fps", 60i64)
+        offer_jb.obj_end()
+        let offer_bytes: Vec<u8> = std.bytes.of_str(offer_jb.take() ?? "{}")
+        let r_second = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert r_second.status == 200i64
+        let sid1: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r_second.body.view_of())?)?, "sessionID")
+
+        let c1: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(tp), .None)?
+        defer std.sys.Net.close_quiet(move c1)
+        assert host_tick(mut state)
+        // First TCP connect attaches to oldest session (sid0), NOT newest (sid1)
+        match find_session_index(state.sessions, sid0) {
+            .Some(i0) => assert state.sessions[i0].rtc.tcp_conn.is_some(),
+            .None => assert false,
+        }
+        match find_session_index(state.sessions, sid1) {
+            .Some(i1) => assert state.sessions[i1].rtc.tcp_conn.is_none(),
+            .None => assert false,
+        }
+        // Second TCP connect attaches to sid1
+        let c2: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(tp), .None)?
+        defer std.sys.Net.close_quiet(move c2)
+        assert host_tick(mut state)
+        match find_session_index(state.sessions, sid1) {
+            .Some(i1) => assert state.sessions[i1].rtc.tcp_conn.is_some(),
+            .None => assert false,
+        }
+        // Third TCP connect is cleanly closed without error when all sessions already have tcp_conn
+        let c3: std.os.Fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(tp), .None)?
+        defer std.sys.Net.close_quiet(move c3)
+        assert host_tick(mut state)
+
+        // S2-P1-2: Session cap (12) evicts oldest unestablished, and returns 503 when all 12 are established
+        while state.sessions.len_linear() < MAX_ACTIVE_SESSIONS {
+            let r_fill = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+            assert r_fill.status == 200i64
+        }
+        assert state.sessions.len_linear() == MAX_ACTIVE_SESSIONS
+        // 13th offer evicts oldest unestablished (sid0)
+        let r_evict = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert r_evict.status == 200i64
+        assert state.sessions.len_linear() == MAX_ACTIVE_SESSIONS
+        assert find_session_index(state.sessions, sid0) is .None
+
+        // Mark all 12 sessions established -> 13th offer returns 503 TOO_MANY_SESSIONS
+        let marked: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
+        while state.sessions.len_linear() > 0u64 {
+            match (try Vec.pop_linear(mut state.sessions)) {
+                .Ok(s) => {
+                    s.rtc.dtls.established = true
+                    marked.push_linear(move s)
+                }
+                .Err(_) => break,
+            }
+        }
+        let drained_m: Vec<ActiveSession> = std.mem.replace(mut state.sessions, move marked)
+        Vec.drain_with(move drained_m) { move s => close_active_session(move s) }
+
+        let r_full = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_bytes.view_of(), false)
+        assert r_full.status == 503i64
+
+        // S2-P1-2: download_tokens capped at MAX_DOWNLOADS (64) with FIFO eviction
+        let first_tok: str = ""
+        let last_tok: str = ""
+        let ui: u64 = 0u64
+        while ui < MAX_DOWNLOADS + 1u64 {
+            let ureq = t_make_req_with_headers("POST", "/api/files/upload", "", "X-Filename: f${ui}.txt\r\n")
+            let uresp = host_handle_request(mut state, ureq, std.bytes.of_str("x").view_of(), false)
+            assert uresp.status == 200i64
+            let tok_u: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(uresp.body.view_of())?)?, "token")
+            if ui == 0u64 {
+                first_tok = tok_u.clone()
+            }
+            last_tok = tok_u
+            ui = ui + 1u64
+        }
+        assert state.download_tokens.len() == MAX_DOWNLOADS
+        assert host_handle_request(mut state, t_make_req("GET", "/api/files/download", "token=$first_tok", ""), empty_body, false).status == 404i64
+        assert host_handle_request(mut state, t_make_req("GET", "/api/files/download", "token=$last_tok", ""), empty_body, false).status == 200i64
     }
 }

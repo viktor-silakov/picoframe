@@ -30,6 +30,8 @@ pub const DTLS_CIPHER_ECDHE_ECDSA_AES_128_GCM_SHA256: u16 = 0xC02B
 pub const DTLS_SRTP_AES128_CM_HMAC_SHA1_80: u16 = 0x0001
 pub const DTLS_GCM_TAG_LEN: u64 = 16
 pub const DTLS_GCM_EXPLICIT_NONCE_LEN: u64 = 8
+pub const MAX_DTLS_HS_MSG_LEN: u64 = 16384
+pub const MAX_DTLS_TRANSCRIPT_LEN: u64 = 32768
 
 const CC_ENCRYPT: u32 = 0
 const CC_ALG_AES: u32 = 0
@@ -97,6 +99,17 @@ pub extern service DtlsCryptoSys {
         @ptr peer_pub65: [u8],
         @ptr mut shared32_out: [u8],
     ) -> i32 = "tr_p256_ecdh";
+
+    fn tr_p256_verify_cert_sig(
+        @ptr cert_der: [u8],
+        cert_len: std.ffi.CSize,
+        hash_alg: u8,
+        sig_alg: u8,
+        @ptr msg: [u8],
+        msg_len: std.ffi.CSize,
+        @ptr sig: [u8],
+        sig_len: std.ffi.CSize,
+    ) -> i32 = "tr_p256_verify_cert_sig";
 }
 
 @derive(Copy, std.Eq, std.Show)
@@ -146,6 +159,7 @@ pub struct DtlsServer {
     pub fingerprint: str,
     pub srtp_keys: Option<SrtpKeyMaterial>,
     pub peer_cert_der: Vec<u8>,
+    pub expected_fingerprint: str,
     priv identity_handle: i32,
     priv ecdhe_handle: i32,
     priv cookie_secret: [u8; 32],
@@ -160,12 +174,20 @@ pub struct DtlsServer {
     priv server_epoch1_seq: u64,
     priv send_hs_seq: u16,
     priv client_ccs_received: bool,
+    priv cke_received: bool,
+    priv cert_received: bool,
+    priv peer_cert_verified: bool,
+    priv cert_verify_received: bool,
     priv use_ems: bool,
     priv transcript: std.bytes.Bytes,
     priv frag: HsFragState,
     priv replay_init: bool,
     priv replay_max_seq: u64,
     priv replay_mask: u64,
+    priv recv_hs_seq_mask: u64,
+    priv flight4_hs: Vec<Vec<u8>>,
+    priv flight6_fin_hs: Vec<u8>,
+    priv client_finished_verify: [u8; 12],
 }
 
 // ---- Low-level byte & crypto primitives ----
@@ -648,14 +670,110 @@ priv fn wrap_dtls_record(ct: u8, epoch: u16, seq: u64, payload: [u8]) -> Vec<u8>
     std.bytes.Bytes.into_vec(move b)
 }
 
-priv fn emit_plain_hs_record(mut srv: DtlsServer, msg_type: u8, msg_seq: u16, body: [u8], append_transcript: bool) -> Vec<u8> {
+priv fn append_transcript(mut srv: DtlsServer, hs: [u8]) fails { DtlsError } {
+    if srv.transcript.len() + hs.len() > MAX_DTLS_TRANSCRIPT_LEN {
+        fail DtlsError.InvalidHandshake
+    }
+    srv.transcript.push_bytes(hs)
+}
+
+priv fn hs_seq_seen(srv: DtlsServer, msg_seq: u16) -> bool {
+    if msg_seq >= 64 {
+        return false
+    }
+    ((srv.recv_hs_seq_mask >> msg_seq.to_u64()) & 1) != 0
+}
+
+priv fn hs_seq_mark(mut srv: DtlsServer, msg_seq: u16) {
+    if msg_seq < 64 {
+        srv.recv_hs_seq_mask = srv.recv_hs_seq_mask | (1u64 << msg_seq.to_u64())
+    }
+}
+
+priv fn normalize_fingerprint(fp: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(fp)
+    let start: u64 = 0
+    let end: u64 = raw.len()
+    while start < end && (raw[start] == 0x20 || raw[start] == 0x09 || raw[start] == 0x0D || raw[start] == 0x0A) {
+        start = start + 1
+    }
+    while end > start && (raw[end - 1] == 0x20 || raw[end - 1] == 0x09 || raw[end - 1] == 0x0D || raw[end - 1] == 0x0A) {
+        end = end - 1
+    }
+    // Strip optional case-insensitive "sha-256 " prefix (8 bytes)
+    if end - start >= 8 {
+        let p0: u8 = raw[start]
+        let p1: u8 = raw[start + 1]
+        let p2: u8 = raw[start + 2]
+        let p3: u8 = raw[start + 3]
+        let p4: u8 = raw[start + 4]
+        let p5: u8 = raw[start + 5]
+        let p6: u8 = raw[start + 6]
+        let p7: u8 = raw[start + 7]
+        let is_s: bool = p0 == 0x73 || p0 == 0x53
+        let is_h: bool = p1 == 0x68 || p1 == 0x48
+        let is_a: bool = p2 == 0x61 || p2 == 0x41
+        if is_s && is_h && is_a && p3 == 0x2D && p4 == 0x32 && p5 == 0x35 && p6 == 0x36 && p7 == 0x20 {
+            start = start + 8
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let i: u64 = start
+    while i < end {
+        let c: u8 = raw[i]
+        if c >= 0x61 && c <= 0x7A {
+            out.push_byte(c - 32)
+        } else {
+            out.push_byte(c)
+        }
+        i = i + 1
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn ct_fingerprint_eq(actual: str, expected_norm: str) -> bool {
+    let a: Vec<u8> = std.bytes.of_str(actual)
+    let b: Vec<u8> = std.bytes.of_str(expected_norm)
+    if a.len() == 0 || a.len() != b.len() {
+        return false
+    }
+    ct_eq(a, b, a.len())
+}
+
+priv fn emit_plain_hs_record(mut srv: DtlsServer, msg_type: u8, msg_seq: u16, body: [u8], append_to_transcript: bool) -> Vec<u8> fails { DtlsError } {
     let hs: Vec<u8> = wrap_hs_msg(msg_type, msg_seq, body)
-    if append_transcript {
-        srv.transcript.push_bytes(hs)
+    if append_to_transcript {
+        append_transcript(mut srv, hs)?
     }
     let rec: Vec<u8> = wrap_dtls_record(DTLS_CT_HANDSHAKE, 0, srv.server_epoch0_seq, hs)
     srv.server_epoch0_seq = srv.server_epoch0_seq + 1
     rec
+}
+
+priv fn emit_cached_flight4(mut srv: DtlsServer, mut out_dgrams: Vec<Vec<u8>>) {
+    let i: u64 = 0
+    while i < srv.flight4_hs.len() {
+        let rec: Vec<u8> = wrap_dtls_record(DTLS_CT_HANDSHAKE, 0, srv.server_epoch0_seq, srv.flight4_hs[i].view_of())
+        srv.server_epoch0_seq = srv.server_epoch0_seq + 1
+        out_dgrams.push(rec)
+        i = i + 1
+    }
+}
+
+priv fn emit_cached_flight6(mut srv: DtlsServer, mut out_dgrams: Vec<Vec<u8>>) needs { DtlsCryptoSys } fails { DtlsError } {
+    let ccs_payload: [u8; 1] = [1]
+    out_dgrams.push(wrap_dtls_record(DTLS_CT_CHANGE_CIPHER_SPEC, 0, srv.server_epoch0_seq, ccs_payload))
+    srv.server_epoch0_seq = srv.server_epoch0_seq + 1
+
+    out_dgrams.push(encrypt_dtls_record(
+        srv.server_write_key,
+        srv.server_write_iv,
+        DTLS_CT_HANDSHAKE,
+        1,
+        srv.server_epoch1_seq,
+        srv.flight6_fin_hs.view_of(),
+    )?)
+    srv.server_epoch1_seq = srv.server_epoch1_seq + 1
 }
 
 priv fn build_gcm_aad(epoch: u16, seq: u64, ct: u8, ver: u16, plain_len: u64) -> [u8; 13] {
@@ -983,13 +1101,15 @@ priv fn build_server_key_exchange_body(
 }
 
 priv fn build_certificate_request_body() -> Vec<u8> {
-    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(11)
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(13)
     b.push_byte(2)    // 2 cert types
     b.push_byte(0x40) // ecdsa_sign
     b.push_byte(0x01) // rsa_sign
-    b.push_u16_be(4)  // sig algs len
+    b.push_u16_be(6)  // sig algs len
     b.push_byte(4)    // sha256
     b.push_byte(3)    // ecdsa
+    b.push_byte(8)    // rsa_pss_rsae_sha256
+    b.push_byte(4)
     b.push_byte(4)    // sha256
     b.push_byte(1)    // rsa
     b.push_u16_be(0)  // empty CA list
@@ -1056,28 +1176,59 @@ priv fn export_srtp_keys(srv: DtlsServer) -> SrtpKeyMaterial needs { DtlsCryptoS
 
 priv fn handle_hs_message(
     mut srv: DtlsServer,
+    epoch: u16,
     msg_type: u8,
     msg_seq: u16,
     body: [u8],
     mut out_dgrams: Vec<Vec<u8>>,
 ) needs { DtlsCryptoSys } fails { DtlsError } {
-    if msg_type == DTLS_HS_CLIENT_HELLO {
-        if srv.state is .Established {
+    if msg_seq >= 64 {
+        fail DtlsError.InvalidHandshake
+    }
+
+    if srv.state is .Established {
+        // Only authenticated epoch-1 retransmitted Finished may re-emit cached Flight 6.
+        if epoch == 1 && msg_type == DTLS_HS_FINISHED {
+            if body.len() != 12 || !ct_eq(body, srv.client_finished_verify, 12) {
+                fail DtlsError.AuthFailed
+            }
+            emit_cached_flight6(mut srv, mut out_dgrams)?
             return ()
+        }
+        fail DtlsError.InvalidHandshake
+    }
+
+    if msg_type == DTLS_HS_CLIENT_HELLO {
+        if epoch != 0 {
+            fail DtlsError.InvalidHandshake
         }
         let ch: ParsedClientHello = parse_client_hello(body)?
         let expected_cookie: [u8; 32] = compute_cookie(srv.cookie_secret, ch)
         if ch.cookie.len() == 0 {
+            if srv.state is .ServerFlightSent {
+                if ct_eq(ch.random, srv.client_random, 32) {
+                    emit_cached_flight4(mut srv, mut out_dgrams)
+                    return ()
+                }
+                fail DtlsError.InvalidHandshake
+            }
             let hvr: std.bytes.Bytes = std.bytes.Bytes.with_capacity(35)
             hvr.push_u16_be(DTLS12_VERSION)
             hvr.push_byte(32)
             hvr.push_bytes(expected_cookie)
-            out_dgrams.push(emit_plain_hs_record(mut srv, DTLS_HS_HELLO_VERIFY_REQUEST, 0, hvr.view_of(), false))
+            out_dgrams.push(emit_plain_hs_record(mut srv, DTLS_HS_HELLO_VERIFY_REQUEST, 0, hvr.view_of(), false)?)
             srv.state = .HelloVerifySent
             return ()
         }
         if ch.cookie.len() != 32 || !ct_eq(ch.cookie, expected_cookie, 32) {
             fail DtlsError.InvalidCookie
+        }
+        if srv.state is .ServerFlightSent {
+            if ct_eq(ch.random, srv.client_random, 32) {
+                emit_cached_flight4(mut srv, mut out_dgrams)
+                return ()
+            }
+            fail DtlsError.InvalidHandshake
         }
         if !ch.has_cipher_gcm || !ch.has_null_comp {
             fail DtlsError.UnsupportedCipher
@@ -1087,10 +1238,19 @@ priv fn handle_hs_message(
         }
 
         srv.transcript.clear()
-        srv.transcript.push_bytes(wrap_hs_msg(DTLS_HS_CLIENT_HELLO, msg_seq, body))
+        let ch_hs: Vec<u8> = wrap_hs_msg(DTLS_HS_CLIENT_HELLO, msg_seq, body)
+        append_transcript(mut srv, ch_hs)?
         copy_slice(mut srv.client_random, ch.random)
         random_fill(mut srv.server_random)?
         srv.use_ems = ch.has_ems
+        srv.cke_received = false
+        srv.cert_received = false
+        srv.peer_cert_verified = false
+        srv.cert_verify_received = false
+        srv.client_ccs_received = false
+        srv.peer_cert_der = Vec.new()
+        srv.recv_hs_seq_mask = 0
+        hs_seq_mark(mut srv, msg_seq)
 
         if srv.ecdhe_handle > 0 {
             DtlsCryptoSys.tr_p256_keypair_free(srv.ecdhe_handle)
@@ -1111,11 +1271,25 @@ priv fn handle_hs_message(
         let cr_body: Vec<u8> = build_certificate_request_body()
         let empty: [u8; 0] = []
 
-        out_dgrams.push(emit_plain_hs_record(mut srv, DTLS_HS_SERVER_HELLO, 1, sh_body, true))
-        out_dgrams.push(emit_plain_hs_record(mut srv, DTLS_HS_CERTIFICATE, 2, cert_body, true))
-        out_dgrams.push(emit_plain_hs_record(mut srv, DTLS_HS_SERVER_KEY_EXCHANGE, 3, ske_body, true))
-        out_dgrams.push(emit_plain_hs_record(mut srv, DTLS_HS_CERTIFICATE_REQUEST, 4, cr_body, true))
-        out_dgrams.push(emit_plain_hs_record(mut srv, DTLS_HS_SERVER_HELLO_DONE, 5, empty, true))
+        let sh_hs: Vec<u8> = wrap_hs_msg(DTLS_HS_SERVER_HELLO, 1, sh_body)
+        let cert_hs: Vec<u8> = wrap_hs_msg(DTLS_HS_CERTIFICATE, 2, cert_body)
+        let ske_hs: Vec<u8> = wrap_hs_msg(DTLS_HS_SERVER_KEY_EXCHANGE, 3, ske_body)
+        let cr_hs: Vec<u8> = wrap_hs_msg(DTLS_HS_CERTIFICATE_REQUEST, 4, cr_body)
+        let shd_hs: Vec<u8> = wrap_hs_msg(DTLS_HS_SERVER_HELLO_DONE, 5, empty)
+
+        append_transcript(mut srv, sh_hs)?
+        append_transcript(mut srv, cert_hs)?
+        append_transcript(mut srv, ske_hs)?
+        append_transcript(mut srv, cr_hs)?
+        append_transcript(mut srv, shd_hs)?
+
+        srv.flight4_hs = Vec.new()
+        srv.flight4_hs.push(sh_hs)
+        srv.flight4_hs.push(cert_hs)
+        srv.flight4_hs.push(ske_hs)
+        srv.flight4_hs.push(cr_hs)
+        srv.flight4_hs.push(shd_hs)
+        emit_cached_flight4(mut srv, mut out_dgrams)
 
         srv.send_hs_seq = 6
         srv.state = .ServerFlightSent
@@ -1126,69 +1300,135 @@ priv fn handle_hs_message(
         fail DtlsError.InvalidHandshake
     }
 
-    if msg_type == DTLS_HS_CERTIFICATE {
-        srv.transcript.push_bytes(wrap_hs_msg(DTLS_HS_CERTIFICATE, msg_seq, body))
-        if body.len() >= 6 {
-            let list_len: u64 = rd_be24(body, 0)
-            if 3 + list_len <= body.len() && list_len >= 3 {
-                let c_len: u64 = rd_be24(body, 3)
-                if 6 + c_len <= body.len() {
-                    let peer: Vec<u8> = Vec.filled(c_len, 0u8)
-                    copy_slice(mut peer.items.slice_mut(0, c_len), body[6..6 + c_len])
-                    srv.peer_cert_der = peer
-                }
-            }
-        }
-        return ()
-    }
-
-    if msg_type == DTLS_HS_CLIENT_KEY_EXCHANGE {
-        srv.transcript.push_bytes(wrap_hs_msg(DTLS_HS_CLIENT_KEY_EXCHANGE, msg_seq, body))
-        if body.len() != 66 || body[0] != 65 {
-            fail DtlsError.InvalidHandshake
-        }
-        derive_keys_from_cke(mut srv, body[1..66])?
-        return ()
-    }
-
-    if msg_type == DTLS_HS_CERTIFICATE_VERIFY {
-        srv.transcript.push_bytes(wrap_hs_msg(DTLS_HS_CERTIFICATE_VERIFY, msg_seq, body))
-        return ()
-    }
-
     if msg_type == DTLS_HS_FINISHED {
-        if !srv.client_ccs_received || body.len() != 12 {
+        if epoch != 1 || !srv.client_ccs_received || !srv.cke_received || body.len() != 12 {
             fail DtlsError.InvalidHandshake
+        }
+        if srv.expected_fingerprint.len() > 0 && (!srv.peer_cert_verified || !srv.cert_verify_received) {
+            fail DtlsError.AuthFailed
         }
         let hash_client: [u8; 32] = sha256_bytes(srv.transcript.view_of())
         let expected: Vec<u8> = tls_prf_sha256(srv.master_secret, "client finished", hash_client, 12)
         if !ct_eq(body, expected, 12) {
             fail DtlsError.AuthFailed
         }
+        copy_slice(mut srv.client_finished_verify, body)
 
-        srv.transcript.push_bytes(wrap_hs_msg(DTLS_HS_FINISHED, msg_seq, body))
+        append_transcript(mut srv, wrap_hs_msg(DTLS_HS_FINISHED, msg_seq, body))?
+        hs_seq_mark(mut srv, msg_seq)
+
         let hash_server: [u8; 32] = sha256_bytes(srv.transcript.view_of())
         let srv_verify: Vec<u8> = tls_prf_sha256(srv.master_secret, "server finished", hash_server, 12)
 
-        let ccs_payload: [u8; 1] = [1]
-        out_dgrams.push(wrap_dtls_record(DTLS_CT_CHANGE_CIPHER_SPEC, 0, srv.server_epoch0_seq, ccs_payload))
-        srv.server_epoch0_seq = srv.server_epoch0_seq + 1
-
-        let srv_fin_hs: Vec<u8> = wrap_hs_msg(DTLS_HS_FINISHED, srv.send_hs_seq, srv_verify)
+        srv.flight6_fin_hs = wrap_hs_msg(DTLS_HS_FINISHED, srv.send_hs_seq, srv_verify)
         srv.send_hs_seq = srv.send_hs_seq + 1
-        out_dgrams.push(encrypt_dtls_record(
-            srv.server_write_key,
-            srv.server_write_iv,
-            DTLS_CT_HANDSHAKE,
-            1,
-            srv.server_epoch1_seq,
-            srv_fin_hs,
-        )?)
-        srv.server_epoch1_seq = srv.server_epoch1_seq + 1
+        emit_cached_flight6(mut srv, mut out_dgrams)?
 
         srv.srtp_keys = .Some(export_srtp_keys(srv))
         srv.established = true
         srv.state = .Established
+        return ()
+    }
+
+    // All remaining Flight 5 handshake messages arrive on epoch 0 before CCS.
+    if epoch != 0 {
+        fail DtlsError.InvalidHandshake
+    }
+    if hs_seq_seen(srv, msg_seq) {
+        // Ignore duplicate retransmitted Flight 5 handshake message cleanly.
+        return ()
+    }
+    if srv.client_ccs_received {
+        // Reject new epoch-0 handshake messages after ChangeCipherSpec.
+        fail DtlsError.InvalidHandshake
+    }
+
+    if msg_type == DTLS_HS_CERTIFICATE {
+        if srv.cert_received {
+            fail DtlsError.InvalidHandshake
+        }
+        if body.len() < 3 {
+            fail DtlsError.InvalidHandshake
+        }
+        let list_len: u64 = rd_be24(body, 0)
+        if 3 + list_len != body.len() {
+            fail DtlsError.InvalidHandshake
+        }
+        if list_len == 0 {
+            if srv.expected_fingerprint.len() > 0 {
+                fail DtlsError.AuthFailed
+            }
+            srv.peer_cert_der = Vec.new()
+            srv.peer_cert_verified = false
+        } else {
+            if list_len < 3 {
+                fail DtlsError.InvalidHandshake
+            }
+            let c_len: u64 = rd_be24(body, 3)
+            if c_len == 0 || 3 + c_len > list_len || 6 + c_len > body.len() {
+                fail DtlsError.InvalidHandshake
+            }
+            let peer: Vec<u8> = Vec.filled(c_len, 0u8)
+            copy_slice(mut peer.items.slice_mut(0, c_len), body[6..6 + c_len])
+            if srv.expected_fingerprint.len() > 0 {
+                let actual_fp: str = fingerprint_sha256(peer)
+                if !ct_fingerprint_eq(actual_fp, srv.expected_fingerprint) {
+                    fail DtlsError.AuthFailed
+                }
+                srv.peer_cert_verified = true
+            }
+            srv.peer_cert_der = peer
+        }
+        append_transcript(mut srv, wrap_hs_msg(DTLS_HS_CERTIFICATE, msg_seq, body))?
+        srv.cert_received = true
+        hs_seq_mark(mut srv, msg_seq)
+        return ()
+    }
+
+    if msg_type == DTLS_HS_CLIENT_KEY_EXCHANGE {
+        if srv.cke_received {
+            fail DtlsError.InvalidHandshake
+        }
+        if body.len() != 66 || body[0] != 65 {
+            fail DtlsError.InvalidHandshake
+        }
+        append_transcript(mut srv, wrap_hs_msg(DTLS_HS_CLIENT_KEY_EXCHANGE, msg_seq, body))?
+        derive_keys_from_cke(mut srv, body[1..66])?
+        srv.cke_received = true
+        hs_seq_mark(mut srv, msg_seq)
+        return ()
+    }
+
+    if msg_type == DTLS_HS_CERTIFICATE_VERIFY {
+        if srv.cert_verify_received || !srv.cke_received || srv.peer_cert_der.len() == 0 {
+            fail DtlsError.InvalidHandshake
+        }
+        if body.len() < 4 {
+            fail DtlsError.InvalidHandshake
+        }
+        let hash_alg: u8 = body[0]
+        let sig_alg: u8 = body[1]
+        let sig_len: u64 = rd_be16(body, 2).to_u64()
+        if sig_len == 0 || 4 + sig_len != body.len() || srv.transcript.len() == 0 {
+            fail DtlsError.InvalidHandshake
+        }
+        let sig: [u8] = body[4..4 + sig_len]
+        let verify_rc: i32 = DtlsCryptoSys.tr_p256_verify_cert_sig(
+            srv.peer_cert_der.view_of(),
+            std.ffi.CSize.from_u64(srv.peer_cert_der.len()),
+            hash_alg,
+            sig_alg,
+            srv.transcript.view_of(),
+            std.ffi.CSize.from_u64(srv.transcript.len()),
+            sig,
+            std.ffi.CSize.from_u64(sig_len),
+        )
+        if verify_rc != 1 {
+            fail DtlsError.AuthFailed
+        }
+        append_transcript(mut srv, wrap_hs_msg(DTLS_HS_CERTIFICATE_VERIFY, msg_seq, body))?
+        srv.cert_verify_received = true
+        hs_seq_mark(mut srv, msg_seq)
         return ()
     }
 
@@ -1197,6 +1437,7 @@ priv fn handle_hs_message(
 
 priv fn process_handshake_bytes(
     mut srv: DtlsServer,
+    epoch: u16,
     hs: [u8],
     mut out_dgrams: Vec<Vec<u8>>,
 ) needs { DtlsCryptoSys } fails { DtlsError } {
@@ -1211,16 +1452,32 @@ priv fn process_handshake_bytes(
         let frag_off: u64 = rd_be24(hs, pos + 6)
         let frag_len: u64 = rd_be24(hs, pos + 9)
         pos = pos + DTLS_HS_HDR_LEN
-        if pos + frag_len > hs.len() || frag_off + frag_len > msg_len {
+        if msg_len > MAX_DTLS_HS_MSG_LEN || (frag_len == 0 && msg_len > 0) || pos + frag_len > hs.len() || frag_off + frag_len > msg_len {
             fail DtlsError.InvalidHandshake
         }
         let frag: [u8] = hs[pos..pos + frag_len]
         pos = pos + frag_len
 
+        // Reject unauthenticated epoch-0 handshake fragments once established or post-CCS
+        // without allocating fragment reassembly buffers. Already-seen Flight 5 msg_seqs
+        // are ignored cleanly so coalesced Flight 5 retransmits can reach epoch-1 Finished.
+        if epoch == 0 && (srv.established || srv.client_ccs_received) {
+            if msg_type != DTLS_HS_FINISHED && hs_seq_seen(srv, msg_seq) {
+                continue
+            }
+            fail DtlsError.InvalidHandshake
+        }
+
         if frag_off == 0 && frag_len == msg_len {
             srv.frag.active = false
-            handle_hs_message(mut srv, msg_type, msg_seq, frag, mut out_dgrams)?
+            handle_hs_message(mut srv, epoch, msg_type, msg_seq, frag, mut out_dgrams)?
         } else {
+            if msg_seq >= 64 {
+                fail DtlsError.InvalidHandshake
+            }
+            if msg_type != DTLS_HS_CLIENT_HELLO && hs_seq_seen(srv, msg_seq) {
+                continue
+            }
             if !srv.frag.active || srv.frag.msg_seq != msg_seq || srv.frag.msg_type != msg_type || srv.frag.total_len != msg_len {
                 srv.frag.active = true
                 srv.frag.msg_type = msg_type
@@ -1244,7 +1501,7 @@ priv fn process_handshake_bytes(
                 let full_body: Vec<u8> = srv.frag.data.clone()
                 srv.frag.data = Vec.new()
                 srv.frag.seen = Vec.new()
-                handle_hs_message(mut srv, msg_type, msg_seq, full_body, mut out_dgrams)?
+                handle_hs_message(mut srv, epoch, msg_type, msg_seq, full_body, mut out_dgrams)?
             }
         }
     }
@@ -1272,6 +1529,7 @@ pub fn DtlsServer.new() -> DtlsServer needs { DtlsCryptoSys } fails { DtlsError 
         fingerprint: fp,
         srtp_keys: .None,
         peer_cert_der: Vec.new(),
+        expected_fingerprint: "",
         identity_handle: id_handle,
         ecdhe_handle: 0,
         cookie_secret: cookie_sec,
@@ -1286,6 +1544,10 @@ pub fn DtlsServer.new() -> DtlsServer needs { DtlsCryptoSys } fails { DtlsError 
         server_epoch1_seq: 0,
         send_hs_seq: 0,
         client_ccs_received: false,
+        cke_received: false,
+        cert_received: false,
+        peer_cert_verified: false,
+        cert_verify_received: false,
         use_ems: false,
         transcript: std.bytes.Bytes.new(),
         frag: HsFragState {
@@ -1300,7 +1562,15 @@ pub fn DtlsServer.new() -> DtlsServer needs { DtlsCryptoSys } fails { DtlsError 
         replay_init: false,
         replay_max_seq: 0,
         replay_mask: 0,
+        recv_hs_seq_mask: 0,
+        flight4_hs: Vec.new(),
+        flight6_fin_hs: Vec.new(),
+        client_finished_verify: [0; 12],
     }
+}
+
+pub fn DtlsServer.set_expected_fingerprint(mut srv: DtlsServer, fp: str) {
+    srv.expected_fingerprint = normalize_fingerprint(fp)
 }
 
 pub fn DtlsServer.free(mut srv: DtlsServer) needs { DtlsCryptoSys } {
@@ -1356,16 +1626,26 @@ pub fn handle_datagram(mut srv: DtlsServer, pkt: [u8]) -> Vec<Vec<u8>> needs { D
             )?
             commit_replay_window(mut srv, seq)
             if ct == DTLS_CT_HANDSHAKE {
-                process_handshake_bytes(mut srv, plain, mut out_dgrams)?
+                process_handshake_bytes(mut srv, epoch, plain, mut out_dgrams)?
             }
         } else if epoch == 0 {
             if ct == DTLS_CT_CHANGE_CIPHER_SPEC {
                 if rec_len != 1 || rec_payload[0] != 1 {
                     fail DtlsError.InvalidRecord
                 }
-                srv.client_ccs_received = true
+                if srv.state is .Established {
+                    // Ignore retransmitted Flight 5 CCS cleanly so coalesced epoch-1 Finished is processed.
+                } else {
+                    if !(srv.state is .ServerFlightSent) || !srv.cke_received {
+                        fail DtlsError.InvalidHandshake
+                    }
+                    if srv.expected_fingerprint.len() > 0 && (!srv.peer_cert_verified || !srv.cert_verify_received) {
+                        fail DtlsError.AuthFailed
+                    }
+                    srv.client_ccs_received = true
+                }
             } else if ct == DTLS_CT_HANDSHAKE {
-                process_handshake_bytes(mut srv, rec_payload, mut out_dgrams)?
+                process_handshake_bytes(mut srv, epoch, rec_payload, mut out_dgrams)?
             } else if ct == DTLS_CT_ALERT {
                 if rec_len >= 2 && rec_payload[0] == 2 {
                     fail DtlsError.InvalidRecord

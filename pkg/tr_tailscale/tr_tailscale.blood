@@ -3,6 +3,7 @@
 namespace tr_tailscale
 
 priv const CMD_TIMEOUT_NS: u64 = 5_000_000_000u64
+priv const FAST_STATUS_TIMEOUT_NS: u64 = 400_000_000u64
 priv const CROCKFORD_ALPHABET: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 pub struct TailscalePeer {
@@ -177,12 +178,12 @@ pub fn parse_tailscale_status_json(json_text: str, cli_path: str, https_port: u1
     }
 }
 
-priv fn run_cli_cmd(cli_path: str, move args: Vec<str>, capture_stdout: bool) -> (bool, str) needs { std.sys.Process } {
+priv fn run_cli_cmd_timeout(cli_path: str, move args: Vec<str>, capture_stdout: bool, timeout_ns: u64) -> (bool, str) needs { std.sys.Process } {
     let cmd: std.sys.Command = std.sys.command(cli_path)
     cmd.args = move args
     cmd.stdout = if capture_stdout { std.sys.Stream.Capture } else { std.sys.Stream.Null }
     cmd.stderr = std.sys.Stream.Null
-    std.sys.timeout(mut cmd, CMD_TIMEOUT_NS)
+    std.sys.timeout(mut cmd, timeout_ns)
     match (try std.sys.Process.run_status(cmd)) {
         .Ok(out) => {
             if out.timed_out {
@@ -197,7 +198,11 @@ priv fn run_cli_cmd(cli_path: str, move args: Vec<str>, capture_stdout: bool) ->
     }
 }
 
-pub fn query_tailscale_status(https_port: u16) -> TailscaleStatus needs { std.sys.Fs, std.sys.Process } {
+priv fn run_cli_cmd(cli_path: str, move args: Vec<str>, capture_stdout: bool) -> (bool, str) needs { std.sys.Process } {
+    run_cli_cmd_timeout(cli_path, move args, capture_stdout, CMD_TIMEOUT_NS)
+}
+
+pub fn query_tailscale_status_with_timeout(https_port: u16, timeout_ns: u64) -> TailscaleStatus needs { std.sys.Fs, std.sys.Process } {
     let cli_path: str = match find_tailscale_cli() {
         .Some(p) => p,
         .None => return empty_status(false, ""),
@@ -205,12 +210,20 @@ pub fn query_tailscale_status(https_port: u16) -> TailscaleStatus needs { std.sy
     let args: Vec<str> = Vec.new()
     args.push("status")
     args.push("--json")
-    let res = run_cli_cmd(cli_path, move args, true)
+    let res = run_cli_cmd_timeout(cli_path, move args, true, timeout_ns)
     if res.0 {
         parse_tailscale_status_json(res.1, cli_path, https_port)
     } else {
         empty_status(true, cli_path)
     }
+}
+
+pub fn query_tailscale_status(https_port: u16) -> TailscaleStatus needs { std.sys.Fs, std.sys.Process } {
+    query_tailscale_status_with_timeout(https_port, CMD_TIMEOUT_NS)
+}
+
+pub fn query_tailscale_status_fast(https_port: u16) -> TailscaleStatus needs { std.sys.Fs, std.sys.Process } {
+    query_tailscale_status_with_timeout(https_port, FAST_STATUS_TIMEOUT_NS)
 }
 
 pub fn enable_tailscale_serve(https_port: u16, local_port: u16) -> bool needs { std.sys.Fs, std.sys.Process } {

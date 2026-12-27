@@ -1238,6 +1238,9 @@ pub fn loss_controller_update(mut bwe: Bwe, now_us: i64, recv_cnt: u64, lost_cnt
         }
     }
 
+    let combined: u64 = u64_min(bwe.delay_target_bps, bwe.loss_target_bps)
+    bwe.target_bps = clamp_bps(combined.to_f64(), bwe.min_bps, bwe.max_bps)
+
     bwe.loss_win_recv = 0
     bwe.loss_win_lost = 0
     bwe.loss_win_start_us = now_us

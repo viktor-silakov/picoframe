@@ -195,6 +195,22 @@ export function initSession({
     } catch {}
   }
 
+  function clearStartVideoFallback() {
+    const startBtn = $('startVideoButton');
+    if (startBtn) {
+      startBtn.hidden = true;
+      startBtn.onclick = null;
+    }
+    const connEl = $('connection');
+    if (connEl) connEl.onclick = null;
+  }
+
+  const setAudioControlsDisabled = (disabled) => {
+    $('sound').disabled = disabled;
+    const volumeSlider = $('volumeSlider');
+    if (volumeSlider) volumeSlider.disabled = disabled;
+  };
+
   function retire(session, { pageExit = false, deleteRemote = true } = {}) {
     if (!session) return;
     const id = session.id;
@@ -208,6 +224,7 @@ export function initSession({
     clearFirstFrameWatchdog(session, false);
     session.sendInput?.cancelPending?.();
     if (session === current) {
+      clearStartVideoFallback();
       clearTimeout(pauseResumeTimer);
       pauseResumeTimer = null;
       pauseResumeAttempts = 0;
@@ -235,7 +252,7 @@ export function initSession({
     current = null;
     resetRemoteCursor();
     video.srcObject = null;
-    $('sound').disabled = true;
+    setAudioControlsDisabled(true);
   }
   const retireOnPageHide = () => {
     ++version;
@@ -269,7 +286,7 @@ export function initSession({
     lastRtcStats = null;
     resetRemoteCursor();
     if (!hadPicture) video.srcObject = null;
-    $('sound').disabled = true;
+    setAudioControlsDisabled(true);
     const host = getHost();
     const display = getDisplay();
     const prefs = getPrefs();
@@ -308,8 +325,12 @@ export function initSession({
         sendInput: inputSender(channel, mouseChannel),
         sendRaw: (text) => {
           if (channel.readyState !== 'open') return false;
-          channel.send(text);
-          return true;
+          try {
+            channel.send(text);
+            return true;
+          } catch {
+            return false;
+          }
         },
         audio: wantAudioInitial,
         audioStreaming: wantAudioInitial,
@@ -391,11 +412,7 @@ export function initSession({
       checkFirstFrame = () => {
         if (current !== session || video.srcObject !== stream || !(video.videoWidth > 0) || video.paused) return false;
         clearTimeout(connectOverlayTimer);
-        const startBtn = $('startVideoButton');
-        if (startBtn) {
-          startBtn.hidden = true;
-          startBtn.onclick = null;
-        }
+        clearStartVideoFallback();
         removeFirstFrameListeners();
         markFirstFrameReady();
         return true;
@@ -513,40 +530,47 @@ export function initSession({
         return { enabled, vol };
       };
       let nativeUnlockRequested = false;
+      const restoreConnectingTitle = () => {
+        const titleEl = $('connectionTitle');
+        if (!titleEl) return;
+        const h = getHost();
+        titleEl.textContent = h?.name ? t('conn.connectingTo', { name: h.name }) : t('conn.connecting');
+      };
+      const handlePlaySuccess = (wasAwaiting) => {
+        if (current !== session) return;
+        const shouldResumeWatchdog = wasAwaiting || awaitingUserPlay;
+        awaitingUserPlay = false;
+        clearStartVideoFallback();
+        if (!checkFirstFrame() && shouldResumeWatchdog) {
+          restoreConnectingTitle();
+          scheduleFirstFrameWatchdog();
+        }
+      };
       const showStartVideoFallback = () => {
         if (current !== session || firstFrameReady) return;
-        awaitingUserPlay = true;
-        clearFirstFrameWatchdog(session, true);
         const startBtn = $('startVideoButton');
         if (!startBtn) return;
+        awaitingUserPlay = true;
+        clearFirstFrameWatchdog(session, true);
         startBtn.hidden = false;
         const titleEl = $('connectionTitle');
         if (titleEl) titleEl.textContent = 'Click to start video';
-        const triggerPlay = () => {
+        const triggerPlay = (e) => {
+          e?.stopPropagation?.();
           if (current !== session || video.srcObject !== stream) return;
           awaitingUserPlay = false;
           autoplayBlocked = false;
           syncVideoAudioState();
           refreshSound();
           video.play().then(() => {
-            if (current === session) {
-              startBtn.hidden = true;
-              const connEl = $('connection');
-              if (connEl) connEl.onclick = null;
-              checkFirstFrame();
-            }
+            handlePlaySuccess(true);
           }).catch(() => {
             if (current !== session) return;
             autoplayBlocked = true;
             video.muted = true;
             refreshSound();
             video.play().then(() => {
-              if (current === session) {
-                startBtn.hidden = true;
-                const connEl = $('connection');
-                if (connEl) connEl.onclick = null;
-                checkFirstFrame();
-              }
+              handlePlaySuccess(true);
             }).catch(() => {
               if (current === session) {
                 awaitingUserPlay = true;
@@ -570,14 +594,7 @@ export function initSession({
         syncVideoAudioState();
         refreshSound();
         video.play().then(() => {
-          if (current === session) {
-            awaitingUserPlay = false;
-            const startBtn = $('startVideoButton');
-            if (startBtn) startBtn.hidden = true;
-            const connEl = $('connection');
-            if (connEl) connEl.onclick = null;
-            checkFirstFrame();
-          }
+          handlePlaySuccess(false);
         }).catch((err) => {
           if (current !== session) return;
           if (!video.muted) {
@@ -585,14 +602,7 @@ export function initSession({
             video.muted = true;
             refreshSound();
             video.play().then(() => {
-              if (current === session) {
-                awaitingUserPlay = false;
-                const startBtn = $('startVideoButton');
-                if (startBtn) startBtn.hidden = true;
-                const connEl = $('connection');
-                if (connEl) connEl.onclick = null;
-                checkFirstFrame();
-              }
+              handlePlaySuccess(false);
             }).catch((err2) => {
               if (current === session && (err2?.name === 'NotAllowedError' || err?.name === 'NotAllowedError')) {
                 showStartVideoFallback();
@@ -749,14 +759,14 @@ export function initSession({
       };
       const hostCodecsUpper = (host.codecs || []).map((c) => String(c).toUpperCase());
       const hostHasHevc = hostCodecsUpper.includes('H265') || hostCodecsUpper.includes('HEVC');
+      // Default Auto to H.264 for universal WKWebView/WebRTC decode reliability;
+      // HEVC remains selectable explicitly via Codec = HEVC.
+      const autoHEVC = false;
       const effectiveCodec = hevcAutoFallback && prefs.codec === 'auto' ? 'H264' : prefs.codec;
-      const wantHdr = Boolean(prefs.hdr && display.hdr && hostHasHevc && effectiveCodec !== 'H264');
+      const wantHdr = Boolean(prefs.hdr && display.hdr && hostHasHevc && (effectiveCodec === 'H265' || (autoHEVC && effectiveCodec === 'auto')));
       const preferHdr = wantHdr && hasMain10HEVC(localCodecs);
       const requestFps = prefs.fps;
       const offerFps = getOfferFps();
-      // Default Auto to H.264 for universal WKWebView/WebRTC decode reliability;
-      // HEVC remains selectable explicitly via Codec = HEVC (or HDR).
-      const autoHEVC = false;
       const preferred = codecName(preferHdr ? 'H265' : (effectiveCodec === 'auto' ? (autoHEVC ? 'H265' : 'H264') : effectiveCodec));
       if (localCodecs.length && transceiver.setCodecPreferences) {
         transceiver.setCodecPreferences(sortVideoCodecs(localCodecs, preferred, autoHEVC, preferHdr));
@@ -794,24 +804,25 @@ export function initSession({
       session.fps = request.fps;
       const answer = await api('/api/offer', 'POST', request);
       session.id = answer.sessionID;
-      notifyNativeSession(session.id);
-      startLiveness();
       if (generation !== version) {
         retire(session);
         return;
       }
+      notifyNativeSession(session.id);
+      startLiveness();
       await pc.setRemoteDescription({ type: 'answer', sdp: answer.sdp });
       if (generation !== version) return;
       const restoredVolume = normalizeVolume(prefs.volume);
+      const wantAudioNow = Boolean(prefs.audio) && restoredVolume > 0;
       video.volume = restoredVolume / 100;
-      video.muted = !wantAudioInitial || restoredVolume === 0;
+      video.muted = !wantAudioNow;
       logAudioDiag('reconnect-restore', {
-        enabled: wantAudioInitial,
+        enabled: wantAudioNow,
         volume: restoredVolume,
         hasSession: Boolean(session.id),
       });
       onSessionReady?.();
-      $('sound').disabled = false;
+      setAudioControlsDisabled(false);
       ensureVideoPlaying();
     } catch (error) {
       if (generation !== version) return;

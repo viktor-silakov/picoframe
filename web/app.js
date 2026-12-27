@@ -78,6 +78,7 @@ function startViewer() {
   let viewerHz = 60;
   let viewerHzPending = true;
   let selectionGeneration = 0;
+  let nativeAudioBootstrapApplied = false;
 
   const getHost = () => host;
   const getDisplay = () => display;
@@ -152,6 +153,10 @@ function startViewer() {
     const persistVol = prefs.audio
       ? normalizeVolume(prefs.volume, DEFAULTS.volume)
       : normalizeVolume(prefs.lastVolume ?? prefs.volume, DEFAULTS.volume);
+    if (window.__picoframeNativeAudio?.initial && typeof window.__picoframeNativeAudio.initial === 'object') {
+      window.__picoframeNativeAudio.initial.audio = Boolean(prefs.audio);
+      window.__picoframeNativeAudio.initial.volume = persistVol;
+    }
     window.__picoframeNativeAudio?.save?.(Boolean(prefs.audio), persistVol);
   }
   const setLabel = (id, text) => {
@@ -593,11 +598,12 @@ function startViewer() {
       if (parsed && typeof parsed === 'object') saved = parsed;
     } catch {}
     prefs = Object.fromEntries(Object.entries(DEFAULTS).map(([key, value]) => [key, saved[key] ?? value]));
-    const nativeAudio = window.__picoframeNativeAudio?.initial;
+    const nativeAudio = !nativeAudioBootstrapApplied ? window.__picoframeNativeAudio?.initial : null;
     if (nativeAudio && typeof nativeAudio === 'object') {
       if (typeof nativeAudio.audio === 'boolean') prefs.audio = nativeAudio.audio;
       if (nativeAudio.volume !== undefined) prefs.volume = nativeAudio.volume;
     }
+    nativeAudioBootstrapApplied = true;
     prefs.audio = Boolean(prefs.audio);
     prefs.volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
     prefs.lastVolume = normalizeVolume(saved.lastVolume ?? (prefs.volume > 0 ? prefs.volume : 50), 50);
@@ -742,7 +748,16 @@ function startViewer() {
       }
     },
     onDisplayChange: createDisplayConfigHandler,
-    onSessionReady: applyViewerFps,
+    onSessionReady: () => {
+      applyViewerFps();
+      const cur = getCurrent();
+      if (cur && cur.id && prefs) {
+        const wantAudio = effectiveAudio(prefs);
+        if (cur.audioStreaming !== wantAudio) {
+          syncHostAudio(wantAudio, 'session-ready');
+        }
+      }
+    },
     getInput: () => input,
     getTransfer: () => transfer,
     getOverlay: () => overlay,

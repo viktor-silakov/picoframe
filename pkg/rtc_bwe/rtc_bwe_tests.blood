@@ -151,3 +151,54 @@ test "loss_controller decreases on high loss and recovers on low loss" {
     assert !b.had_overuse
     assert b.loss_win_id == 3
 }
+
+test "loss_controller updates target_bps directly and compounds consecutive backoffs" {
+    let b = bwe_new(300000, 25000000)
+    sent_estimator_update(mut b, 100000, 50000)
+    sent_estimator_update(mut b, 200000, 50000)
+    ack_estimator_update(mut b, 100000, 45000)
+    ack_estimator_update(mut b, 200000, 45000)
+    assert b.target_bps == 4000000
+
+    // (a) High loss immediately lowers bwe.target_bps without calling bwe_set_limits
+    loss_controller_update(mut b, 500000, 80, 20)
+    let first_target: u64 = b.target_bps
+    assert first_target == 3520000
+    assert first_target < 4000000
+    assert b.loss_target_bps == first_target
+    assert b.delay_target_bps == first_target
+
+    // (b) Consecutive high-loss window compounds multiplicative backoff
+    loss_controller_update(mut b, 900000, 80, 20)
+    let second_target: u64 = b.target_bps
+    assert second_target < first_target
+    assert second_target == 3097600
+
+    loss_controller_update(mut b, 1300000, 80, 20)
+    assert b.target_bps < second_target
+}
+
+test "loss_controller low-loss recovery increases target_bps back up" {
+    let b = bwe_new(300000, 25000000)
+    sent_estimator_update(mut b, 100000, 50000)
+    sent_estimator_update(mut b, 200000, 50000)
+    ack_estimator_update(mut b, 100000, 45000)
+    ack_estimator_update(mut b, 200000, 45000)
+
+    // Trigger loss decrease -> target_bps = 3520000
+    loss_controller_update(mut b, 500000, 80, 20)
+    assert b.target_bps == 3520000
+
+    // Simulate delay controller having probed higher while loss_target_bps caps target_bps
+    b.delay_target_bps = 8000000
+
+    // (c1) Moderate low loss (4% <= 5%) recovers loss_target_bps and raises target_bps
+    loss_controller_update(mut b, 900000, 96, 4)
+    assert b.loss_target_bps == 5252000
+    assert b.target_bps == 5252000
+
+    // (c2) Clean zero-loss window clears loss cap and raises target_bps up to delay_target_bps
+    loss_controller_update(mut b, 1300000, 100, 0)
+    assert b.loss_target_bps == 25000000
+    assert b.target_bps == 8000000
+}

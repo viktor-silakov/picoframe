@@ -137,3 +137,44 @@ test "builder and parser roundtrip" {
     let .Some(flag) = decoded.get_view("flag") else { assert false }
     assert flag.as_bool(false)
 }
+
+test "as_i64 and as_i64_opt safely reject out-of-range floats and large integers" {
+    let huge_pos = parse("1e30")?
+    assert huge_pos.as_i64_opt() is .None
+    assert huge_pos.as_i64(-7) == -7
+
+    let huge_neg = parse("-1e30")?
+    assert huge_neg.as_i64_opt() is .None
+    assert huge_neg.as_i64(99) == 99
+
+    // 2^63 overflows signed i64 (must NOT invoke float-to-i64 UB)
+    let over_max = parse("9223372036854775808")?
+    assert !over_max.is_int()
+    assert over_max.as_i64_opt() is .None
+    assert over_max.as_i64(123) == 123
+
+    let over_big = parse("999999999999999999999999")?
+    assert over_big.as_i64_opt() is .None
+    assert over_big.as_i64(42) == 42
+
+    // Exact i64 boundaries and in-range floats succeed
+    let max_i64 = parse("9223372036854775807")?
+    assert max_i64.is_int()
+    assert max_i64.as_i64(0) == 9223372036854775807
+
+    let min_i64 = parse("-9223372036854775808")?
+    assert min_i64.is_int()
+    assert min_i64.as_i64(0) == -9223372036854775808
+
+    let in_range_f = parse("42.75")?
+    assert !in_range_f.is_int()
+    match in_range_f.as_i64_opt() {
+        .Some(v) => assert v == 42,
+        .None => assert false,
+    }
+    assert in_range_f.as_i64(0) == 42
+
+    let not_num = parse("\"hello\"")?
+    assert not_num.as_i64_opt() is .None
+    assert not_num.as_i64(-1) == -1
+}

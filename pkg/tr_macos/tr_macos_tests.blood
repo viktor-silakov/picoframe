@@ -97,9 +97,101 @@ test "cursor_shape returns valid CSS cursor and capture_set_show_cursor handles 
     }
 }
 
+priv layer CapturePoller.RetryMock: CapturePoller {
+    let peek_calls: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
+    let poll_calls: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
+
+    fn capture_peek_len(handle: i64) -> i32 {
+        if handle <= 0 {
+            return -1
+        }
+        let n = std.cell.Cell.get(peek_calls)
+        std.cell.Cell.set(peek_calls, n + 1)
+        if n == 0 {
+            4
+        } else {
+            8
+        }
+    }
+
+    fn capture_poll_frame(
+        handle: i64,
+        mut buf: Vec<u8>,
+        mut pts_us_out: [i64; 1],
+        mut keyframe_out: [i32; 1],
+    ) -> i32 {
+        if handle <= 0 {
+            return -1
+        }
+        let n = std.cell.Cell.get(poll_calls)
+        std.cell.Cell.set(poll_calls, n + 1)
+        if n == 0 {
+            return -2
+        }
+        if buf.len() < 8 {
+            return -2
+        }
+        buf[0] = 0x00
+        buf[1] = 0x00
+        buf[2] = 0x00
+        buf[3] = 0x01
+        buf[4] = 0x65
+        buf[5] = 0xAA
+        buf[6] = 0xBB
+        buf[7] = 0xCC
+        pts_us_out[0] = 123456
+        keyframe_out[0] = 1
+        8
+    }
+}
+
+priv layer CapturePoller.ExhaustRetryMock: CapturePoller {
+    fn capture_peek_len(handle: i64) -> i32 {
+        if handle <= 0 { -1 } else { 4 }
+    }
+
+    fn capture_poll_frame(
+        _handle: i64,
+        mut _buf: Vec<u8>,
+        mut _pts_us_out: [i64; 1],
+        mut _keyframe_out: [i32; 1],
+    ) -> i32 {
+        -2
+    }
+}
+
+test "capture_poll_frame retries on -2 buffer-too-small and succeeds with larger peeked frame" {
+    provide { CapturePoller.RetryMock } {
+        let res = capture_poll_frame_with_poller(7)?
+        match res {
+            .Some(frame) => {
+                assert frame.data.len() == 8
+                assert frame.data[0] == 0x00
+                assert frame.data[3] == 0x01
+                assert frame.data[4] == 0x65
+                assert frame.data[7] == 0xCC
+                assert frame.pts_us == 123456
+                assert frame.is_keyframe
+            }
+            .None => assert false,
+        }
+    }
+}
+
+test "capture_poll_frame returns None after exhausting -2 retries" {
+    provide { CapturePoller.ExhaustRetryMock } {
+        let res = capture_poll_frame_with_poller(7)?
+        assert res is .None
+    }
+}
+
 test "open_viewer returns false for empty or invalid URL without opening a window" {
     provide { MacSys } {
         assert !open_viewer("", "test")
         assert !open_viewer("not a valid url", "test")
+        assert !open_viewer("file:///etc/hosts", "test")
+        assert !open_viewer("javascript:alert(1)", "test")
+        assert !open_viewer("data:text/html,hi", "test")
+        assert !open_viewer("http://", "test")
     }
 }

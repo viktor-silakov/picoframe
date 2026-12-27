@@ -1028,9 +1028,13 @@ static void tr_vt_output_cb(
         return 0;
     }
     TrFrameSlot slot = _ring[_head];
-    if (slot.len > cap || slot.len > (size_t)INT32_MAX) {
+    if (slot.len > (size_t)INT32_MAX) {
         os_unfair_lock_unlock(&_lock);
         return -1;
+    }
+    if (slot.len > cap) {
+        os_unfair_lock_unlock(&_lock);
+        return -2;
     }
     _ring[_head] = (TrFrameSlot){0};
     _head = (_head + 1) % TR_RING_CAP;
@@ -1350,6 +1354,9 @@ static void tr_vt_output_cb(
         }];
         dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC));
     }
+    if (_queue) {
+        dispatch_sync(_queue, ^{});
+    }
     if (vt) {
         VTCompressionSessionCompleteFrames(vt, kCMTimeInvalid);
         VTCompressionSessionInvalidate(vt);
@@ -1530,17 +1537,47 @@ int64_t tr_mac_capture_start_ex(
         }
 
         __block NSError *startErr = nil;
+        __block BOOL startCompleted = NO;
+        __block BOOL startTimedOut = NO;
         dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
         [stream startCaptureWithCompletionHandler:^(NSError *e) {
+            os_unfair_lock_lock(&sess->_lock);
+            startCompleted = YES;
             startErr = e;
+            BOOL timedOut = startTimedOut;
+            os_unfair_lock_unlock(&sess->_lock);
+            if (timedOut) {
+                if (e == nil) {
+                    [stream stopCaptureWithCompletionHandler:^(NSError *se) {
+                        (void)se;
+                        (void)stream;
+                    }];
+                }
+                return;
+            }
             dispatch_semaphore_signal(startSem);
         }];
-        if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) != 0 || startErr) {
+        long waitRc = dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC));
+        BOOL startFailed = NO;
+        os_unfair_lock_lock(&sess->_lock);
+        if (waitRc != 0) {
+            startTimedOut = YES;
+            startFailed = YES;
+            if (startCompleted && startErr == nil) {
+                sess->_stream = stream;
+                sess->_stream_cfg = cfg;
+            }
+        } else if (startErr != nil) {
+            startFailed = YES;
+        } else {
+            sess->_stream = stream;
+            sess->_stream_cfg = cfg;
+        }
+        os_unfair_lock_unlock(&sess->_lock);
+        if (startFailed) {
             [sess stopSession];
             return 0;
         }
-        sess->_stream = stream;
-        sess->_stream_cfg = cfg;
 
         os_unfair_lock_lock(&g_reg_lock);
         int64_t handle = 0;
@@ -1932,31 +1969,104 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
 }
 @end
 
-static BOOL tr_viewer_is_local_main_frame(WKScriptMessage *message) {
-    if (!message || !message.frameInfo || !message.frameInfo.isMainFrame) {
-        return NO;
-    }
-    NSString *host = message.frameInfo.securityOrigin.host;
-    if (!host) {
-        return NO;
-    }
+static BOOL tr_viewer_is_http_scheme(NSString *scheme) {
+    if (!scheme || scheme.length == 0) return NO;
+    return [scheme caseInsensitiveCompare:@"http"] == NSOrderedSame
+        || [scheme caseInsensitiveCompare:@"https"] == NSOrderedSame;
+}
+
+static BOOL tr_viewer_is_loopback_host(NSString *host) {
+    if (!host || host.length == 0) return NO;
     return [host isEqualToString:@"127.0.0.1"]
         || [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame
         || [host isEqualToString:@"::1"];
 }
 
+static NSInteger tr_viewer_effective_port(NSString *scheme, NSNumber *port) {
+    if (port) {
+        NSInteger p = port.integerValue;
+        if (p < 0 || p > 65535) return -1;
+        if (p > 0) return p;
+    }
+    if (!scheme) return -1;
+    if ([scheme caseInsensitiveCompare:@"http"] == NSOrderedSame) return 80;
+    if ([scheme caseInsensitiveCompare:@"https"] == NSOrderedSame) return 443;
+    return -1;
+}
+
+static BOOL tr_viewer_origin_matches_base(WKSecurityOrigin *origin, NSURL *baseURL) {
+    if (!origin || !baseURL) return NO;
+    NSString *baseScheme = baseURL.scheme;
+    NSString *baseHost = baseURL.host;
+    if (!tr_viewer_is_http_scheme(baseScheme) || !baseHost || baseHost.length == 0) {
+        return NO;
+    }
+    NSString *origProto = origin.protocol;
+    NSString *origHost = origin.host;
+    if (!origProto || !origHost) return NO;
+    if ([origProto caseInsensitiveCompare:baseScheme] != NSOrderedSame) return NO;
+    if ([origHost caseInsensitiveCompare:baseHost] != NSOrderedSame) return NO;
+    if (!tr_viewer_is_loopback_host(origHost)) return NO;
+    NSInteger basePort = tr_viewer_effective_port(baseScheme, baseURL.port);
+    NSInteger origPort = tr_viewer_effective_port(origProto, @(origin.port));
+    return basePort > 0 && origPort == basePort;
+}
+
+static BOOL tr_viewer_url_matches_base(NSURL *navURL, NSURL *baseURL) {
+    if (!navURL || !baseURL) return NO;
+    NSString *navScheme = navURL.scheme;
+    NSString *baseScheme = baseURL.scheme;
+    if (!tr_viewer_is_http_scheme(navScheme) || !tr_viewer_is_http_scheme(baseScheme)) {
+        return NO;
+    }
+    if ([navScheme caseInsensitiveCompare:baseScheme] != NSOrderedSame) return NO;
+    NSString *navHost = navURL.host;
+    NSString *baseHost = baseURL.host;
+    if (!navHost || navHost.length == 0 || !baseHost || baseHost.length == 0) {
+        return NO;
+    }
+    if ([navHost caseInsensitiveCompare:baseHost] != NSOrderedSame) return NO;
+    NSInteger basePort = tr_viewer_effective_port(baseScheme, baseURL.port);
+    NSInteger navPort = tr_viewer_effective_port(navScheme, navURL.port);
+    return basePort > 0 && navPort == basePort;
+}
+
+static BOOL tr_viewer_is_allowed_main_frame_message(WKScriptMessage *message, NSURL *baseURL) {
+    if (!message || !message.frameInfo || !message.frameInfo.isMainFrame) {
+        return NO;
+    }
+    return tr_viewer_origin_matches_base(message.frameInfo.securityOrigin, baseURL);
+}
+
+static BOOL tr_viewer_is_valid_session_id(NSString *sid) {
+    if (!sid) return NO;
+    NSUInteger len = sid.length;
+    if (len == 0 || len > 64) return NO;
+    for (NSUInteger i = 0; i < len; i++) {
+        unichar c = [sid characterAtIndex:i];
+        BOOL ok = (c >= 'a' && c <= 'z')
+               || (c >= 'A' && c <= 'Z')
+               || (c >= '0' && c <= '9')
+               || c == '_' || c == '-';
+        if (!ok) return NO;
+    }
+    return YES;
+}
+
 @interface TrAudioPrefsHandler : NSObject <WKScriptMessageHandler>
 @property(nonatomic, copy, readonly) NSString *enabledKey;
 @property(nonatomic, copy, readonly) NSString *volumeKey;
-- (instancetype)initWithEnabledKey:(NSString *)enabledKey volumeKey:(NSString *)volumeKey;
+@property(nonatomic, strong, readonly) NSURL *baseURL;
+- (instancetype)initWithEnabledKey:(NSString *)enabledKey volumeKey:(NSString *)volumeKey baseURL:(NSURL *)baseURL;
 @end
 
 @implementation TrAudioPrefsHandler
-- (instancetype)initWithEnabledKey:(NSString *)enabledKey volumeKey:(NSString *)volumeKey {
+- (instancetype)initWithEnabledKey:(NSString *)enabledKey volumeKey:(NSString *)volumeKey baseURL:(NSURL *)baseURL {
     self = [super init];
     if (self) {
         _enabledKey = [enabledKey copy];
         _volumeKey = [volumeKey copy];
+        _baseURL = baseURL;
     }
     return self;
 }
@@ -1964,7 +2074,7 @@ static BOOL tr_viewer_is_local_main_frame(WKScriptMessage *message) {
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
-    if (!tr_viewer_is_local_main_frame(message)) {
+    if (!tr_viewer_is_allowed_main_frame_message(message, _baseURL)) {
         return;
     }
     if (![message.body isKindOfClass:[NSDictionary class]]) {
@@ -2051,13 +2161,23 @@ static void tr_diag_copy_err(NSDictionary *dict, NSString *key, char *out, size_
 }
 
 @interface TrViewerDiagHandler : NSObject <WKScriptMessageHandler>
+@property(nonatomic, strong, readonly) NSURL *baseURL;
+- (instancetype)initWithBaseURL:(NSURL *)baseURL;
 @end
 
 @implementation TrViewerDiagHandler
+- (instancetype)initWithBaseURL:(NSURL *)baseURL {
+    self = [super init];
+    if (self) {
+        _baseURL = baseURL;
+    }
+    return self;
+}
+
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
-    if (!tr_viewer_is_local_main_frame(message)) {
+    if (!tr_viewer_is_allowed_main_frame_message(message, _baseURL)) {
         return;
     }
     if (![message.body isKindOfClass:[NSDictionary class]]) {
@@ -2108,6 +2228,8 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
 
 @interface TrSessionHandler : NSObject <WKScriptMessageHandler>
 @property(nonatomic, weak) id delegate;
+@property(nonatomic, strong, readonly) NSURL *baseURL;
+- (instancetype)initWithBaseURL:(NSURL *)baseURL;
 @end
 
 @interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate>
@@ -2121,10 +2243,18 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
 @end
 
 @implementation TrSessionHandler
+- (instancetype)initWithBaseURL:(NSURL *)baseURL {
+    self = [super init];
+    if (self) {
+        _baseURL = baseURL;
+    }
+    return self;
+}
+
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
-    if (!tr_viewer_is_local_main_frame(message)) return;
+    if (!tr_viewer_is_allowed_main_frame_message(message, _baseURL)) return;
     if (![message.body isKindOfClass:[NSDictionary class]]) return;
     NSDictionary *dict = (NSDictionary *)message.body;
     TrViewerDelegate *del = (TrViewerDelegate *)self.delegate;
@@ -2165,7 +2295,7 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
     id rawId = dict[@"id"];
     if ([rawId isKindOfClass:[NSString class]]) {
         NSString *sid = (NSString *)rawId;
-        del.activeSessionId = sid.length > 0 ? sid : nil;
+        del.activeSessionId = tr_viewer_is_valid_session_id(sid) ? [sid copy] : nil;
     } else {
         del.activeSessionId = nil;
     }
@@ -2173,19 +2303,12 @@ static NSString *tr_audio_prefs_sanitize_title(NSString *title) {
 @end
 
 static void tr_viewer_delete_session_sync(NSURL *baseURL, NSString *sessionId) {
-    if (!baseURL || !sessionId || sessionId.length == 0) return;
-    NSString *host = baseURL.host;
-    if (!host) return;
-    BOOL isLocal = [host isEqualToString:@"127.0.0.1"]
-        || [host caseInsensitiveCompare:@"localhost"] == NSOrderedSame
-        || [host isEqualToString:@"::1"];
-    if (!isLocal) return;
+    if (!baseURL || !tr_viewer_is_valid_session_id(sessionId)) return;
+    if (!tr_viewer_is_http_scheme(baseURL.scheme)) return;
+    if (!tr_viewer_is_loopback_host(baseURL.host)) return;
     NSURLComponents *comps = [NSURLComponents componentsWithURL:baseURL resolvingAgainstBaseURL:NO];
     if (!comps) return;
-    NSCharacterSet *allowed = [NSCharacterSet URLPathAllowedCharacterSet];
-    NSString *encoded = [sessionId stringByAddingPercentEncodingWithAllowedCharacters:allowed];
-    if (!encoded || encoded.length == 0) return;
-    comps.path = [NSString stringWithFormat:@"/api/sessions/%@", encoded];
+    comps.path = [@"/api/sessions/" stringByAppendingString:sessionId];
     comps.query = nil;
     comps.fragment = nil;
     NSURL *delURL = comps.URL;
@@ -2211,6 +2334,20 @@ static void tr_viewer_delete_session_sync(NSURL *baseURL, NSString *sessionId) {
 }
 
 @implementation TrViewerDelegate
+- (void)webView:(WKWebView *)webView
+decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
+decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
+    (void)webView;
+    if (!decisionHandler) return;
+    NSURL *navURL = navigationAction.request.URL;
+    if (navURL && ([navURL.absoluteString caseInsensitiveCompare:@"about:blank"] == NSOrderedSame
+                   || tr_viewer_url_matches_base(navURL, self.baseURL))) {
+        decisionHandler(WKNavigationActionPolicyAllow);
+        return;
+    }
+    decisionHandler(WKNavigationActionPolicyCancel);
+}
+
 - (void)webView:(WKWebView *)webView
 didFailNavigation:(WKNavigation *)navigation
       withError:(NSError *)error {
@@ -2320,10 +2457,7 @@ int32_t tr_mac_open_viewer(
         if (!urlStr || urlStr.length == 0) return -1;
 
         NSURL *url = [NSURL URLWithString:urlStr];
-        if (!url || !url.scheme || url.scheme.length == 0) return -1;
-        if (([url.scheme caseInsensitiveCompare:@"http"] == NSOrderedSame
-             || [url.scheme caseInsensitiveCompare:@"https"] == NSOrderedSame)
-            && url.host.length == 0) {
+        if (!url || !tr_viewer_is_http_scheme(url.scheme) || url.host.length == 0) {
             return -1;
         }
 
@@ -2364,13 +2498,13 @@ int32_t tr_mac_open_viewer(
         cfg.preferences.elementFullscreenEnabled = NO;
 
         TrAudioPrefsHandler *audioHandler =
-            [[TrAudioPrefsHandler alloc] initWithEnabledKey:enabledKey volumeKey:volumeKey];
+            [[TrAudioPrefsHandler alloc] initWithEnabledKey:enabledKey volumeKey:volumeKey baseURL:url];
         [cfg.userContentController addScriptMessageHandler:audioHandler name:@"picoframeAudio"];
 
-        TrViewerDiagHandler *diagHandler = [[TrViewerDiagHandler alloc] init];
+        TrViewerDiagHandler *diagHandler = [[TrViewerDiagHandler alloc] initWithBaseURL:url];
         [cfg.userContentController addScriptMessageHandler:diagHandler name:@"picoframeDiag"];
 
-        TrSessionHandler *sessionHandler = [[TrSessionHandler alloc] init];
+        TrSessionHandler *sessionHandler = [[TrSessionHandler alloc] initWithBaseURL:url];
         [cfg.userContentController addScriptMessageHandler:sessionHandler name:@"picoframeSession"];
 
         NSString *audioScriptSrc = [NSString stringWithFormat:
