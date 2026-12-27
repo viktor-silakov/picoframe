@@ -22,3 +22,4 @@ Before every `git commit` or `git push`, inspect `git diff --cached` and verify 
   3. Inspect `git diff --cached` against the Zero Sensitive Information Policy above.
 - Keep all E2E tests strictly headless (`scripts/e2e-security.py`, `scripts/e2e-reconnect.py` using `picoframe view --headless`): never show visible test windows or steal window focus during tests.
 - Keep `build-app.sh` self-contained (no `../` references outside this repository).
+- Use `$project-backlog` and `backlog summary`. Search before logging transport or rendering gaps with a synthetic setup, baseline and target. Keep measurements anonymous. Record the result and run `backlog check` before handoff.
