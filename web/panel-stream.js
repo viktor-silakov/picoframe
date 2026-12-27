@@ -178,9 +178,10 @@ export function renderStreamPanel({
   // --- INPUT & DISPLAY ---
   sectionHeader(wrap, 'Input & Display');
 
+  const toggleGrid = el('div', null, 'engToggleGrid');
   if (!touchViewer) {
     segmentedField(
-      wrap,
+      toggleGrid,
       'Cursor',
       [
         ['synced', 'Synced'],
@@ -200,34 +201,8 @@ export function renderStreamPanel({
     );
   }
 
-  if (canSwapCtrlCmd(host?.platform, touchViewer)) {
-    segmentedField(
-      wrap,
-      t('panel.swapCtrlCmd'),
-      [
-        ['off', t('panel.off')],
-        ['on', t('panel.on')],
-      ],
-      getSwapCtrlCmd?.() ? 'on' : 'off',
-      (v) => setSwapCtrlCmd?.(v === 'on'),
-    );
-  }
-
-  if (getDisplay()?.hdr === true) {
-    segmentedField(
-      wrap,
-      t('panel.hdr'),
-      [
-        ['off', t('panel.off')],
-        ['on', t('panel.on')],
-      ],
-      prefs.hdr ? 'on' : 'off',
-      (v) => preference('hdr', v === 'on'),
-    );
-  }
-
   segmentedField(
-    wrap,
+    toggleGrid,
     t('panel.statsHud'),
     [
       ['off', t('panel.off')],
@@ -243,6 +218,34 @@ export function renderStreamPanel({
     },
   );
 
+  if (canSwapCtrlCmd(host?.platform, touchViewer)) {
+    segmentedField(
+      toggleGrid,
+      t('panel.swapCtrlCmd'),
+      [
+        ['off', t('panel.off')],
+        ['on', t('panel.on')],
+      ],
+      getSwapCtrlCmd?.() ? 'on' : 'off',
+      (v) => setSwapCtrlCmd?.(v === 'on'),
+    );
+  }
+
+  if (getDisplay()?.hdr === true) {
+    segmentedField(
+      toggleGrid,
+      t('panel.hdr'),
+      [
+        ['off', t('panel.off')],
+        ['on', t('panel.on')],
+      ],
+      prefs.hdr ? 'on' : 'off',
+      (v) => preference('hdr', v === 'on'),
+    );
+  }
+
+  wrap.append(toggleGrid);
+
   if (host?.platform === 'windows') {
     const cadBtn = el('button', t('panel.sendCad'), 'panelActionBtn');
     cadBtn.type = 'button';
@@ -255,18 +258,29 @@ export function renderStreamPanel({
 
   // --- LIVE TELEMETRY ---
   sectionHeader(wrap, 'Telemetry');
-  const readings = el('dl', null, 'readings engReadings');
-  function reading(label) {
-    const value = el('dd', '—');
-    readings.append(el('dt', label), value);
-    return value;
+  const telemetryGrid = el('div', null, 'engTelemetryGrid');
+  function metricCard(label, extraClass = '') {
+    const card = el('div', null, extraClass ? `engMetric ${extraClass}` : 'engMetric');
+    const lbl = el('div', label, 'engMetricLabel');
+    const main = el('div', '—', 'engMetricMain');
+    const sub = el('div', '', 'engMetricSub');
+    card.append(lbl, main, sub);
+    telemetryGrid.append(card);
+    return { card, main, sub };
   }
-  const transportOut = reading('Transport');
-  const videoOut = reading('Video');
-  const bitrateOut = reading('Bitrate');
-  const bufferOut = reading('Buffer');
-  const audioOut = reading('Audio');
-  wrap.append(readings);
+  const transportCard = metricCard('Transport');
+  const videoCard = metricCard('Video');
+  const freezesCard = metricCard('Freezes');
+  const lossCard = metricCard('Loss & Recovery');
+  const bitrateCard = metricCard('Bitrate');
+  const pipelineCard = metricCard('Pipeline');
+
+  const audioBar = el('div', null, 'engAudioBar');
+  const audioLabel = el('span', 'Audio', 'engMetricLabel');
+  const audioMain = el('span', '—', 'engAudioVal');
+  audioBar.append(audioLabel, audioMain);
+  telemetryGrid.append(audioBar);
+  wrap.append(telemetryGrid);
 
   // --- ACTIONS ---
   const actionsRow = el('div', null, 'engActions');
@@ -355,15 +369,29 @@ export function renderStreamPanel({
   let samplingSender = false;
   let lastSender = null;
   let lastAudioPps = null;
-  let lastRecvMbps = '';
+  let lastAudioLost = null;
+  let lastAudioJitterMs = null;
+  let lastRecvMbps = null;
   let lastRttMs = null;
   let lastProto = '';
+  let lastNetJitterMs = null;
   let lastJitterMs = null;
+  let lastDecodeMs = null;
   let lastDecoded = null;
   let lastCodec = '';
   let lastRes = '';
   let lastFps = null;
   let lastDropped = null;
+  let lastFreezeCount = null;
+  let lastFreezeSec = null;
+  let lastFreezeBumpAt = 0;
+  let synthFreezeCount = 0;
+  let synthFreezeSec = 0;
+  let lastPacketsLost = null;
+  let lastLossPct = null;
+  let lastNack = null;
+  let lastPli = null;
+  let lastKeyFrames = null;
 
   const isVisible = (session) =>
     document.visibilityState === 'visible' &&
@@ -373,42 +401,98 @@ export function renderStreamPanel({
 
   const join = (...values) => values.filter(Boolean).join(' · ');
 
+  const setTone = (node, tone) => {
+    node.classList.toggle('is-warn', tone === 'warn');
+    node.classList.toggle('is-bad', tone === 'bad');
+  };
+
   function renderTelemetry() {
+    // 1. Transport
     const protoText = lastProto ? lastProto.toUpperCase() : (lastSender?.iceNominated ? 'ICE' : '');
     const rttText = Number.isFinite(lastRttMs) ? `${Math.round(lastRttMs)} ms RTT` : '';
-    transportOut.textContent = join(protoText, rttText) || 'Connecting…';
+    transportCard.main.textContent = join(protoText, rttText) || 'Connecting…';
+    transportCard.sub.textContent = Number.isFinite(lastNetJitterMs)
+      ? `net jitter ${lastNetJitterMs.toFixed(1)} ms`
+      : '—';
+    setTone(
+      transportCard.main,
+      !Number.isFinite(lastRttMs) ? '' : lastRttMs >= 150 ? 'bad' : lastRttMs >= 80 ? 'warn' : '',
+    );
 
+    // 2. Video
     const codecText = (lastCodec || lastSender?.codec || '').toUpperCase();
-    const fpsText = Number.isFinite(lastFps) ? `${Math.round(lastFps)} fps` : (lastSender?.fps ? `${lastSender.fps} fps` : '');
-    const dropText = Number.isFinite(lastDropped) ? `drop ${lastDropped}` : '';
-    videoOut.textContent = join(codecText, lastRes, fpsText, dropText) || 'Waiting for video…';
+    const fpsText = Number.isFinite(lastFps)
+      ? `${Math.round(lastFps)} fps`
+      : (lastSender?.fps ? `${lastSender.fps} fps` : '');
+    videoCard.main.textContent = join(fpsText, codecText) || 'Waiting…';
+    videoCard.sub.textContent = lastRes || '—';
 
-    const bweMbps = Number.isFinite(lastSender?.appliedBitrateKbps) && lastSender.appliedBitrateKbps > 0
-      ? `enc ${(lastSender.appliedBitrateKbps / 1000).toFixed(1)} Mbps`
+    // 3. Freezes
+    const hasNativeFreeze = Number.isFinite(lastFreezeCount);
+    const fCount = hasNativeFreeze ? lastFreezeCount : synthFreezeCount;
+    const fSec = hasNativeFreeze && Number.isFinite(lastFreezeSec) ? lastFreezeSec : synthFreezeSec;
+    const fDurText = fSec >= 10 ? `${fSec.toFixed(1)}s` : `${fSec.toFixed(2)}s`;
+    freezesCard.main.textContent = `${fCount} · ${fDurText}`;
+    const dropText = Number.isFinite(lastDropped) ? `drop ${lastDropped}` : 'drop 0';
+    const avgFreezeText = fCount > 0 ? `avg ${Math.round((fSec / fCount) * 1000)} ms` : 'smooth';
+    freezesCard.sub.textContent = join(dropText, avgFreezeText);
+    const recentFreeze = lastFreezeBumpAt > 0 && (performance.now() - lastFreezeBumpAt) < 5000;
+    setTone(freezesCard.main, recentFreeze ? 'bad' : fCount > 0 ? 'warn' : '');
+
+    // 4. Loss & Recovery
+    const lossPctText = Number.isFinite(lastLossPct) ? `${lastLossPct.toFixed(1)}%` : '0.0%';
+    const lostCntText = Number.isFinite(lastPacketsLost) ? `${lastPacketsLost} lost` : '0 lost';
+    lossCard.main.textContent = `${lossPctText} (${lostCntText})`;
+    const recParts = [];
+    if (Number.isFinite(lastNack)) recParts.push(`nack ${lastNack}`);
+    if (Number.isFinite(lastPli)) recParts.push(`pli ${lastPli}`);
+    if (Number.isFinite(lastKeyFrames)) recParts.push(`kf ${lastKeyFrames}`);
+    lossCard.sub.textContent = recParts.join(' · ') || '—';
+    setTone(
+      lossCard.main,
+      !Number.isFinite(lastLossPct) ? '' : lastLossPct >= 3 ? 'bad' : lastLossPct >= 0.5 ? 'warn' : '',
+    );
+
+    // 5. Bitrate
+    const rxText = Number.isFinite(lastRecvMbps) ? `${lastRecvMbps.toFixed(1)} Mbps rx` : '—';
+    bitrateCard.main.textContent = rxText;
+    const encText = Number.isFinite(lastSender?.appliedBitrateKbps) && lastSender.appliedBitrateKbps > 0
+      ? `enc ${(lastSender.appliedBitrateKbps / 1000).toFixed(1)}M`
       : (Number.isFinite(lastSender?.targetBitrateBps) && lastSender.targetBitrateBps > 0
-        ? `BWE ${(lastSender.targetBitrateBps / 1e6).toFixed(1)} Mbps`
+        ? `bwe ${(lastSender.targetBitrateBps / 1e6).toFixed(1)}M`
         : '');
-    const capMbps = Number.isFinite(lastSender?.maxBitrateKbps) && lastSender.maxBitrateKbps > 0
+    const capText = Number.isFinite(lastSender?.maxBitrateKbps) && lastSender.maxBitrateKbps > 0
       ? `cap ${(lastSender.maxBitrateKbps / 1000).toFixed(0)}M`
       : '';
-    bitrateOut.textContent = join(lastRecvMbps, bweMbps, capMbps) || '—';
+    bitrateCard.sub.textContent = join(encText, capText) || '—';
 
+    // 6. Pipeline (Jitter Buffer + Decode Time + TX/Dec frames)
     const jbText = Number.isFinite(lastJitterMs) ? `jb ${lastJitterMs.toFixed(1)} ms` : '';
+    const decMsText = Number.isFinite(lastDecodeMs) ? `dec ${lastDecodeMs.toFixed(1)} ms` : '';
+    pipelineCard.main.textContent = join(jbText, decMsText) || '—';
     const framesText = lastSender?.framesSent != null && lastDecoded != null
       ? `tx ${lastSender.framesSent} / dec ${lastDecoded}`
       : (lastDecoded != null ? `dec ${lastDecoded}` : '');
-    bufferOut.textContent = join(jbText, framesText) || '—';
+    pipelineCard.sub.textContent = framesText || '—';
+    setTone(
+      pipelineCard.main,
+      Number.isFinite(lastDecodeMs) && lastDecodeMs >= 16 ? 'warn' : '',
+    );
 
+    // 7. Audio bar
     if (lastSender) {
       if (!lastSender.audioEnabled) {
-        audioOut.textContent = 'OFF (0 pkt/s)';
-      } else if (Number.isFinite(lastAudioPps)) {
-        audioOut.textContent = `Opus ${Math.round(lastAudioPps)} pkt/s`;
+        audioMain.textContent = 'OFF · 0 pkt/s';
       } else {
-        audioOut.textContent = `Opus (${lastSender.audioPacketsSent ?? 0} pkts)`;
+        const rateText = Number.isFinite(lastAudioPps)
+          ? `Opus · ${Math.round(lastAudioPps)} pkt/s`
+          : `Opus · ${lastSender.audioPacketsSent ?? 0} pkts`;
+        const aJbText = Number.isFinite(lastAudioJitterMs) ? `jb ${lastAudioJitterMs.toFixed(1)} ms` : '';
+        const aLostText = Number.isFinite(lastAudioLost) && lastAudioLost > 0 ? `${lastAudioLost} lost` : '';
+        audioMain.textContent = join(rateText, aJbText, aLostText);
       }
     } else {
-      audioOut.textContent = '—';
+      audioMain.textContent = '—';
     }
   }
 
@@ -437,9 +521,17 @@ export function renderStreamPanel({
 
   function applyReceiverReport(session, report) {
     if (!isVisible(session) || !report) return;
-    const inbound = [...report.values()].find(
-      (r) => r.type === 'inbound-rtp' && r.kind === 'video',
-    );
+    let inbound = null;
+    let audioInbound = null;
+    for (const r of report.values()) {
+      if (r.type !== 'inbound-rtp') continue;
+      if (r.kind === 'video' || r.mediaType === 'video') inbound = r;
+      else if (r.kind === 'audio' || r.mediaType === 'audio') audioInbound = r;
+    }
+    if (audioInbound) {
+      lastAudioLost = Number.isFinite(audioInbound.packetsLost) ? audioInbound.packetsLost : null;
+      lastAudioJitterMs = Number.isFinite(audioInbound.jitter) ? audioInbound.jitter * 1000 : null;
+    }
     if (!inbound) return;
     const codec = report.get(inbound.codecId)?.mimeType?.split('/')[1] || '';
     const transport = report.get(inbound.transportId);
@@ -449,19 +541,45 @@ export function renderStreamPanel({
     const proto = localCand?.protocol || remoteCand?.protocol || '';
     lastProto = proto === 'tcp' ? 'ICE-TCP' : proto === 'udp' ? 'UDP' : proto;
     lastRttMs = Number.isFinite(pair?.currentRoundTripTime) ? pair.currentRoundTripTime * 1000 : null;
+    lastNetJitterMs = Number.isFinite(inbound.jitter) ? inbound.jitter * 1000 : null;
     lastCodec = codec;
     lastRes = inbound.frameWidth && inbound.frameHeight ? `${inbound.frameWidth}×${inbound.frameHeight}` : '';
     lastFps = Number.isFinite(inbound.framesPerSecond) ? inbound.framesPerSecond : null;
     lastDropped = Number.isFinite(inbound.framesDropped) ? inbound.framesDropped : null;
     lastDecoded = Number.isFinite(inbound.framesDecoded) ? inbound.framesDecoded : null;
+    lastPacketsLost = Number.isFinite(inbound.packetsLost) ? inbound.packetsLost : null;
+    lastNack = Number.isFinite(inbound.nackCount) ? inbound.nackCount : null;
+    lastPli = Number.isFinite(inbound.pliCount) ? inbound.pliCount : null;
+    lastKeyFrames = Number.isFinite(inbound.keyFramesDecoded) ? inbound.keyFramesDecoded : null;
+
+    if (Number.isFinite(inbound.freezeCount)) {
+      if (lastFreezeCount !== null && inbound.freezeCount > lastFreezeCount) {
+        lastFreezeBumpAt = performance.now();
+      }
+      lastFreezeCount = inbound.freezeCount;
+      lastFreezeSec = Number.isFinite(inbound.totalFreezesDuration) ? inbound.totalFreezesDuration : 0;
+    }
 
     if (previousReceiver) {
       const dt = (inbound.timestamp - previousReceiver.timestamp) / 1000;
       const bits = (inbound.bytesReceived - previousReceiver.bytesReceived) * 8;
-      if (dt > 0 && bits >= 0) lastRecvMbps = `${(bits / 1e6 / dt).toFixed(1)} Mbps`;
+      if (dt > 0 && bits >= 0) lastRecvMbps = bits / 1e6 / dt;
       const dJbDelay = (inbound.jitterBufferDelay ?? 0) - (previousReceiver.jitterBufferDelay ?? 0);
       const dJbCount = (inbound.jitterBufferEmittedCount ?? 0) - (previousReceiver.jitterBufferEmittedCount ?? 0);
       if (dJbCount > 0 && dJbDelay >= 0) lastJitterMs = (dJbDelay / dJbCount) * 1000;
+      const dDecTime = (inbound.totalDecodeTime ?? 0) - (previousReceiver.totalDecodeTime ?? 0);
+      const dDecFrames = (inbound.framesDecoded ?? 0) - (previousReceiver.framesDecoded ?? 0);
+      if (dDecFrames > 0 && dDecTime >= 0) lastDecodeMs = (dDecTime / dDecFrames) * 1000;
+      const dLost = Math.max(0, (inbound.packetsLost ?? 0) - (previousReceiver.packetsLost ?? 0));
+      const dRecv = Math.max(0, (inbound.packetsReceived ?? 0) - (previousReceiver.packetsReceived ?? 0));
+      const dTot = dLost + dRecv;
+      if (dTot > 0) lastLossPct = (dLost / dTot) * 100;
+      else if (dLost === 0 && dt > 0) lastLossPct = 0;
+      if (!Number.isFinite(inbound.freezeCount) && dt >= 0.4 && dDecFrames === 0 && dRecv > 0) {
+        synthFreezeCount += 1;
+        synthFreezeSec += dt;
+        lastFreezeBumpAt = performance.now();
+      }
     }
     previousReceiver = inbound;
     renderTelemetry();
@@ -475,11 +593,29 @@ export function renderStreamPanel({
     previousSenderAt = 0;
     lastSender = null;
     lastAudioPps = null;
-    lastRecvMbps = '';
+    lastAudioLost = null;
+    lastAudioJitterMs = null;
+    lastRecvMbps = null;
     lastRttMs = null;
     lastProto = '';
+    lastNetJitterMs = null;
     lastJitterMs = null;
+    lastDecodeMs = null;
     lastDecoded = null;
+    lastCodec = '';
+    lastRes = '';
+    lastFps = null;
+    lastDropped = null;
+    lastFreezeCount = null;
+    lastFreezeSec = null;
+    lastFreezeBumpAt = 0;
+    synthFreezeCount = 0;
+    synthFreezeSec = 0;
+    lastPacketsLost = null;
+    lastLossPct = null;
+    lastNack = null;
+    lastPli = null;
+    lastKeyFrames = null;
   };
 
   const onStatsTick = (session, report) => {

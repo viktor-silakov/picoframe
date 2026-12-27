@@ -1856,11 +1856,21 @@ dialog select:hover {
 .readings dd.relay-fix-row {
   margin-top: 6px;
 }
+dialog[data-kind='stream'] {
+  width: min(464px, calc(100% - 24px));
+  padding: 14px 16px;
+}
 .engPanel {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  min-width: 280px;
+  gap: 4px;
+  min-width: 0;
+}
+.engPanel .field {
+  padding: 4px 0;
+}
+.engPanel .field > span {
+  font-size: 13px;
 }
 .engSectionTitle {
   font-size: 10.5px;
@@ -1874,6 +1884,19 @@ dialog select:hover {
   margin-top: 0;
 }
 .engCompactField .segmented button {
+  padding: 4px 9px;
+  font-size: 12px;
+}
+.engToggleGrid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px 14px;
+}
+.engToggleGrid .field {
+  padding: 3px 0;
+  gap: 8px;
+}
+.engToggleGrid .segmented button {
   padding: 4px 8px;
   font-size: 12px;
 }
@@ -1883,12 +1906,12 @@ dialog select:hover {
 .engSliderWrap {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 .engRange {
   -webkit-appearance: none;
   appearance: none;
-  width: 96px;
+  width: 148px;
   height: 18px;
   margin: 0;
   background: transparent;
@@ -1910,36 +1933,78 @@ dialog select:hover {
   border: 0;
 }
 .engSliderVal {
-  min-width: 54px;
+  min-width: 58px;
   text-align: right;
   font: 550 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
   color: rgba(244, 244, 245, 0.88);
 }
-.engReadings {
+.engTelemetryGrid {
   display: grid;
-  grid-template-columns: 74px minmax(0, 1fr);
-  gap: 4px 10px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
   margin: 2px 0 4px;
-  padding: 8px 10px;
+}
+.engMetric {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  min-width: 0;
+}
+.engMetricLabel {
+  font-size: 10px;
+  font-weight: 620;
+  letter-spacing: 0.05em;
+  text-transform: uppercase;
+  color: rgba(244, 244, 245, 0.48);
+}
+.engMetricMain {
+  font: 580 12.5px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: rgba(244, 244, 245, 0.94);
+  white-space: nowrap;
+}
+.engMetricMain.is-warn {
+  color: #fbbf24;
+}
+.engMetricMain.is-bad {
+  color: #f87171;
+}
+.engMetricSub {
+  font: 480 11px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+  color: rgba(244, 244, 245, 0.56);
+  white-space: nowrap;
+}
+.engAudioBar {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
   border-radius: 9px;
   background: rgba(255, 255, 255, 0.04);
   border: 1px solid rgba(255, 255, 255, 0.08);
 }
-.engReadings dt {
-  margin: 0;
-  font-size: 11.5px;
-  font-weight: 550;
-  color: rgba(244, 244, 245, 0.52);
-}
-.engReadings dd {
-  margin: 0;
-  font: 500 11.5px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+.engAudioVal {
+  font: 520 11.5px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   font-variant-numeric: tabular-nums;
-  color: rgba(244, 244, 245, 0.9);
-  overflow: hidden;
-  text-overflow: ellipsis;
+  color: rgba(244, 244, 245, 0.88);
   white-space: nowrap;
+}
+@media (max-width: 480px) {
+  .engToggleGrid,
+  .engTelemetryGrid {
+    grid-template-columns: 1fr;
+  }
+  .engRange {
+    width: 112px;
+  }
 }
 .engActions {
   display: grid;
