@@ -226,6 +226,7 @@ export function initSession({
     session.stopJb?.();
     session.stopLiveness?.();
     session.stopPresentationWatchdog?.();
+    session.stopDiagHb?.();
     session.stopFirstFrameListeners?.();
     clearFirstFrameWatchdog(session, false);
     session.sendInput?.cancelPending?.();
@@ -707,32 +708,102 @@ export function initSession({
         }, 4000);
       };
       session.stopLiveness = stopLiveness;
-      const emitDiagEvent = (event, dec = -1, pres = -1) => {
+      let probeCanvas = null;
+      let probeCtx = null;
+      const sampleVideoLuma = () => {
+        if (!(video.videoWidth > 0) || video.readyState < 2) return -1;
         try {
+          if (!probeCanvas) {
+            probeCanvas = document.createElement('canvas');
+            probeCanvas.width = 16;
+            probeCanvas.height = 10;
+            probeCtx = probeCanvas.getContext('2d', { willReadFrequently: true });
+          }
+          if (!probeCtx) return -1;
+          probeCtx.drawImage(video, 0, 0, 16, 10);
+          const d = probeCtx.getImageData(0, 0, 16, 10).data;
+          let sum = 0;
+          const n = d.length / 4;
+          for (let i = 0; i < d.length; i += 4) {
+            sum += (d[i] + d[i + 1] + d[i + 2]) / 3;
+          }
+          return Math.round(sum / n);
+        } catch {
+          return -1;
+        }
+      };
+      const emitDiagEvent = (event, extra = {}) => {
+        try {
+          const vTrack = stream?.getVideoTracks?.()[0] || null;
           window.webkit?.messageHandlers?.picoframeDiag?.postMessage({
             event: String(event || 'event'),
             w: video.videoWidth || 0,
             ready: video.readyState || 0,
             paused: Boolean(video.paused),
             muted: Boolean(video.muted),
-            dec,
-            pres,
+            trackMuted: Boolean(vTrack?.muted),
+            dec: extra.dec ?? -1,
+            kf: extra.kf ?? -1,
+            drop: extra.drop ?? -1,
+            frz: extra.frz ?? -1,
+            pres: extra.pres ?? (session.getPresentedFrames?.() ?? -1),
+            luma: extra.luma !== undefined ? extra.luma : sampleVideoLuma(),
+            focus: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
           });
         } catch {}
       };
+      let rebindTimer = null;
       const rebindVideoStream = (reason, dec = -1, pres = -1) => {
         if (current !== session || !stream) return false;
         const tracks = stream.getTracks().filter((tr) => tr.readyState !== 'ended');
         if (!tracks.length) return false;
-        const fresh = new MediaStream(tracks);
-        stream = fresh;
-        video.srcObject = fresh;
-        ensureVideoPlaying();
-        session.sendRaw('request-keyframe');
-        emitDiagEvent(reason, dec, pres);
+        emitDiagEvent(reason, { dec, pres });
+        try { video.pause(); } catch {}
+        video.srcObject = null;
+        try { video.load(); } catch {}
+        clearTimeout(rebindTimer);
+        rebindTimer = setTimeout(() => {
+          rebindTimer = null;
+          if (current !== session || !stream) return;
+          const liveTracks = stream.getTracks().filter((tr) => tr.readyState !== 'ended');
+          if (!liveTracks.length) return;
+          const fresh = new MediaStream(liveTracks);
+          stream = fresh;
+          video.srcObject = fresh;
+          ensureVideoPlaying();
+          session.sendRaw('request-keyframe');
+        }, 20);
         return true;
       };
       session.rebindVideo = rebindVideoStream;
+      session.emitDiagEvent = emitDiagEvent;
+      let diagHbTimer = null;
+      const stopDiagHb = () => {
+        if (diagHbTimer !== null) { clearInterval(diagHbTimer); diagHbTimer = null; }
+        clearTimeout(rebindTimer);
+        rebindTimer = null;
+      };
+      const startDiagHb = () => {
+        if (diagHbTimer !== null || !window.webkit?.messageHandlers?.picoframeDiag) return;
+        diagHbTimer = setInterval(async () => {
+          if (current !== session || session.pc?.connectionState !== 'connected') return;
+          let dec = -1, kf = -1, drop = -1, frz = -1;
+          try {
+            const rep = await pc.getStats();
+            for (const r of rep.values()) {
+              if (r.type === 'inbound-rtp' && r.kind === 'video') {
+                dec = r.framesDecoded ?? -1;
+                kf = r.keyFramesDecoded ?? -1;
+                drop = r.framesDropped ?? -1;
+                frz = r.freezeCount ?? -1;
+              }
+            }
+          } catch {}
+          const luma = sampleVideoLuma();
+          emitDiagEvent(luma === 0 ? 'hb_black' : 'hb', { dec, kf, drop, frz, luma });
+        }, 15000);
+      };
+      session.stopDiagHb = stopDiagHb;
       const presentationWatchdog = createPresentationWatchdog({
         video,
         isSessionActive: () => current === session && session.pc?.connectionState === 'connected',
@@ -742,7 +813,7 @@ export function initSession({
         onRequestKeyframe: () => session.sendRaw('request-keyframe'),
         onRebindVideo: (dec, pres) => rebindVideoStream('watchdog_rebind', dec, pres),
         onReconnect: (dec, pres) => {
-          emitDiagEvent('watchdog_reconnect', dec, pres);
+          emitDiagEvent('watchdog_reconnect', { dec, pres });
           clearAutoReconnect(true);
           connect();
         },
@@ -760,8 +831,14 @@ export function initSession({
           video.srcObject = stream;
           ensureVideoPlaying();
           if (video.videoWidth > 0) checkFirstFrame();
+          track.onmute = () => {
+            if (current === session) emitDiagEvent('track_mute');
+          };
           track.onunmute = () => {
-            if (current === session && video.paused) ensureVideoPlaying();
+            if (current === session) {
+              emitDiagEvent('track_unmute');
+              if (video.paused) ensureVideoPlaying();
+            }
           };
         } else if (track.kind === 'audio') {
           if (!video.srcObject) video.srcObject = stream;
@@ -793,10 +870,14 @@ export function initSession({
           jb.start();
           startLiveness();
           presentationWatchdog.start();
+          startDiagHb();
+          emitDiagEvent('connected');
         } else if (pc.connectionState === 'disconnected') {
           jb.stop();
           stopLiveness();
           presentationWatchdog.stop();
+          stopDiagHb();
+          emitDiagEvent('conn_disconnected');
           snapshotRtcStats(pc);
           if (ov()?.hostUpdating) return;
           clearTimeout(disconnectTimer);
@@ -807,6 +888,9 @@ export function initSession({
         } else if (pc.connectionState === 'failed') {
           jb.stop();
           stopLiveness();
+          presentationWatchdog.stop();
+          stopDiagHb();
+          emitDiagEvent('conn_failed');
           presentationWatchdog.stop();
           snapshotRtcStats(pc);
           if (ov()?.hostUpdating) return;

@@ -15,6 +15,7 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <WebKit/WebKit.h>
 #include <dlfcn.h>
+#include <fcntl.h>
 #include <limits.h>
 #include <math.h>
 #include <os/lock.h>
@@ -25,6 +26,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 int32_t tr_mac_tune_udp_socket(int32_t fd) {
@@ -2501,16 +2505,57 @@ static void tr_diag_copy_err(NSDictionary *dict, NSString *key, char *out, size_
     out[j] = '\0';
 }
 
+static FILE *tr_viewer_diag_log_open(BOOL truncate) {
+    NSString *tmp = NSTemporaryDirectory();
+    if (!tmp || tmp.length == 0) return NULL;
+    NSString *path = [tmp stringByAppendingPathComponent:@"picoframe-viewer-diag.log"];
+    const char *cpath = [path fileSystemRepresentation];
+    if (!cpath) return NULL;
+    int flags = O_WRONLY | O_CREAT | O_NOFOLLOW | (truncate ? O_TRUNC : O_APPEND);
+    int fd = open(cpath, flags, 0600);
+    if (fd < 0) return NULL;
+    struct stat st;
+    if (!truncate && fstat(fd, &st) == 0 && st.st_size > 65536) {
+        if (ftruncate(fd, 0) != 0) {
+            close(fd);
+            return NULL;
+        }
+        lseek(fd, 0, SEEK_SET);
+    }
+    return fdopen(fd, truncate ? "w" : "a");
+}
+
+static void tr_viewer_diag_write_line(BOOL allowFileLog, const char *line) {
+    if (!line) return;
+    fprintf(stderr, "%s\n", line);
+    fflush(stderr);
+    if (!allowFileLog) return;
+    FILE *f = tr_viewer_diag_log_open(NO);
+    if (!f) return;
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct tm tm_buf;
+    localtime_r(&tv.tv_sec, &tm_buf);
+    fprintf(
+        f,
+        "%02d:%02d:%02d.%03d %s\n",
+        tm_buf.tm_hour, tm_buf.tm_min, tm_buf.tm_sec, (int)(tv.tv_usec / 1000), line
+    );
+    fclose(f);
+}
+
 @interface TrViewerDiagHandler : NSObject <WKScriptMessageHandler>
 @property(nonatomic, strong, readonly) NSURL *baseURL;
-- (instancetype)initWithBaseURL:(NSURL *)baseURL;
+@property(nonatomic, assign, readonly) BOOL logToFile;
+- (instancetype)initWithBaseURL:(NSURL *)baseURL logToFile:(BOOL)logToFile;
 @end
 
 @implementation TrViewerDiagHandler
-- (instancetype)initWithBaseURL:(NSURL *)baseURL {
+- (instancetype)initWithBaseURL:(NSURL *)baseURL logToFile:(BOOL)logToFile {
     self = [super init];
     if (self) {
         _baseURL = baseURL;
+        _logToFile = logToFile;
     }
     return self;
 }
@@ -2533,14 +2578,22 @@ static void tr_diag_copy_err(NSDictionary *dict, NSString *key, char *out, size_
         long ready = tr_diag_long(dict, @"ready", 0);
         int paused = tr_diag_bool(dict, @"paused");
         int muted = tr_diag_bool(dict, @"muted");
+        int trackMuted = tr_diag_bool(dict, @"trackMuted");
         long dec = tr_diag_long(dict, @"dec", -1);
+        long kf = tr_diag_long(dict, @"kf", -1);
+        long drop = tr_diag_long(dict, @"drop", -1);
+        long frz = tr_diag_long(dict, @"frz", -1);
         long pres = tr_diag_long(dict, @"pres", -1);
-        fprintf(
-            stderr,
-            "[viewer-diag] event=%s w=%ld ready=%ld paused=%d muted=%d dec=%ld pres=%ld\n",
-            evBuf, w, ready, paused, muted, dec, pres
+        long luma = tr_diag_long(dict, @"luma", -1);
+        int focus = tr_diag_bool(dict, @"focus");
+        char line[384];
+        snprintf(
+            line,
+            sizeof(line),
+            "[viewer-diag] event=%s w=%ld ready=%ld paused=%d muted=%d trkMuted=%d dec=%ld kf=%ld drop=%ld frz=%ld pres=%ld luma=%ld focus=%d",
+            evBuf, w, ready, paused, muted, trackMuted, dec, kf, drop, frz, pres, luma, focus
         );
-        fflush(stderr);
+        tr_viewer_diag_write_line(_logToFile, line);
         return;
     }
     long w = tr_diag_long(dict, @"w", 0);
@@ -2557,11 +2610,14 @@ static void tr_diag_copy_err(NSDictionary *dict, NSString *key, char *out, size_
     tr_diag_copy_token(dict, @"ice", iceBuf, sizeof(iceBuf), "none");
     tr_diag_copy_token(dict, @"conn", connBuf, sizeof(connBuf), "none");
     tr_diag_copy_err(dict, @"err", errBuf, sizeof(errBuf));
-    fprintf(
-        stderr,
-        "[viewer-diag] w=%ld h=%ld ready=%ld paused=%d muted=%d decoded=%ld pkts=%ld ice=%s conn=%s overlayHidden=%d err=\"%s\"\n",
+    char line[512];
+    snprintf(
+        line,
+        sizeof(line),
+        "[viewer-diag] w=%ld h=%ld ready=%ld paused=%d muted=%d decoded=%ld pkts=%ld ice=%s conn=%s overlayHidden=%d err=\"%s\"",
         w, h, ready, paused, muted, decoded, pkts, iceBuf, connBuf, overlayHidden, errBuf
     );
+    tr_viewer_diag_write_line(_logToFile, line);
 }
 @end
 
@@ -3197,7 +3253,11 @@ int32_t tr_mac_open_viewer_ex(
         TrClipboardHandler *clipboardHandler = [[TrClipboardHandler alloc] initWithBaseURL:url];
         [cfg.userContentController addScriptMessageHandler:clipboardHandler name:@"picoframeClipboard"];
 
-        TrViewerDiagHandler *diagHandler = [[TrViewerDiagHandler alloc] initWithBaseURL:url];
+        if (!isHeadless) {
+            FILE *initLog = tr_viewer_diag_log_open(YES);
+            if (initLog) fclose(initLog);
+        }
+        TrViewerDiagHandler *diagHandler = [[TrViewerDiagHandler alloc] initWithBaseURL:url logToFile:!isHeadless];
         [cfg.userContentController addScriptMessageHandler:diagHandler name:@"picoframeDiag"];
 
         TrSessionHandler *sessionHandler = [[TrSessionHandler alloc] initWithBaseURL:url];
