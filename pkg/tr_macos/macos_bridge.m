@@ -1242,14 +1242,15 @@ typedef struct {
     BOOL _hevc;
     BOOL _capture_audio;
     BOOL _forceKeyframe;
+    BOOL _dropUntilKeyframe;
     BOOL _stopped;
     uint64_t _kfReqGen;
-    int64_t _lastFramePtsUs;
-    uint8_t *_lastIdrData;
-    size_t _lastIdrLen;
+    CVImageBufferRef _lastPixelBuf;
+    CMTime _lastInputPts;
 }
 - (instancetype)initWithHevc:(BOOL)hevc captureAudio:(BOOL)captureAudio;
 - (BOOL)setupOpusEncoder;
+- (void)markReferenceBroken;
 - (void)pushAnnexB:(uint8_t *)data len:(size_t)len ptsUs:(int64_t)ptsUs keyframe:(int32_t)kf;
 - (int32_t)peekFrameLen;
 - (int32_t)pollFrame:(uint8_t *)buf cap:(size_t)cap ptsUsOut:(int64_t *)ptsOut kfOut:(int32_t *)kfOut;
@@ -1312,13 +1313,20 @@ static void tr_vt_output_cb(
     CMSampleBufferRef sampleBuffer
 ) {
     (void)sourceFrameRefCon;
-    if (status != noErr || !sampleBuffer || (infoFlags & kVTEncodeInfo_FrameDropped)) return;
     TrCaptureSession *sess = (__bridge TrCaptureSession *)outputCallbackRefCon;
     if (!sess) return;
+    if (status != noErr) {
+        [sess markReferenceBroken];
+        return;
+    }
+    if (!sampleBuffer || (infoFlags & kVTEncodeInfo_FrameDropped)) return;
 
     CMBlockBufferRef block = CMSampleBufferGetDataBuffer(sampleBuffer);
     CMFormatDescriptionRef fmt = CMSampleBufferGetFormatDescription(sampleBuffer);
-    if (!block || !fmt) return;
+    if (!block || !fmt) {
+        [sess markReferenceBroken];
+        return;
+    }
 
     bool is_kf = true;
     CFArrayRef atts = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
@@ -1356,7 +1364,10 @@ static void tr_vt_output_cb(
     }
 
     size_t totalLen = CMBlockBufferGetDataLength(block);
-    if (totalLen == 0) return;
+    if (totalLen == 0) {
+        [sess markReferenceBroken];
+        return;
+    }
 
     size_t atOff = 0;
     size_t blkLen = 0;
@@ -1368,9 +1379,13 @@ static void tr_vt_output_cb(
         avcc = (const uint8_t *)rawPtr;
     } else {
         tempBuf = (uint8_t *)malloc(totalLen);
-        if (!tempBuf) return;
+        if (!tempBuf) {
+            [sess markReferenceBroken];
+            return;
+        }
         if (CMBlockBufferCopyDataBytes(block, 0, totalLen, tempBuf) != kCMBlockBufferNoErr) {
             free(tempBuf);
+            [sess markReferenceBroken];
             return;
         }
         avcc = tempBuf;
@@ -1387,12 +1402,14 @@ static void tr_vt_output_cb(
     }
     if (nalOutBytes == 0) {
         free(tempBuf);
+        [sess markReferenceBroken];
         return;
     }
 
     uint8_t *out = (uint8_t *)malloc(paramBytes + nalOutBytes);
     if (!out) {
         free(tempBuf);
+        [sess markReferenceBroken];
         return;
     }
 
@@ -1440,6 +1457,8 @@ static void tr_vt_output_cb(
         _hevc = hevc;
         _capture_audio = captureAudio;
         _forceKeyframe = YES;
+        _dropUntilKeyframe = YES;
+        _lastInputPts = kCMTimeInvalid;
         _queue = dispatch_queue_create("tr_macos.capture", DISPATCH_QUEUE_SERIAL);
         if (captureAudio) {
             _audio_queue = dispatch_queue_create("tr_macos.audio", DISPATCH_QUEUE_SERIAL);
@@ -1463,6 +1482,10 @@ static void tr_vt_output_cb(
     }
     free(_opus_out_buf);
     _opus_out_buf = NULL;
+    if (_lastPixelBuf) {
+        CVBufferRelease(_lastPixelBuf);
+        _lastPixelBuf = NULL;
+    }
 }
 
 - (BOOL)setupOpusEncoder {
@@ -1511,6 +1534,21 @@ static void tr_vt_output_cb(
     return YES;
 }
 
+- (void)markReferenceBroken {
+    os_unfair_lock_lock(&_lock);
+    if (!_stopped) {
+        for (size_t i = 0; i < TR_RING_CAP; i++) {
+            free(_ring[i].data);
+            _ring[i].data = NULL;
+        }
+        _head = 0;
+        _count = 0;
+        _forceKeyframe = YES;
+        _dropUntilKeyframe = YES;
+    }
+    os_unfair_lock_unlock(&_lock);
+}
+
 - (void)pushAnnexB:(uint8_t *)data len:(size_t)len ptsUs:(int64_t)ptsUs keyframe:(int32_t)kf {
     os_unfair_lock_lock(&_lock);
     if (_stopped) {
@@ -1518,28 +1556,33 @@ static void tr_vt_output_cb(
         free(data);
         return;
     }
+    if (_dropUntilKeyframe) {
+        if (kf == 0) {
+            os_unfair_lock_unlock(&_lock);
+            free(data);
+            return;
+        }
+        _dropUntilKeyframe = NO;
+    }
     if (_count == TR_RING_CAP) {
-        free(_ring[_head].data);
-        _ring[_head].data = NULL;
-        _head = (_head + 1) % TR_RING_CAP;
-        _count--;
-        _forceKeyframe = YES;
+        // Never leave dependent P-frames behind a dropped frame: flush the ring and wait for a clean IDR.
+        for (size_t i = 0; i < TR_RING_CAP; i++) {
+            free(_ring[i].data);
+            _ring[i].data = NULL;
+        }
+        _head = 0;
+        _count = 0;
+        if (kf == 0) {
+            _forceKeyframe = YES;
+            _dropUntilKeyframe = YES;
+            os_unfair_lock_unlock(&_lock);
+            free(data);
+            return;
+        }
     }
     size_t idx = (_head + _count) % TR_RING_CAP;
     _ring[idx] = (TrFrameSlot){ .data = data, .len = len, .pts_us = ptsUs, .keyframe = kf };
     _count++;
-    if (ptsUs > _lastFramePtsUs) {
-        _lastFramePtsUs = ptsUs;
-    }
-    if (kf != 0 && data && len > 0 && len <= (size_t)(4 * 1024 * 1024)) {
-        uint8_t *idrCopy = (uint8_t *)malloc(len);
-        if (idrCopy) {
-            memcpy(idrCopy, data, len);
-            free(_lastIdrData);
-            _lastIdrData = idrCopy;
-            _lastIdrLen = len;
-        }
-    }
     os_unfair_lock_unlock(&_lock);
 }
 
@@ -1827,27 +1870,32 @@ static void tr_vt_output_cb(
     }
     if (q) {
         __weak TrCaptureSession *weakSelf = self;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), q, ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), q, ^{
             TrCaptureSession *strongSelf = weakSelf;
             if (!strongSelf) return;
             os_unfair_lock_lock(&strongSelf->_lock);
             if (strongSelf->_stopped || !strongSelf->_forceKeyframe || strongSelf->_kfReqGen != gen
-                || !strongSelf->_lastIdrData || strongSelf->_lastIdrLen == 0) {
+                || !strongSelf->_vt || !strongSelf->_lastPixelBuf || !CMTIME_IS_VALID(strongSelf->_lastInputPts)) {
                 os_unfair_lock_unlock(&strongSelf->_lock);
                 return;
             }
-            size_t copyLen = strongSelf->_lastIdrLen;
-            uint8_t *copy = (uint8_t *)malloc(copyLen);
-            if (!copy) {
-                os_unfair_lock_unlock(&strongSelf->_lock);
-                return;
-            }
-            memcpy(copy, strongSelf->_lastIdrData, copyLen);
-            int64_t nextPts = strongSelf->_lastFramePtsUs + 33333;
-            strongSelf->_lastFramePtsUs = nextPts;
+            VTCompressionSessionRef vt = (VTCompressionSessionRef)CFRetain(strongSelf->_vt);
+            CVImageBufferRef buf = CVBufferRetain(strongSelf->_lastPixelBuf);
+            CMTime nextPts = CMTimeAdd(strongSelf->_lastInputPts, CMTimeMake(1, 1000));
+            strongSelf->_lastInputPts = nextPts;
             strongSelf->_forceKeyframe = NO;
             os_unfair_lock_unlock(&strongSelf->_lock);
-            [strongSelf pushAnnexB:copy len:copyLen ptsUs:nextPts keyframe:1];
+
+            const void *keys[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
+            const void *vals[1] = { kCFBooleanTrue };
+            CFDictionaryRef props = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            OSStatus enc = VTCompressionSessionEncodeFrame(vt, buf, nextPts, kCMTimeInvalid, props, NULL, NULL);
+            if (props) CFRelease(props);
+            CVBufferRelease(buf);
+            CFRelease(vt);
+            if (enc != noErr) {
+                [strongSelf markReferenceBroken];
+            }
         });
     }
 }
@@ -1904,6 +1952,8 @@ static void tr_vt_output_cb(
     CVImageBufferRef pixelBuf = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!pixelBuf) return;
 
+    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
+
     os_unfair_lock_lock(&_lock);
     if (_stopped || !_vt) {
         os_unfair_lock_unlock(&_lock);
@@ -1912,19 +1962,29 @@ static void tr_vt_output_cb(
     VTCompressionSessionRef vt = (VTCompressionSessionRef)CFRetain(_vt);
     BOOL forceKF = _forceKeyframe;
     _forceKeyframe = NO;
+    if (_lastPixelBuf) {
+        CVBufferRelease(_lastPixelBuf);
+    }
+    _lastPixelBuf = CVBufferRetain(pixelBuf);
+    CMTime encPts = pts;
+    if (CMTIME_IS_VALID(_lastInputPts) && CMTIME_IS_VALID(pts) && CMTimeCompare(pts, _lastInputPts) <= 0) {
+        encPts = CMTimeAdd(_lastInputPts, CMTimeMake(1, 1000));
+    }
+    if (CMTIME_IS_VALID(encPts)) {
+        _lastInputPts = encPts;
+    }
     os_unfair_lock_unlock(&_lock);
 
-    CMTime pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer);
     CFDictionaryRef props = NULL;
     if (forceKF) {
         const void *keys[1] = { kVTEncodeFrameOptionKey_ForceKeyFrame };
         const void *vals[1] = { kCFBooleanTrue };
         props = CFDictionaryCreate(NULL, keys, vals, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     }
-    OSStatus enc = VTCompressionSessionEncodeFrame(vt, pixelBuf, pts, kCMTimeInvalid, props, NULL, NULL);
+    OSStatus enc = VTCompressionSessionEncodeFrame(vt, pixelBuf, encPts, kCMTimeInvalid, props, NULL, NULL);
     if (props) CFRelease(props);
-    if (enc != noErr && forceKF) {
-        [self requestKeyframe];
+    if (enc != noErr) {
+        [self markReferenceBroken];
     }
     CFRelease(vt);
 }
@@ -1981,9 +2041,11 @@ static void tr_vt_output_cb(
     }
     _head = 0;
     _count = 0;
-    free(_lastIdrData);
-    _lastIdrData = NULL;
-    _lastIdrLen = 0;
+    if (_lastPixelBuf) {
+        CVBufferRelease(_lastPixelBuf);
+        _lastPixelBuf = NULL;
+    }
+    _lastInputPts = kCMTimeInvalid;
     os_unfair_lock_unlock(&_lock);
 
     os_unfair_lock_lock(&_audio_lock);
@@ -2112,7 +2174,7 @@ int64_t tr_mac_capture_start_ex(
         cfg.height = h;
         cfg.pixelFormat = kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange;
         cfg.minimumFrameInterval = CMTimeMake(95, (int32_t)(targetFps * 100));
-        cfg.queueDepth = 5;
+        cfg.queueDepth = 6;
         cfg.showsCursor = (show_cursor != 0);
         if (wantAudio) {
             if (@available(macOS 13.0, *)) {
