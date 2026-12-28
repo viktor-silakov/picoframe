@@ -434,6 +434,7 @@ function startViewer() {
   let windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
   let windowOccluded = Boolean(document.hidden);
   let bgPowerSaveTimer = null;
+  let decodeFpsCap = null;
 
   function clearBgPowerSaveTimer() {
     if (bgPowerSaveTimer !== null) {
@@ -459,7 +460,9 @@ function startViewer() {
     clearBgPowerSaveTimer();
     const cur = getCurrent();
     if (!prefs || !cur?.id || cur.pc?.connectionState === 'closed' || cur.pc?.connectionState === 'failed') return;
-    const fullFps = streamMode(prefs).fps;
+    const baseFps = streamMode(prefs).fps;
+    const autoFps = prefs.fpsMode === 'auto' && !prefs.dataSaver;
+    const fullFps = autoFps && Number.isFinite(decodeFpsCap) ? Math.min(baseFps, decodeFpsCap) : baseFps;
     let desiredFps;
     let delayMs = 0;
     if (!prefs.bgPowerSave || (windowFocused && !windowOccluded)) {
@@ -1666,6 +1669,23 @@ function startViewer() {
     getPanels: () => panels,
     getTransfer: () => transfer,
     session,
+    getDecodeBackoffTarget: () => {
+      const cur = getCurrent();
+      const activeFocus = Boolean(windowFocused && !windowOccluded);
+      const autoFps = Boolean(prefs && prefs.fpsMode === 'auto' && !prefs.dataSaver);
+      return {
+        eligible: Boolean(cur && activeFocus && autoFps),
+        baseFps: prefs ? streamMode(prefs).fps : 60,
+      };
+    },
+    onDecodeFpsCapChange: (cap) => {
+      const next = Number.isFinite(cap) ? cap : null;
+      if (decodeFpsCap === next) return;
+      decodeFpsCap = next;
+      const cur = getCurrent();
+      if (cur) cur.decodeFpsCap = next;
+      evaluateBgPowerSave(true);
+    },
     reveal,
     load,
   });

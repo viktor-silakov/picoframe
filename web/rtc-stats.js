@@ -51,6 +51,99 @@ export function summarizeRtcStats(stats) {
   ].join(', ');
 }
 
+export function classifyDropSource(dropped, packetsLost) {
+  if (!Number.isFinite(dropped) || dropped <= 0) return '';
+  if (!Number.isFinite(packetsLost) || packetsLost <= 0) return 'local';
+  if (dropped > packetsLost * 4) return 'local+net';
+  return 'net';
+}
+
+export function formatDropSummary(dropped, packetsLost, decodeFpsCap = null) {
+  const count = Number.isFinite(dropped) && dropped > 0 ? Math.round(dropped) : 0;
+  const cap = Number.isFinite(decodeFpsCap) && decodeFpsCap > 0 ? Math.round(decodeFpsCap) : null;
+  if (count === 0) return cap !== null ? `drop 0 · CPU→${cap}fps` : 'drop 0';
+  const source = classifyDropSource(count, packetsLost);
+  const detail = cap !== null ? `${source} · CPU→${cap}fps` : source;
+  return `drop ${count} (${detail})`;
+}
+
+export function createDecodeBackoff({
+  downStreakRequired = 2,
+  recoverTicks = 12,
+  cooldownTicks = 4,
+} = {}) {
+  let cap = null;
+  let downStreak = 0;
+  let cleanStreak = 0;
+  let cooldown = 0;
+  return {
+    getCap() {
+      return cap;
+    },
+    reset() {
+      const changed = cap !== null;
+      cap = null;
+      downStreak = 0;
+      cleanStreak = 0;
+      cooldown = 0;
+      return { changed, cap: null };
+    },
+    sample({
+      eligible = true,
+      baseFps = 60,
+      framesDroppedDelta = 0,
+      lossPct = 0,
+      pktsDelta = 0,
+      decodeMs = null,
+    } = {}) {
+      if (!eligible || !Number.isFinite(baseFps) || baseFps <= 30) {
+        return this.reset();
+      }
+      if (cooldown > 0) cooldown--;
+      const dropped = Number.isFinite(framesDroppedDelta) ? framesDroppedDelta : 0;
+      const loss = Number.isFinite(lossPct) ? lossPct : 0;
+      const pkts = Number.isFinite(pktsDelta) ? pktsDelta : 0;
+      const dec = Number.isFinite(decodeMs) ? decodeMs : null;
+      const localOverload =
+        loss < 1 &&
+        pkts >= 10 &&
+        (dropped >= 3 || (dropped >= 2 && dec !== null && dec >= 16));
+      if (localOverload) {
+        cleanStreak = 0;
+        downStreak++;
+        if (downStreak >= downStreakRequired && cooldown === 0) {
+          const current = cap !== null ? Math.min(cap, baseFps) : baseFps;
+          const nextCap = current > 60 ? 60 : current > 30 ? 30 : null;
+          if (nextCap !== null && nextCap !== cap) {
+            cap = nextCap;
+            downStreak = 0;
+            cooldown = cooldownTicks;
+            return { changed: true, cap };
+          }
+        }
+        return { changed: false, cap };
+      }
+      downStreak = 0;
+      if (cap !== null) {
+        const clean = dropped === 0 && (dec === null || dec < 14);
+        if (clean) {
+          cleanStreak++;
+          if (cleanStreak >= recoverTicks) {
+            const nextCap = cap < 60 && baseFps > 60 ? 60 : null;
+            cap = nextCap;
+            cleanStreak = 0;
+            cooldown = cooldownTicks;
+            return { changed: true, cap };
+          }
+        } else {
+          cleanStreak = 0;
+        }
+      }
+      return { changed: false, cap };
+    },
+  };
+}
+
 export async function readInboundVideoDiag(pc, onStats) {
   try {
     const stats = await pc.getStats();
