@@ -55,6 +55,8 @@ pub extern service MacSys {
 
     fn power_prevent_sleep(enable: i32) -> i32 = "tr_mac_power_prevent_sleep";
     fn power_wake_display() = "tr_mac_power_wake_display";
+    fn lock_screen() -> i32 = "tr_mac_lock_screen";
+    fn wake_display() -> i32 = "tr_mac_wake_display";
     fn set_host_audio_muted(muted: i32) -> i32 = "tr_mac_set_host_audio_muted";
 
     fn capture_start(
@@ -364,6 +366,44 @@ pub fn power_prevent_sleep(enable: bool) needs { MacSys } fails { MacError } {
 
 pub fn power_wake_display() needs { MacSys } {
     MacSys.power_wake_display()
+}
+
+pub service SystemActionSys default SystemActionSys.Live {
+    fn lock_screen() -> i32;
+    fn wake_display() -> i32;
+    fn key_event(keycode: u16, down: bool, flags: u64);
+}
+
+pub layer SystemActionSys.Live: SystemActionSys needs { MacSys } {
+    fn lock_screen() -> i32 {
+        MacSys.lock_screen()
+    }
+
+    fn wake_display() -> i32 {
+        MacSys.wake_display()
+    }
+
+    fn key_event(keycode: u16, down: bool, flags: u64) {
+        MacSys.key_event(keycode, if down { 1 } else { 0 }, flags)
+    }
+}
+
+pub fn lock_screen() needs { SystemActionSys } fails { MacError } {
+    let rc = SystemActionSys.lock_screen()
+    if rc != 0 {
+        fail MacError.PowerFailed
+    }
+}
+
+pub fn wake_display() needs { SystemActionSys } fails { MacError } {
+    let rc = SystemActionSys.wake_display()
+    if rc != 0 {
+        fail MacError.PowerFailed
+    }
+}
+
+pub fn system_key_event(keycode: u16, down: bool, flags: u64) needs { SystemActionSys } {
+    SystemActionSys.key_event(keycode, down, flags)
 }
 
 pub fn set_host_audio_muted(muted: bool) -> bool needs { MacSys } {

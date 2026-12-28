@@ -74,6 +74,12 @@ export function renderStreamPanel({
   closePanel,
   showToast,
   onClipboardToggle,
+  getViewOnly,
+  setViewOnly,
+  onBgPowerSaveChange,
+  onTakeScreenshot,
+  onToggleRecording,
+  getRecordingState,
 }) {
   const prefs = getPrefs();
   const host = getHost();
@@ -120,6 +126,7 @@ export function renderStreamPanel({
     updateLiveStream?.(payload, (session) => {
       if (exitedDataSaver) session.offerMaxSize = nextMaxSize;
       session.fps = mode.fps;
+      session.appliedBgFps = mode.fps;
     });
   };
 
@@ -202,62 +209,108 @@ export function renderStreamPanel({
     );
   }
 
-  const hudRow = el('label', null, 'field engCheckField');
-  const hudCheck = document.createElement('input');
-  hudCheck.type = 'checkbox';
-  hudCheck.id = 'statsHudToggle';
-  hudCheck.className = 'engCheckbox';
-  hudCheck.checked = Boolean(prefs.hud);
-  hudCheck.addEventListener('change', () => {
+  const checkField = (parent, id, label, checked, title, onChange) => {
+    const row = el('label', null, 'field engCheckField');
+    if (title) row.title = title;
+    const box = document.createElement('input');
+    box.type = 'checkbox';
+    box.id = id;
+    box.className = 'engCheckbox';
+    box.checked = Boolean(checked);
+    box.addEventListener('change', () => onChange(box.checked, box));
+    row.append(el('span', label), box);
+    parent.append(row);
+    return box;
+  };
+
+  checkField(toggleGrid, 'statsHudToggle', t('panel.statsHud'), prefs.hud, '', (checked) => {
     const currentPrefs = getPrefs();
     if (!currentPrefs) return;
-    currentPrefs.hud = hudCheck.checked;
+    currentPrefs.hud = checked;
     save();
     refreshHud();
   });
-  hudRow.append(el('span', t('panel.statsHud')), hudCheck);
-  toggleGrid.append(hudRow);
 
-  const muteHostRow = el('label', null, 'field engCheckField');
-  muteHostRow.title = 'Mute speakers on the remote Mac while streaming audio to this viewer';
-  const muteHostCheck = document.createElement('input');
-  muteHostCheck.type = 'checkbox';
-  muteHostCheck.id = 'muteHostAudioToggle';
-  muteHostCheck.className = 'engCheckbox';
-  muteHostCheck.checked = Boolean(prefs.muteHostAudio);
-  muteHostCheck.addEventListener('change', () => {
-    const currentPrefs = getPrefs();
-    if (!currentPrefs) return;
-    const nextMuteHost = Boolean(muteHostCheck.checked);
-    currentPrefs.muteHostAudio = nextMuteHost;
-    save();
-    updateLiveStream?.({ muteHostAudio: nextMuteHost }, (session) => {
-      session.muteHostAudio = nextMuteHost;
-    });
-  });
-  muteHostRow.append(el('span', 'Mute host'), muteHostCheck);
-  toggleGrid.append(muteHostRow);
+  checkField(
+    toggleGrid,
+    'muteHostAudioToggle',
+    'Mute host',
+    prefs.muteHostAudio,
+    'Mute speakers on the remote Mac while streaming audio to this viewer',
+    (checked) => {
+      const currentPrefs = getPrefs();
+      if (!currentPrefs) return;
+      const nextMuteHost = Boolean(checked);
+      currentPrefs.muteHostAudio = nextMuteHost;
+      save();
+      updateLiveStream?.({ muteHostAudio: nextMuteHost }, (session) => {
+        session.muteHostAudio = nextMuteHost;
+      });
+    },
+  );
 
-  const clipRow = el('label', null, 'field engCheckField');
-  clipRow.title = 'Sync clipboard text automatically between this device and the remote Mac';
-  const clipCheck = document.createElement('input');
-  clipCheck.type = 'checkbox';
-  clipCheck.id = 'sharedClipboardToggle';
-  clipCheck.className = 'engCheckbox';
-  clipCheck.checked = prefs.sharedClipboard !== false;
-  clipCheck.addEventListener('change', () => {
-    const currentPrefs = getPrefs();
-    if (!currentPrefs) return;
-    const nextClip = Boolean(clipCheck.checked);
-    currentPrefs.sharedClipboard = nextClip;
-    save();
-    onClipboardToggle?.(nextClip);
-    updateLiveStream?.({ clipboardSync: nextClip }, (session) => {
-      session.clipboardSync = nextClip;
-    });
-  });
-  clipRow.append(el('span', 'Shared clipboard'), clipCheck);
-  toggleGrid.append(clipRow);
+  checkField(
+    toggleGrid,
+    'sharedClipboardToggle',
+    'Shared clipboard',
+    prefs.sharedClipboard !== false,
+    'Sync clipboard text automatically between this device and the remote Mac',
+    (checked) => {
+      const currentPrefs = getPrefs();
+      if (!currentPrefs) return;
+      const nextClip = Boolean(checked);
+      currentPrefs.sharedClipboard = nextClip;
+      save();
+      onClipboardToggle?.(nextClip);
+      updateLiveStream?.({ clipboardSync: nextClip }, (session) => {
+        session.clipboardSync = nextClip;
+      });
+    },
+  );
+
+  checkField(
+    toggleGrid,
+    'viewOnlyToggle',
+    'View only',
+    getViewOnly?.(),
+    'Observe the remote desktop without sending mouse or keyboard input',
+    (checked) => {
+      setViewOnly?.(checked);
+    },
+  );
+
+  checkField(
+    toggleGrid,
+    'lockOnDisconnectToggle',
+    'Lock on exit',
+    prefs.lockOnDisconnect,
+    'Lock the remote host when this session disconnects',
+    (checked) => {
+      const currentPrefs = getPrefs();
+      if (!currentPrefs) return;
+      const nextLock = Boolean(checked);
+      currentPrefs.lockOnDisconnect = nextLock;
+      save();
+      updateLiveStream?.({ lockOnDisconnect: nextLock }, (session) => {
+        session.lockOnDisconnect = nextLock;
+      });
+    },
+  );
+
+  checkField(
+    toggleGrid,
+    'bgPowerSaveToggle',
+    'BG power save',
+    prefs.bgPowerSave !== false,
+    'Lower stream FPS when this window is unfocused or occluded',
+    (checked) => {
+      const currentPrefs = getPrefs();
+      if (!currentPrefs) return;
+      currentPrefs.bgPowerSave = Boolean(checked);
+      save();
+      onBgPowerSaveChange?.();
+    },
+  );
 
   if (canSwapCtrlCmd(host?.platform, touchViewer)) {
     segmentedField(
@@ -324,6 +377,36 @@ export function renderStreamPanel({
   wrap.append(telemetryGrid);
 
   // --- ACTIONS ---
+  sectionHeader(wrap, 'Actions');
+  const sysActionDefs = [
+    ['Lock', 'lock', 'Host locked'],
+    ['Wake', 'wake', 'Display woken'],
+    ...(host?.platform === 'macos' || !host?.platform
+      ? [
+          ['Spaces', 'mission-control', 'Mission Control toggled'],
+          ['Spotlight', 'spotlight', 'Spotlight toggled'],
+        ]
+      : []),
+  ];
+  const sysActionRow = el('div', null, 'engActionRow');
+  for (const [label, action, okToast] of sysActionDefs) {
+    const btn = el('button', label, 'engActionBtn');
+    btn.type = 'button';
+    btn.onclick = async () => {
+      btn.disabled = true;
+      try {
+        await api('/api/system/action', 'POST', { action });
+        showToast?.(okToast, 1800);
+      } catch (err) {
+        showToast?.(err?.message || `${label} failed`, 2400);
+      } finally {
+        btn.disabled = false;
+      }
+    };
+    sysActionRow.append(btn);
+  }
+  wrap.append(sysActionRow);
+
   const actionsRow = el('div', null, 'engActions');
   const keyframeBtn = el('button', 'Force Keyframe', 'engActionBtn');
   keyframeBtn.type = 'button';
@@ -351,6 +434,26 @@ export function renderStreamPanel({
   };
   actionsRow.append(keyframeBtn, reconnectBtn);
   wrap.append(actionsRow);
+
+  // --- CAPTURE ---
+  sectionHeader(wrap, 'Capture');
+  const captureRow = el('div', null, 'engActionRow');
+  const screenshotBtn = el('button', 'Screenshot', 'engActionBtn');
+  screenshotBtn.id = 'screenshotBtn';
+  screenshotBtn.type = 'button';
+  screenshotBtn.onclick = () => {
+    onTakeScreenshot?.();
+  };
+  const recState = getRecordingState?.() || { active: false, label: 'Record' };
+  const recordBtn = el('button', recState.active ? recState.label : 'Record', 'engActionBtn');
+  recordBtn.id = 'recordBtn';
+  recordBtn.type = 'button';
+  if (recState.active) recordBtn.classList.add('is-recording');
+  recordBtn.onclick = () => {
+    onToggleRecording?.();
+  };
+  captureRow.append(screenshotBtn, recordBtn);
+  wrap.append(captureRow);
 
   content.append(wrap);
 

@@ -1,6 +1,6 @@
 # PicoFrame
 
-**Ultra-fast, ~0.53 MB native macOS remote desktop host + `WKWebView` viewer written in [Blood](https://blood-lang.org) (`0.0.23`).**
+**Ultra-fast, ~0.55 MB native macOS remote desktop host + `WKWebView` viewer written in [Blood](https://blood-lang.org) (`0.0.23`).**
 
 PicoFrame streams **120 fps hardware HEVC/H.264** video and **hardware Opus** audio directly to any modern browser or its built-in native macOS viewer over **P2P WebRTC** (UDP + ICE-TCP fallback across LAN, WireGuard, Tailscale, Headscale, ZeroTier, NetBird, or SSH/tunnel relays) with **zero third-party dynamic libraries**—no Electron, no `libwebrtc`, no MbedTLS, and no cloud account.
 
@@ -10,13 +10,15 @@ PicoFrame streams **120 fps hardware HEVC/H.264** video and **hardware Opus** au
 
 | Feature | PicoFrame (Blood) | TailRemote (Swift + C + MbedTLS) | Moonlight + Sunshine | RustDesk | Parsec | TeamViewer | Apple Screen Sharing (VNC) |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Stripped / installed host size** | **772.5 KiB** binary (host + native viewer) / **546.5 KiB** `.tar.gz` `.app` bundle | 1.47 MiB binary / 0.50 MB `.dmg` | 10–43 MB | 26–89 MB | 50–120 MB | 65–200 MB | Built-in |
+| **Stripped / installed host size** | **790.9 KiB** binary (host + native viewer) / **565.6 KiB** `.tar.gz` `.app` bundle | 1.47 MiB binary / 0.50 MB `.dmg` | 10–43 MB | 26–89 MB | 50–120 MB | 65–200 MB | Built-in |
 | **Third-party runtime / TLS / WebRTC deps** | **0 — Apple Frameworks only** | MbedTLS + Swift runtime | FFmpeg + Boost + OpenSSL + libs | Rust runtime + third-party libs | Proprietary | Electron / Qt + proprietary libs | Built-in (Apple VNC) |
 | **Browser viewer (no client app)** | **Yes** | Yes | No (native client / external bridge) | Limited (web client via server) | No (desktop/mobile client) | Limited (browser client on paid plans) | No (VNC client app) |
 | **120 fps hardware HEVC / H.264** | **Yes** (`ScreenCaptureKit` + `VideoToolbox`) | Yes | Yes | Partial (codec/FPS varies) | Yes | No (capped lower) | No |
 | **Hardware Opus audio** | **Yes** (`AudioToolbox`) | Yes | Yes | Yes (software Opus) | Yes | Proprietary | No |
 | **Single-cursor 60 Hz shape sync** | **Yes** (no cursor duplication) | Yes | Host cursor mode dependent | Partial | Yes | Partial | Partial (VNC cursor) |
-| **Virtual HiDPI display + mode switching** | **Yes** | Yes | Partial (via external virtual display driver) | No | Virtual display (paid) | No | Partial (single resolution) |
+| **Virtual HiDPI display + Auto-Fit resize** | **Yes** (dynamic in-place `CGVirtualDisplay` auto-fit) | Yes (manual) | Partial (Apollo / external driver) | No | Virtual display (paid) | No | Yes (High Performance) |
+| **View-Only, Lock-on-Exit, local screenshot/recording** | **Yes** (zero host load recording + BG FPS power save) | No | Partial | Yes | Partial | Yes | Partial |
+| **Bidirectional clipboard (2 MiB text + 4 MiB PNG)** | **Yes** | Text only | No | Yes | Text only | Yes | Yes |
 | **Network agnostic (LAN + mDNS + overlay)** | **Yes** (Direct LAN + mDNS + Tailscale / WireGuard / NetBird / ZeroTier) | Yes | LAN / port-forward / VPN | Relay / direct IP | Proprietary STUN/TURN | Proprietary relay | LAN / Back to My Mac / VPN |
 | **Cloud account / relay required** | **No** | No | No | Optional (self-hostable relay) | Yes | Yes | No (Apple ID optional) |
 
@@ -26,39 +28,39 @@ PicoFrame streams **120 fps hardware HEVC/H.264** video and **hardware Opus** au
 
 | Metric / Subsystem | PicoFrame (Blood `0.0.23`) | Original TailRemote (Swift + C + MbedTLS) | Delta |
 | :--- | :--- | :--- | :--- |
-| **Stripped `arm64` binary** | **772.5 KiB** (host + native `WKWebView` viewer) | 1.47 MiB | **-49%** |
-| **Complete `.app` archive** | **546.5 KiB** (`.tar.gz`) | 0.50 MB (`.dmg`) | Self-contained host + native viewer |
+| **Stripped `arm64` binary** | **790.9 KiB** (host + native `WKWebView` viewer) | 1.47 MiB | **-48%** |
+| **Complete `.app` archive** | **565.6 KiB** (`.tar.gz`) | 0.50 MB (`.dmg`) | Self-contained host + native viewer |
 | **DTLS 1.2** | Pure Blood AES-128-GCM + Apple `SecKey` P-256 (`dtls_p256.c`, client cert verification) | Bundled MbedTLS | Zero external crypto library |
 | **HTTP/1.1 server** | Pure Blood `std.sys.Poll` (`kqueue`) dual-listener | Swift NIO / BSD sockets wrapper | Zero third-party HTTP deps |
-| **Automated test suite** | **248 workspace tests** + **16 live headless security E2E checks** + **headless auto-reconnect & `SIGTERM` E2E** (RFC 3711 SRTP, NIST AES-128-GCM, DTLS 1.2, TWCC/BWE, RTP pacer, impaired-network 5% loss + 180 ms RTT NACK, live `AudioToolbox` Opus) | XCTest suite | Full protocol + security + headless E2E coverage |
+| **Automated test suite** | **255 workspace tests** + **16 live headless security E2E checks** + **headless auto-reconnect & `SIGTERM` E2E** (RFC 3711 SRTP, NIST AES-128-GCM, DTLS 1.2, TWCC/BWE, RTP pacer, impaired-network 5% loss + 180 ms RTT NACK, live `AudioToolbox` Opus, system actions & `lockOnDisconnect`) | XCTest suite | Full protocol + security + headless E2E coverage |
 
 ---
 
 ## Performance & Resource Benchmarks
 
-### Live PicoFrame Host Benchmarks
+### Live PicoFrame Host Benchmarks (Calm Hosts)
 
-Measured live against `PicoFrame.app` (`--release --opt z --lto full`), including explicit host load disclosure:
+Measured live against `PicoFrame.app` (`--release --opt z --lto full`) on calm Apple Silicon hosts with full load disclosure (`1728×1116` ProMotion 120 Hz continuous CoreAnimation motion, reusable zero-alloc poll buffers, RTP burst pacing, TWCC/OWD BWE, Opus silence DTX, and `2 ms` `kqueue` media tick):
 
-1. **Cross-Machine LAN — Native `WKWebView` Viewer (Apple M1 Pro 10-core host, load `1.9–2.0`, 120 Hz ProMotion `1728×1116` → separate Mac)** — sustained 120 Hz CoreAnimation motion with reusable zero-alloc poll buffers, RTP burst pacing, and TWCC delay-BWE (`60 fps` and `120 fps` targets, 30 Mbps cap).
-2. **Cross-Machine Wi-Fi / LAN — Chrome Viewer (Apple M1 Pro 10-core host, load `5.4–6.5`)** — continuous 120 Hz `1728×1116` motion + 48 kHz stereo Opus audio for 10 s (`RTCPeerConnection.getStats()`).
-3. **Same-Machine Loopback (Apple M5 10-core host, heavy background load `15.0–26.4`)** — desktop `1512×982` + audio (`kqueue` media tick tuned from `8 ms` → `2 ms`).
+1. **Cross-Machine Wi-Fi LAN — Chrome Viewer (`Apple M2 Pro` 12-core host, load `2.3–2.8` → `Apple M1 Pro` 10-core viewer, load `2.1–2.4`)** — 10 s steady-state `RTCPeerConnection.getStats()` at `60 fps` and `120 fps` targets + 48 kHz stereo Opus audio.
+2. **Same-Machine Loopback — Chrome Viewer (`Apple M2 Pro` 12-core, load `1.9–2.6`)** — 10 s steady-state `RTCPeerConnection.getStats()` at `60 fps` and `120 fps` targets + HTTP/1.1 Keep-Alive throughput (`1,500` requests).
+3. **Same-Machine Loopback — Native `WKWebView` Viewer (`Apple M2 Pro` 12-core, load `2.2–2.7`)** — 10 s steady-state `60 fps` and `120 fps` targets via `picoframe view --headless`.
 
-| Workload / Metric | Cross-Machine LAN Native (`M1 Pro`, load `1.9–2.0`) | Cross-Machine LAN Chrome (`M1 Pro`, load `5.4–6.5`) | Loopback (`M5`, load `15–26`, 8 ms → 2 ms tick) | Notes |
+| Workload / Metric | Cross-Machine LAN Chrome (`M2 Pro` → `M1 Pro`, load `2.1–2.8`) | Loopback Chrome (`M2 Pro`, load `1.9–2.6`) | Loopback Native `WKWebView` (`M2 Pro`, load `2.2–2.7`) | Notes |
 | :--- | ---: | ---: | ---: | :--- |
-| **Live Stream FPS (`60 fps` target)** | **56.7 fps** (`6.1%` host CPU) | — | 46–59 → **59–67 fps** | 2.2× lower host CPU after zero-alloc poll buffers |
-| **Live Stream FPS (`120 fps` target)** | **108.6 fps** (`13.5%` host CPU) | **96–102 fps** (`22.2%` CPU) | — | Hardware `VideoToolbox` H.264/HEVC on ProMotion |
-| **BWE Target / Encoder Cap** | **30.0 Mbps / 30.0 Mbps** | — | — | TWCC + OWD delay-BWE + `2.5×` RTP burst pacing |
-| **Frame Drops** | **0 drops** | **0 drops** (`0 / 1,251` frames) | **0 drops** (steady-state) | Hardware `VideoToolbox` + `DataRateLimits` |
-| **Freezes (`freezeCount` / duration)** | **0 freezes** | **0 freezes (`0.000 s`)** | **0 freezes (`0.000 s`)** | 60 s GOP + `PrioritizeEncodingSpeedOverQuality` |
-| **WebRTC RTT** | **4–6 ms** (LAN) | **6–14 ms** (Wi-Fi/LAN) | 7–10 ms → **1–3 ms (-85%)** | Direct UDP (`SO_SNDBUF`/`SO_RCVBUF` 1 MiB) |
-| **Video Jitter Buffer / Decode** | — | **0.83–0.90 ms** / **1.49 ms** | **1.32 ms** / **1.14 ms** | Sub-millisecond LAN jitter buffer |
-| **Audio Jitter Buffer / Loss** | — | **62.1 ms** / **0% loss** (`641` pkts) | 158–275 ms / **0% loss** | 48 kHz stereo `AudioToolbox` Opus, per-SSRC SRTP |
-| **Video Packet Loss** | **0%** | **0%** (`0` lost) | **0%** (`0` lost) | 2048-slot NACK/RTX retransmission ring |
-| **Host Process RAM (RSS)** | **43–48 MiB** | **38.3 MiB** | **46.4 MiB** | Zero-alloc reusable video/audio/UDP poll buffers |
-| **Graceful Session Cleanup (`SIGTERM`)** | **0.10 s** (remote tunnel) | — | **0.01 s** (local E2E) | Synchronous `DELETE /api/sessions/<id>`, 0 zombies |
-| **HTTP/1.1 Keep-Alive API** | — | — | **1,363 req/s (`0.73 ms/req`)** | Pure Blood `std.sys.Poll` (`kqueue`) |
-| **Impaired Network E2E (5% loss, 180 ms RTT, reordering)** | — | — | **100% NACK recovery, 0% audio ROC error** | BWE → VideoToolbox 10% hysteresis throttling |
+| **Live Stream FPS (`60 fps` target)** | **60.1 fps** (`11.5%` host CPU) | **60.0 fps** (`7.8%` host CPU) | **60.0 fps** (`12.4%` host CPU) | Exact 60.0 fps lock, zero drops |
+| **Live Stream FPS (`120 fps` target)** | **119.7 fps** (`16.3–19.5%` host CPU) | **119.9 fps** (`10.2%` host CPU) | **119.5 fps** (`20.6%` host CPU) | Hardware `VideoToolbox` on 120 Hz ProMotion |
+| **BWE Target / Encoder Cap** | **25.8–30.0 Mbps** | **30.0 Mbps / 29.1–30.0 Mbps** | **30.0 Mbps / 30.0 Mbps** | TWCC + OWD delay-BWE + `2.5×` RTP pacing |
+| **Frame Drops** | **0 drops** (`0 / 1,203` @ 120 fps) | **0 drops** (`0 / 1,203` @ 120 fps) | **0 drops** | Adaptive `jitterBufferTarget` + hardware decode |
+| **Freezes (`freezeCount` / duration)** | **0 freezes (`0.000 s`)** | **0 freezes (`0.000 s`)** | **0 freezes (`0.000 s`)** | 30 s GOP + `PrioritizeEncodingSpeedOverQuality` |
+| **WebRTC RTT** | **9–23 ms** (avg `12.5–14.9 ms`) | **1–3 ms** (avg `1.8–2.3 ms`) | **1–3 ms** | Direct UDP (`SO_SNDBUF`/`SO_RCVBUF` 1 MiB) |
+| **Video Jitter Buffer / Decode** | **7.7–7.9 ms** / **2.66–2.96 ms** | **0.79–1.98 ms** / **1.74–2.05 ms** | — | Hardware `VideoToolbox` decode |
+| **Audio Jitter Buffer / Loss / Idle DTX** | **20–23 ms** / **0% loss** (`1.0 pkt/s` DTX) | **15–29 ms** / **0% loss** (`1.0 pkt/s` DTX) | **1.0 pkt/s** DTX | 48 kHz stereo `AudioToolbox` Opus, `-98%` idle pkts |
+| **Video Packet Loss / NACK / PLI** | **0%** (`0` lost, `0` NACK, `0` PLI) | **0%** (`0` lost, `0` NACK, `0` PLI) | **0%** | 2048-slot NACK/RTX retransmission ring |
+| **Host Process RAM (RSS) / Idle CPU** | **63.9 MiB** (`0.7%` idle CPU) | **63.5 MiB** (`0.7%` idle CPU) | **67.3 MiB** | Reusable zero-alloc poll buffers (0 leaks in 45–210 min runs) |
+| **Graceful Session Cleanup (`SIGTERM`)** | — | — | **0.01–0.10 s** | Synchronous `DELETE /api/sessions/<id>`, 0 zombies |
+| **HTTP/1.1 Keep-Alive API** | — | **14,014 req/s (`0.07 ms/req`)** | — | Pure Blood `std.sys.Poll` (`kqueue`) |
+| **Impaired Network E2E (5% loss, 180 ms RTT, reordering)** | — | **100% NACK recovery, 0% audio ROC error** | — | BWE → VideoToolbox 10% hysteresis throttling |
 
 ### Reference Engine & Competitor Baselines
 
@@ -66,10 +68,10 @@ Reference numbers from the upstream [`LewisOrton/tailremote`](https://github.com
 
 | Workload / Metric | Google `libwebrtc M158` | `TailRTC` (C11 + MbedTLS) | PicoFrame (Blood, zero-MbedTLS) |
 | :--- | ---: | ---: | ---: |
-| **4K60 HEVC Clean LAN** | 59.6 fps (11 drops), full p99 151.2 ms, CPU 52.2% | 60.0 fps (0 drops), full p99 23.9 ms, CPU 45.3% | Hardware `VideoToolbox` HEVC/H.264, **6.1% host CPU** (live 60 fps desktop) |
-| **1440p120 HEVC Clean LAN** | 117.5 fps (20 drops), steady p99 87.3 ms | 120.3 fps (0 drops), steady p99 11.7 ms | **108.6 fps** @ **13.5% CPU** (live LAN), **1–3 ms** loopback RTT |
+| **4K60 / 60 fps Clean LAN** | 59.6 fps (11 drops), full p99 151.2 ms, CPU 52.2% | 60.0 fps (0 drops), full p99 23.9 ms, CPU 45.3% | **60.1 fps** (`0` drops, `0` freezes), **7.8–11.5% host CPU** (calm live desktop) |
+| **1440p120 / 120 fps Clean LAN** | 117.5 fps (20 drops), steady p99 87.3 ms | 120.3 fps (0 drops), steady p99 11.7 ms | **119.7 fps** LAN / **119.9 fps** loopback (`0` drops), **10.2–19.5% host CPU** |
 | **Impaired Network (3–5% loss + 80–180 ms RTT)** | 4.8 fps (stalled, 1.7 Mbps) | 39.6 fps (12.5 Mbps, 0 queue drops) | **100% NACK recovery** (2048-slot RTX) + TWCC/OWD BWE + RTP pacing |
-| **Binary Footprint (macOS arm64)** | 12.1 MiB (`WebRTC.framework`) | 1.47 MiB stripped / 0.50 MB `.dmg` | **772.5 KiB** stripped (**-49%**) / **546.5 KiB** `.tar.gz` |
+| **Binary Footprint (macOS arm64)** | 12.1 MiB (`WebRTC.framework`) | 1.47 MiB stripped / 0.50 MB `.dmg` | **790.9 KiB** stripped (**-48%**) / **565.6 KiB** `.tar.gz` |
 
 ---
 
@@ -85,7 +87,7 @@ Reference numbers from the upstream [`LewisOrton/tailremote`](https://github.com
 ### Build, Test & Package
 
 ```sh
-# Run all 248 workspace unit and integration tests (local-only, no cloud CI)
+# Run all 255 workspace unit and integration tests (local-only, no cloud CI)
 blood check && blood test
 
 # Build, strip, minify web assets, and ad-hoc sign the .app bundle + .tar.gz archive

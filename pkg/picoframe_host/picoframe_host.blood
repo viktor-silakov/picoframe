@@ -66,6 +66,8 @@ pub linear struct ActiveSession {
     pub audio_capture_active: bool,
     pub mute_host_audio: bool,
     pub clipboard_sync: bool,
+    pub lock_on_disconnect: bool,
+    pub auto_virtual_display_id: u32,
     pub hevc: bool,
     pub show_cursor: bool,
     pub cursor_embedded_sent: bool,
@@ -538,6 +540,31 @@ priv fn remove_virtual_display_id(mut virtual_displays: Vec<u32>, display_id: u3
         i = i + 1u64
     }
     virtual_displays = next
+}
+
+priv fn any_session_uses_display(sessions: Vec<ActiveSession>, display_id: u32) -> bool {
+    let i: u64 = 0u64
+    while i < sessions.len_linear() {
+        if sessions[i].display_id == display_id {
+            return true
+        }
+        i = i + 1u64
+    }
+    false
+}
+
+priv fn cleanup_closed_session_actions(
+    mut state: HostState,
+    auto_virtual_display_id: u32,
+    lock_on_disconnect: bool,
+) needs { tr_macos.MacSys, tr_macos.SystemActionSys } {
+    if auto_virtual_display_id > 0u32 && !any_session_uses_display(state.sessions, auto_virtual_display_id) {
+        let _ = try tr_macos.virtual_display_destroy(auto_virtual_display_id)
+        remove_virtual_display_id(mut state.virtual_displays, auto_virtual_display_id)
+    }
+    if lock_on_disconnect && state.sessions.len_linear() == 0u64 {
+        let _ = try tr_macos.lock_screen()
+    }
 }
 
 // ---------- JSON builders ----------
@@ -1416,7 +1443,7 @@ priv fn poll_tcp_media_accept(mut state: HostState) needs { std.sys.Net } {
     }
 }
 
-pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     state.tick_count = state.tick_count + 1u64
     let send_sr: bool = now_ns >= state.next_sr_ns
     if send_sr {
@@ -1443,6 +1470,8 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
 
     let next_sessions: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
     let reaped_any: bool = false
+    let reaped_vdisp_ids: Vec<u32> = Vec.new()
+    let reaped_lock_on_disc: bool = false
     while state.sessions.len_linear() > 0u64 {
         match (try Vec.pop_linear(mut state.sessions)) {
             .Ok(sess) => {
@@ -1452,6 +1481,12 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
                 if stale {
                     let idle_ms: u64 = (now_ns - sess.last_recv_ns) / 1_000_000u64
                     std.sys.Stdio.eprintln("[diag] session_reaped idle_ms=${idle_ms} packetsRecv=${sess.rtc.stats.packets_recv}")
+                    if sess.auto_virtual_display_id > 0u32 {
+                        reaped_vdisp_ids.push(sess.auto_virtual_display_id)
+                    }
+                    if sess.lock_on_disconnect {
+                        reaped_lock_on_disc = true
+                    }
                     close_active_session(move sess)
                     reaped_any = true
                 } else {
@@ -1466,6 +1501,14 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
 
     if reaped_any {
         sync_host_audio_mute(mut state)
+        let vi: u64 = 0u64
+        while vi < reaped_vdisp_ids.len() {
+            cleanup_closed_session_actions(mut state, reaped_vdisp_ids[vi], false)
+            vi = vi + 1u64
+        }
+        if reaped_lock_on_disc {
+            cleanup_closed_session_actions(mut state, 0u32, true)
+        }
     }
 
     if state.sessions.len_linear() == 0u64 && state.power_asserted {
@@ -1558,7 +1601,7 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
     true
 }
 
-pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     host_tick_at(mut state, std.perf.now_ns())
 }
 
@@ -1867,6 +1910,7 @@ priv fn handle_offer_post(
     let audio_enabled: bool = json_get_bool(parsed, "audio") ?? false
     let mute_host_audio: bool = json_get_bool(parsed, "muteHostAudio") ?? false
     let clipboard_sync: bool = json_get_bool(parsed, "clipboardSync") ?? true
+    let lock_on_disconnect: bool = json_get_bool(parsed, "lockOnDisconnect") ?? false
     let max_mbps: i64 = json_get_i64(parsed, "maxBitrateMbps") ?? 0i64
     let bitrate_kbps: u32 = if max_mbps > 0i64 {
         let clamped_mbps: i64 = if max_mbps > 200i64 { 200i64 } else { max_mbps }
@@ -1997,6 +2041,8 @@ priv fn handle_offer_post(
         audio_capture_active: cap_handle > 0i64 && audio_enabled,
         mute_host_audio: mute_host_audio,
         clipboard_sync: clipboard_sync,
+        lock_on_disconnect: lock_on_disconnect,
+        auto_virtual_display_id: 0u32,
         hevc: want_hevc,
         show_cursor: show_cursor,
         cursor_embedded_sent: false,
@@ -2046,7 +2092,7 @@ priv fn handle_session_request(
     mut state: HostState,
     req: Request,
     body: [u8],
-) -> tr_http_server.HttpResponseData needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     let rest: str = str_slice_range(req.path, 14u64, req.path.len())
     let parts: Vec<str> = rest.split("/")
     if parts.len() == 0u64 || parts[0].len() == 0u64 {
@@ -2059,8 +2105,14 @@ priv fn handle_session_request(
             .Some(i) => i,
             .None => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
         }
+        let closed_vdisp_id: u32 = 0u32
+        let closed_lock_on_disc: bool = false
         match (try Vec.swap_remove(mut state.sessions, idx)) {
-            .Ok(sess) => close_active_session(move sess),
+            .Ok(sess) => {
+                closed_vdisp_id = sess.auto_virtual_display_id
+                closed_lock_on_disc = sess.lock_on_disconnect
+                close_active_session(move sess)
+            }
             .Err(_) => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
         }
         sync_host_audio_mute(mut state)
@@ -2068,6 +2120,7 @@ priv fn handle_session_request(
             let _ = try tr_macos.power_prevent_sleep(false)
             state.power_asserted = false
         }
+        cleanup_closed_session_actions(mut state, closed_vdisp_id, closed_lock_on_disc)
         return json_response(200i64, "{}", "")
     }
 
@@ -2091,6 +2144,7 @@ priv fn handle_session_request(
         let sess_applied_kbps: u64 = state.sessions[idx].applied_bitrate_kbps.to_u64()
         let sess_show_cursor: bool = state.sessions[idx].show_cursor
         let sess_clip_sync: bool = state.sessions[idx].clipboard_sync
+        let sess_lock_on_disc: bool = state.sessions[idx].lock_on_disconnect
         let jb = tr_json.JsonBuilder.with_capacity(384u64)
         jb.obj_begin()
         jb.kv_uint("packetsSent", st.packets_sent)
@@ -2110,6 +2164,7 @@ priv fn handle_session_request(
         jb.kv_uint("appliedBitrateKbps", sess_applied_kbps)
         jb.kv_bool("showCursor", sess_show_cursor)
         jb.kv_bool("clipboardSync", sess_clip_sync)
+        jb.kv_bool("lockOnDisconnect", sess_lock_on_disc)
         jb.obj_end()
         return json_response(200i64, take_json_or_empty(move jb), "")
     }
@@ -2231,6 +2286,17 @@ priv fn handle_session_request(
         if json_has_key(parsed, "clipboardSync") {
             sess.clipboard_sync = json_get_bool(parsed, "clipboardSync") ?? sess.clipboard_sync
         }
+        if json_has_key(parsed, "lockOnDisconnect") {
+            sess.lock_on_disconnect = json_get_bool(parsed, "lockOnDisconnect") ?? sess.lock_on_disconnect
+        }
+        match json_get_i64(parsed, "autoVirtualDisplayId") {
+            .Some(vid_i64) => {
+                if vid_i64 >= 0i64 && vid_i64 <= 4294967295i64 {
+                    sess.auto_virtual_display_id = vid_i64.to_u32()
+                }
+            }
+            .None => {}
+        }
         if fps_changed && sess.capture_handle > 0i64 {
             restart_session_capture(mut sess)
         }
@@ -2343,6 +2409,17 @@ pub fn refresh_sessions_for_display(
         di = di + 1u64
     }
     let has_dims: bool = found || (new_w > 0.0 && new_h > 0.0)
+    let has_origin: bool = false
+    let new_x: f64 = 0.0
+    let new_y: f64 = 0.0
+    match (try tr_macos.display_origin(did)) {
+        .Ok(pt) => {
+            new_x = pt.0
+            new_y = pt.1
+            has_origin = true
+        }
+        .Err(_) => {}
+    }
     let tmp: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
     while state.sessions.len_linear() > 0u64 {
         match (try Vec.pop_linear(mut state.sessions)) {
@@ -2351,6 +2428,10 @@ pub fn refresh_sessions_for_display(
                     if has_dims {
                         sess.disp_w = new_w
                         sess.disp_h = new_h
+                    }
+                    if has_origin {
+                        sess.disp_x = new_x
+                        sess.disp_y = new_y
                     }
                     restart_session_capture(mut sess)
                 }
@@ -2972,12 +3053,46 @@ pub fn host_precheck_request(
     .None
 }
 
+priv fn handle_system_action_post(body: [u8]) -> tr_http_server.HttpResponseData needs { tr_macos.SystemActionSys } {
+    let parsed: tr_json.JsonValue = match parse_json_body(body) {
+        .Ok(v) => v,
+        .Err(resp) => return resp,
+    }
+    let action: str = match json_get_str(parsed, "action") {
+        .Some(a) => a,
+        .None => return json_error(400i64, "Missing action.", "BAD_REQUEST", false),
+    }
+    if action == "lock" {
+        match (try tr_macos.lock_screen()) {
+            .Ok(_) => return json_response(200i64, "{\"ok\":true,\"action\":\"lock\"}", ""),
+            .Err(_) => return json_error(500i64, "Failed to lock screen.", "SYSTEM_ACTION_FAILED", false),
+        }
+    }
+    if action == "wake" {
+        match (try tr_macos.wake_display()) {
+            .Ok(_) => return json_response(200i64, "{\"ok\":true,\"action\":\"wake\"}", ""),
+            .Err(_) => return json_error(500i64, "Failed to wake display.", "SYSTEM_ACTION_FAILED", false),
+        }
+    }
+    if action == "mission-control" {
+        tr_macos.system_key_event(126u16, true, 0x00040000u64)
+        tr_macos.system_key_event(126u16, false, 0u64)
+        return json_response(200i64, "{\"ok\":true,\"action\":\"mission-control\"}", "")
+    }
+    if action == "spotlight" {
+        tr_macos.system_key_event(49u16, true, 0x00100000u64)
+        tr_macos.system_key_event(49u16, false, 0u64)
+        return json_response(200i64, "{\"ok\":true,\"action\":\"spotlight\"}", "")
+    }
+    json_error(400i64, "Unsupported system action.", "BAD_REQUEST", false)
+}
+
 pub fn host_handle_request(
     mut state: HostState,
     req: Request,
     body: [u8],
     is_direct: bool,
-) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     state.last_active_ns = std.perf.now_ns()
 
     // 0. Pre-body header, CSRF, and /api/* auth gate (also enforced here for direct callers)
@@ -3158,6 +3273,10 @@ pub fn host_handle_request(
         return handle_direct_post(mut state, body)
     }
 
+    if req.method == "POST" && req.path == "/api/system/action" {
+        return handle_system_action_post(body)
+    }
+
     if req.method == "POST" && req.path == "/api/wake" {
         let parsed: tr_json.JsonValue = match parse_json_body(body) {
             .Ok(v) => v,
@@ -3233,7 +3352,7 @@ pub fn handle_http_request(
     web_dir: str,
     direct_token: str,
     advertised_ip: str,
-) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     let st: HostState = host_state_new(
         web_dir,
         direct_token.len() > 0u64,
@@ -3645,7 +3764,7 @@ priv fn print_startup_banner(
 }
 
 pub fn main() fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, tr_macos.SystemActionSys.Live, DtlsCryptoSys, CryptoSys } {
         let args: Vec<str> = std.os.args()
         let cli: CliArgs = parse_cli_args(args)
 

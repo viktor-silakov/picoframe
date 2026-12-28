@@ -1,6 +1,46 @@
 // Unit and integration tests for picoframe_host.
 namespace picoframe_host
 
+priv service MockSystemActionCtrl {
+    fn lock_count() -> i32;
+    fn wake_count() -> i32;
+    fn key_count() -> i32;
+    fn last_key_down() -> u16;
+    fn last_flags_down() -> u64;
+}
+
+priv layer SystemActionMock: tr_macos.SystemActionSys, MockSystemActionCtrl {
+    let locks: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
+    let wakes: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
+    let keys: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
+    let last_key: std.cell.Cell<u16> = std.cell.Cell.new(0u16)
+    let last_flags: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+
+    fn lock_screen() -> i32 {
+        std.cell.Cell.set(locks, std.cell.Cell.get(locks) + 1)
+        0
+    }
+
+    fn wake_display() -> i32 {
+        std.cell.Cell.set(wakes, std.cell.Cell.get(wakes) + 1)
+        0
+    }
+
+    fn key_event(keycode: u16, down: bool, flags: u64) {
+        std.cell.Cell.set(keys, std.cell.Cell.get(keys) + 1)
+        if down {
+            std.cell.Cell.set(last_key, keycode)
+            std.cell.Cell.set(last_flags, flags)
+        }
+    }
+
+    fn lock_count() -> i32 { std.cell.Cell.get(locks) }
+    fn wake_count() -> i32 { std.cell.Cell.get(wakes) }
+    fn key_count() -> i32 { std.cell.Cell.get(keys) }
+    fn last_key_down() -> u16 { std.cell.Cell.get(last_key) }
+    fn last_flags_down() -> u64 { std.cell.Cell.get(last_flags) }
+}
+
 priv fn t_make_req_with_headers(method: str, path: str, query: str, extra_hdrs: str) -> Request {
     let raw: str = if query.len() > 0u64 { "$path?$query" } else { path.clone() }
     let raw_req: str = "$method $raw HTTP/1.1\r\nHost: localhost\r\n$extra_hdrs\r\n"
@@ -233,7 +273,7 @@ test "dispatch_binary_input rejects malformed and unsupported frames safely" {
 }
 
 test "handle_http_request serves status, device, auth, offer SDP answer, and static HTML" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_web")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let index_path: str = dir.join("index.html")?
@@ -410,7 +450,7 @@ test "parse_cli_args supports start --direct --tailscale, status, url, install-s
 }
 
 test "persistent session lifecycle: offer -> stats -> stream -> audio -> tick -> delete" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_sess")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -509,7 +549,7 @@ test "persistent session lifecycle: offer -> stats -> stream -> audio -> tick ->
 }
 
 test "file upload and tokenized download roundtrip with traversal rejection" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_files")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let dl_dir: str = dir.join("Downloads")?
@@ -577,7 +617,7 @@ test "file upload and tokenized download roundtrip with traversal rejection" {
 }
 
 test "peers, direct settings persistence, drop-target, direct auth gating, and 0x07/0x08 binary guards" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_misc")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let settings_path: str = dir.join("PicoFrame/settings.ini")?
@@ -701,7 +741,7 @@ test "cursor control frames and stream showCursor toggle" {
     assert shape_clamped[2] == 'a'
     assert shape_clamped[256] == 'a'
 
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_cursor")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -787,7 +827,7 @@ test "compute_adapted_bitrate_kbps enforces clamping and 10 percent hysteresis" 
 }
 
 test "bwe adaptation updates session bitrate on 1s monotonic host_tick_at and stream update" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_bwe")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let state = host_state_new(
@@ -904,7 +944,7 @@ test "build_link_json formats expected fields and host_tick handles idle exit" {
         .None => assert false,
     }
 
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_idle")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let state = host_state_new(
@@ -936,7 +976,7 @@ test "build_link_json formats expected fields and host_tick handles idle exit" {
 }
 
 test "dead-peer session reaper closes stale session after 120s monotonic wall time and offer emits tcpCandidatePort" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_reap")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let state = host_state_new(
@@ -979,7 +1019,7 @@ test "dead-peer session reaper closes stale session after 120s monotonic wall ti
 }
 
 test "host_tick attaches accepted tcp_media_listener connection to newest session and falls back to tcp_media_port" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_tcpmedia")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let state = host_state_new(
@@ -1026,7 +1066,7 @@ test "host_tick attaches accepted tcp_media_listener connection to newest sessio
 }
 
 test "per-session audio mute stops audio without disrupting video or other sessions" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_audiomute")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -1133,7 +1173,7 @@ test "per-session audio mute stops audio without disrupting video or other sessi
 }
 
 test "reconnect starting muted audio=false then unmuting via stream and audio renegotiation" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_audioreconn")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -1219,7 +1259,7 @@ test "reconnect starting muted audio=false then unmuting via stream and audio re
 }
 
 test "stream forceKeyframe, auto bitrate reset and engineer stats fields" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_eng")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -1293,7 +1333,7 @@ priv fn t_make_raw_req(method: str, path: str, hdrs: str) -> Request {
 }
 
 test "S2-P0-1: Host, Origin, Sec-Fetch-Site, and Content-Type CSRF guards" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_csrf")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let state: HostState = host_state_new(
@@ -1419,7 +1459,7 @@ test "S2-P0-2 and S2-P1-4: primary auth enforcement and POST /api/direct guard" 
     assert compute_primary_auth_required("0.0.0.0", "")
     assert compute_primary_auth_required("192.0.2.10", "")
 
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_auth")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let state: HostState = host_state_new(
@@ -1449,7 +1489,7 @@ test "S2-P0-2 and S2-P1-4: primary auth enforcement and POST /api/direct guard" 
 }
 
 test "S2-P0-3: upload and download reject symlink traversal and out-of-root escapes" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_sym")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let dl_dir: str = dir.join("Downloads")?
@@ -1520,7 +1560,7 @@ test "S2-P0-3: upload and download reject symlink traversal and out-of-root esca
 }
 
 test "S2-P1-2, S2-P1-3, S2-P1-5, S2-P1-6, S2-P1-7, S2-P1-8: caps, peers cache, display refresh, tcp FIFO, redaction, and bounds" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_p1")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let settings_path: str = dir.join("settings.ini")?
@@ -1714,7 +1754,7 @@ priv fn t_recv_until_eof(fd: std.os.Fd) -> str needs { std.sys.Net } fails { std
 }
 
 test "R2-S2-P0-1: host_precheck_request and live pre-body gate reject 64 MiB upload before buffering body" {
-    provide { std.tasks.PoolTasks, std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.tasks.PoolTasks, std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_precheck")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let web_dir: str = dir.path()
@@ -1892,7 +1932,7 @@ test "remove_link_file_if_owned preserves newer host link file and removes own" 
 }
 
 test "ref-counted muteHostAudio lifecycle: offer, stream, audio renegotiation, multi-session delete, reap, and close" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_mutehost")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -2040,7 +2080,7 @@ test "ref-counted muteHostAudio lifecycle: offer, stream, audio renegotiation, m
 }
 
 test "per-session clipboardSync defaults true and updates via offer and stream" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_clipsync")?
         defer std.r#test.TempDir.close_quiet(move dir)
 
@@ -2112,7 +2152,7 @@ test "is_request_keyframe_payload recognizes exact DataChannel keyframe request"
 }
 
 test "POST /api/clipboard/image precheck accepts image/png and rejects invalid payloads" {
-    provide { std.sys.Host, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
         let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_clip_img")?
         defer std.r#test.TempDir.close_quiet(move dir)
         let state: HostState = host_state_new(
@@ -2151,5 +2191,150 @@ test "POST /api/clipboard/image precheck accepts image/png and rejects invalid p
             .Some(resp) => assert resp.status == 415i64,
             .None => assert false,
         }
+    }
+}
+
+test "POST /api/system/action handles lock, wake, mission-control, spotlight, and rejects invalid actions" {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_sysact")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let lock_resp = host_handle_request(mut state, t_make_req("POST", "/api/system/action", "", ""), std.bytes.of_str("{\"action\":\"lock\"}").view_of(), false)
+        assert lock_resp.status == 200i64
+        assert MockSystemActionCtrl.lock_count() == 1
+        assert MockSystemActionCtrl.wake_count() == 0
+
+        let wake_resp = host_handle_request(mut state, t_make_req("POST", "/api/system/action", "", ""), std.bytes.of_str("{\"action\":\"wake\"}").view_of(), false)
+        assert wake_resp.status == 200i64
+        assert MockSystemActionCtrl.wake_count() == 1
+
+        let mc_resp = host_handle_request(mut state, t_make_req("POST", "/api/system/action", "", ""), std.bytes.of_str("{\"action\":\"mission-control\"}").view_of(), false)
+        assert mc_resp.status == 200i64
+        assert MockSystemActionCtrl.key_count() == 2
+        assert MockSystemActionCtrl.last_key_down() == 126u16
+        assert MockSystemActionCtrl.last_flags_down() == 0x00040000u64
+
+        let spot_resp = host_handle_request(mut state, t_make_req("POST", "/api/system/action", "", ""), std.bytes.of_str("{\"action\":\"spotlight\"}").view_of(), false)
+        assert spot_resp.status == 200i64
+        assert MockSystemActionCtrl.key_count() == 4
+        assert MockSystemActionCtrl.last_key_down() == 49u16
+        assert MockSystemActionCtrl.last_flags_down() == 0x00100000u64
+
+        let bad_resp = host_handle_request(mut state, t_make_req("POST", "/api/system/action", "", ""), std.bytes.of_str("{\"action\":\"reboot\"}").view_of(), false)
+        assert bad_resp.status == 400i64
+
+        let missing_resp = host_handle_request(mut state, t_make_req("POST", "/api/system/action", "", ""), std.bytes.of_str("{}").view_of(), false)
+        assert missing_resp.status == 400i64
+
+        assert MockSystemActionCtrl.lock_count() == 1
+        assert MockSystemActionCtrl.wake_count() == 1
+        assert MockSystemActionCtrl.key_count() == 4
+    }
+}
+
+test "per-session lockOnDisconnect and autoVirtualDisplayId lifecycle in offer, stream, stats, delete, and reap" {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_lockdisc")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+
+        // 1. Offer without lockOnDisconnect defaults false in stats; stream updates both lockOnDisconnect and autoVirtualDisplayId
+        let jb1 = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb1.obj_begin()
+        jb1.kv_str("sdp", t_sample_offer_sdp())
+        jb1.kv_int("fps", 60i64)
+        jb1.obj_end()
+        let r1 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), std.bytes.of_str(jb1.take() ?? "{}").view_of(), false)
+        assert r1.status == 200i64
+        let s1: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r1.body.view_of())?)?, "sessionID")
+
+        let st1_def = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_def.status == 200i64
+        assert !t_field_bool(tr_json.parse(std.text.from_utf8_slice(st1_def.body.view_of())?)?, "lockOnDisconnect")
+
+        let upd_on = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"lockOnDisconnect\":true,\"autoVirtualDisplayId\":9001}").view_of(), false)
+        assert upd_on.status == 200i64
+        let st1_on = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_on.status == 200i64
+        assert t_field_bool(tr_json.parse(std.text.from_utf8_slice(st1_on.body.view_of())?)?, "lockOnDisconnect")
+        assert state.sessions[0].auto_virtual_display_id == 9001u32
+
+        let upd_off = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"lockOnDisconnect\":false,\"autoVirtualDisplayId\":0}").view_of(), false)
+        assert upd_off.status == 200i64
+        let st1_off = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_off.status == 200i64
+        assert !t_field_bool(tr_json.parse(std.text.from_utf8_slice(st1_off.body.view_of())?)?, "lockOnDisconnect")
+        assert state.sessions[0].auto_virtual_display_id == 0u32
+
+        // 2. Offer with lockOnDisconnect=true initializes true; deleting while s1 remains active does NOT lock
+        let jb2 = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb2.obj_begin()
+        jb2.kv_str("sdp", t_sample_offer_sdp())
+        jb2.kv_int("fps", 60i64)
+        jb2.kv_bool("lockOnDisconnect", true)
+        jb2.obj_end()
+        let offer_lock_bytes: Vec<u8> = std.bytes.of_str(jb2.take() ?? "{}")
+        let r2 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_lock_bytes.view_of(), false)
+        assert r2.status == 200i64
+        let s2: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r2.body.view_of())?)?, "sessionID")
+
+        let st2_init = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s2/stats", "", ""), empty_body, false)
+        assert st2_init.status == 200i64
+        assert t_field_bool(tr_json.parse(std.text.from_utf8_slice(st2_init.body.view_of())?)?, "lockOnDisconnect")
+
+        state.virtual_displays.push(987654321u32)
+        let set_vd = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s2/stream", "", ""), std.bytes.of_str("{\"autoVirtualDisplayId\":987654321}").view_of(), false)
+        assert set_vd.status == 200i64
+
+        let del2 = host_handle_request(mut state, t_make_req("DELETE", "/api/sessions/$s2", "", ""), empty_body, false)
+        assert del2.status == 200i64
+        assert MockSystemActionCtrl.lock_count() == 0
+        assert !is_virtual_display(state.virtual_displays.view_of(), 987654321u32)
+
+        // 3. Deleting the last session with lockOnDisconnect=true triggers lock_screen() once
+        let set_s1_lock = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"lockOnDisconnect\":true}").view_of(), false)
+        assert set_s1_lock.status == 200i64
+        let del1 = host_handle_request(mut state, t_make_req("DELETE", "/api/sessions/$s1", "", ""), empty_body, false)
+        assert del1.status == 200i64
+        assert MockSystemActionCtrl.lock_count() == 1
+
+        // 4. Reaping the last stale session with lockOnDisconnect=true and autoVirtualDisplayId triggers cleanup and lock_screen()
+        let r3 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_lock_bytes.view_of(), false)
+        assert r3.status == 200i64
+        let s3: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r3.body.view_of())?)?, "sessionID")
+        state.virtual_displays.push(987654322u32)
+        let set_vd3 = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s3/stream", "", ""), std.bytes.of_str("{\"autoVirtualDisplayId\":987654322}").view_of(), false)
+        assert set_vd3.status == 200i64
+
+        let reap_start_ns: u64 = state.sessions[0].last_recv_ns
+        assert host_tick_at(mut state, reap_start_ns + SESSION_REAP_NS)
+        assert state.sessions.len_linear() == 0u64
+        assert !is_virtual_display(state.virtual_displays.view_of(), 987654322u32)
+        assert MockSystemActionCtrl.lock_count() == 2
     }
 }

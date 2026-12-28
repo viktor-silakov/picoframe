@@ -66,6 +66,16 @@
         <span class="hudDot" id="statsHudDot"></span>
         <span id="statsHudText" data-i18n="hud.connecting">Connecting…</span>
       </div>
+      <div id="statusPills">
+        <button type="button" id="viewOnlyBadge" hidden aria-label="View-only mode, click to exit" title="Click to exit View-Only mode">
+          <span class="pillDot" aria-hidden="true"></span>
+          <span>View Only · Exit</span>
+        </button>
+        <button type="button" id="recBadge" hidden aria-label="Recording in progress, click to stop" title="Click to stop recording">
+          <span class="recDot" aria-hidden="true"></span>
+          <span id="recBadgeText">Stop (00:00)</span>
+        </button>
+      </div>
       <div id="transferStack">
         <aside id="transferQueue" hidden aria-label="File transfers" data-i18n-aria="transfer.queueAria">
           <div class="tqHeader">

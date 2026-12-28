@@ -64,6 +64,13 @@ export function installPanels({
   restoreStageFocus,
   onPanelChange,
   onClipboardToggle,
+  getViewOnly,
+  setViewOnly,
+  onBgPowerSaveChange,
+  onTakeScreenshot,
+  onToggleRecording,
+  getRecordingState,
+  autoFit,
 }) {
   const content = $('panelContent');
   const panelCloseBtn = $('panelClose');
@@ -366,7 +373,11 @@ export function installPanels({
       if (activeMeta) activeMeta.textContent = formatDisplayMeta(updated);
       if (!modeHost?.querySelector('fieldset:disabled')) renderModeControls(getHost());
     };
-    if (!touchViewer || showModes) {
+    const showAutoFit =
+      hostSnapshot?.virtualDisplays !== false &&
+      hostSnapshot?.platform === 'macos' &&
+      Boolean(autoFit);
+    if (!touchViewer || showModes || showAutoFit) {
       content.append(el('div', null, 'panelDivider'));
 
       const controlsBox = el('div', null, 'controlsSection');
@@ -388,6 +399,29 @@ export function installPanels({
             zoom.setViewMode(mode);
           },
         );
+      }
+      if (showAutoFit) {
+        const autoFitRow = el('label', null, 'field engCheckField');
+        autoFitRow.title = 'Automatically create and resize a virtual display to match this window';
+        const autoFitCheck = document.createElement('input');
+        autoFitCheck.type = 'checkbox';
+        autoFitCheck.id = 'autoFitVirtualToggle';
+        autoFitCheck.className = 'engCheckbox';
+        autoFitCheck.checked = Boolean(autoFit.isEnabled?.());
+        autoFitCheck.disabled = Boolean(autoFit.isBusy?.());
+        autoFitCheck.addEventListener('change', async () => {
+          autoFitCheck.disabled = true;
+          try {
+            await autoFit.setEnabled?.(autoFitCheck.checked);
+          } finally {
+            if (autoFitCheck.isConnected) {
+              autoFitCheck.checked = Boolean(autoFit.isEnabled?.());
+              autoFitCheck.disabled = Boolean(autoFit.isBusy?.());
+            }
+          }
+        });
+        autoFitRow.append(el('span', 'Auto-fit virtual display'), autoFitCheck);
+        controlsBox.append(autoFitRow);
       }
       if (showModes) {
         modeHost = el('div', null, 'modeHost');
@@ -493,6 +527,7 @@ export function installPanels({
     }, (session) => {
       session.offerMaxSize = nextMaxSize;
       session.fps = mode.fps;
+      session.appliedBgFps = mode.fps;
     });
   }
 
@@ -523,6 +558,12 @@ export function installPanels({
       closePanel,
       showToast,
       onClipboardToggle,
+      getViewOnly,
+      setViewOnly,
+      onBgPowerSaveChange,
+      onTakeScreenshot,
+      onToggleRecording,
+      getRecordingState,
     });
     syncDataSaverUi = streamPanel.syncDataSaverUi;
     disposeStream = streamPanel.dispose;

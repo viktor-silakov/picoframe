@@ -45,6 +45,8 @@ const DEFAULTS = {
   audio: true,
   muteHostAudio: false,
   sharedClipboard: true,
+  lockOnDisconnect: false,
+  bgPowerSave: true,
   volume: 100,
   lastVolume: 100,
   codec: 'auto',
@@ -131,12 +133,515 @@ function startViewer() {
     if (!cur?.id || !prefs || cur.fps === prefs.fps) return;
     cur.fps = prefs.fps;
     const mode = streamMode(prefs);
+    cur.appliedBgFps = mode.fps;
     api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', {
       fps: mode.fps,
       updateBitrate: true,
       maxBitrateMbps: mode.maxBitrateMbps,
-    }).catch(() => {});
+    }).catch(() => {
+      if (getCurrent() === cur && cur.appliedBgFps === mode.fps) cur.appliedBgFps = undefined;
+    });
   }
+
+  let viewOnly = false;
+  const getViewOnly = () => viewOnly;
+  const setViewOnly = (next) => {
+    const val = Boolean(next);
+    if (viewOnly === val) return;
+    if (val) input?.releaseAll?.();
+    viewOnly = val;
+    stage.classList.toggle('view-only', viewOnly);
+    const badge = $('viewOnlyBadge');
+    if (badge) badge.hidden = !viewOnly;
+    const toggle = $('viewOnlyToggle');
+    if (toggle) toggle.checked = viewOnly;
+  };
+  $('viewOnlyBadge')?.addEventListener('click', () => {
+    setViewOnly(false);
+    restoreStageFocus($('viewOnlyBadge'));
+  });
+
+  function timestampSuffix(d = new Date()) {
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+  }
+
+  function triggerBlobDownload(blob, filename) {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.append(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
+  async function takeScreenshot() {
+    if (!video || !(video.videoWidth > 0) || !(video.videoHeight > 0)) {
+      transfer?.showToast?.('Video not ready', 2000);
+      return;
+    }
+    const canvas = document.createElement('canvas');
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      transfer?.showToast?.('Screenshot failed', 2200);
+      return;
+    }
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const blob = await new Promise((resolve) => canvas.toBlob(resolve, 'image/png'));
+    if (!blob) {
+      transfer?.showToast?.('Screenshot failed', 2200);
+      return;
+    }
+    try {
+      const nativeClip = window.__picoframeNativeClipboard;
+      if (typeof nativeClip?.writeImage === 'function' && nativeClip.available !== false) {
+        const dataUrl = canvas.toDataURL('image/png');
+        const comma = dataUrl.indexOf(',');
+        if (comma >= 0) nativeClip.writeImage(dataUrl.slice(comma + 1));
+      } else if (navigator.clipboard?.write && typeof ClipboardItem === 'function') {
+        await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
+      }
+    } catch {}
+    triggerBlobDownload(blob, `picoframe-${timestampSuffix()}.png`);
+    transfer?.showToast?.('Screenshot saved', 2200);
+  }
+
+  let recorder = null;
+  let recordingChunks = [];
+  let recordingStartedAt = 0;
+  let recordingTimer = null;
+  let recordingExt = 'webm';
+  let recordingMime = '';
+  let recordingTrackCleanup = null;
+
+  function formatRecDuration(ms) {
+    const total = Math.max(0, Math.floor(ms / 1000));
+    const mm = String(Math.floor(total / 60)).padStart(2, '0');
+    const ss = String(total % 60).padStart(2, '0');
+    return `${mm}:${ss}`;
+  }
+
+  function getRecordingState() {
+    const active = Boolean(recorder && recorder.state !== 'inactive');
+    return {
+      active,
+      label: active ? `Stop (${formatRecDuration(Date.now() - recordingStartedAt)})` : 'Record',
+    };
+  }
+
+  function syncRecordingUi() {
+    const { active, label } = getRecordingState();
+    const badge = $('recBadge');
+    const badgeText = $('recBadgeText');
+    if (badge) badge.hidden = !active;
+    if (badgeText && active) badgeText.textContent = label;
+    const btn = $('recordBtn');
+    if (btn) {
+      btn.textContent = label;
+      btn.classList.toggle('is-recording', active);
+    }
+  }
+
+  function stopRecording() {
+    if (!recorder || recorder.state === 'inactive') return;
+    try {
+      recorder.stop();
+    } catch {}
+  }
+
+  function toggleRecording() {
+    if (recorder && recorder.state !== 'inactive') {
+      stopRecording();
+      return;
+    }
+    if (typeof MediaRecorder === 'undefined') {
+      transfer?.showToast?.('MediaRecorder is not supported in this browser', 3000);
+      return;
+    }
+    const stream = video?.srcObject;
+    if (!stream || !(stream.getTracks?.().length > 0)) {
+      transfer?.showToast?.('Video stream is not active', 2200);
+      return;
+    }
+    const candidates = [
+      'video/mp4',
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=h264,opus',
+      'video/webm',
+    ];
+    let chosenMime = '';
+    if (typeof MediaRecorder.isTypeSupported === 'function') {
+      chosenMime = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+    }
+    let nextRec;
+    try {
+      nextRec = chosenMime ? new MediaRecorder(stream, { mimeType: chosenMime }) : new MediaRecorder(stream);
+    } catch {
+      try {
+        nextRec = new MediaRecorder(stream);
+      } catch {
+        transfer?.showToast?.('Recording is not supported for this stream', 3000);
+        return;
+      }
+    }
+    recordingChunks = [];
+    recordingMime = nextRec.mimeType || chosenMime || 'video/webm';
+    recordingExt = recordingMime.includes('mp4') ? 'mp4' : 'webm';
+    recordingStartedAt = Date.now();
+    recorder = nextRec;
+
+    const onStreamEnded = () => stopRecording();
+    const tracks = stream.getVideoTracks?.() || [];
+    for (const tr of tracks) tr.addEventListener('ended', onStreamEnded, { once: true });
+    const activeSession = getCurrent();
+    const onConnState = () => {
+      const st = activeSession?.pc?.connectionState;
+      if (st === 'closed' || st === 'failed' || st === 'disconnected') stopRecording();
+    };
+    activeSession?.pc?.addEventListener?.('connectionstatechange', onConnState);
+    recordingTrackCleanup = () => {
+      for (const tr of tracks) tr.removeEventListener('ended', onStreamEnded);
+      activeSession?.pc?.removeEventListener?.('connectionstatechange', onConnState);
+    };
+
+    nextRec.ondataavailable = (e) => {
+      if (e.data && e.data.size > 0) recordingChunks.push(e.data);
+    };
+    nextRec.onerror = () => stopRecording();
+    nextRec.onstop = () => {
+      clearInterval(recordingTimer);
+      recordingTimer = null;
+      recordingTrackCleanup?.();
+      recordingTrackCleanup = null;
+      const savedChunks = recordingChunks;
+      const savedMime = recordingMime;
+      const savedExt = recordingExt;
+      recordingChunks = [];
+      recorder = null;
+      syncRecordingUi();
+      if (savedChunks.length > 0) {
+        const blob = new Blob(savedChunks, { type: savedMime });
+        if (blob.size > 0) {
+          triggerBlobDownload(blob, `picoframe-${timestampSuffix()}.${savedExt}`);
+          transfer?.showToast?.('Recording saved', 2200);
+        }
+      }
+    };
+
+    try {
+      nextRec.start(1000);
+    } catch {
+      recordingTrackCleanup?.();
+      recordingTrackCleanup = null;
+      recorder = null;
+      syncRecordingUi();
+      transfer?.showToast?.('Could not start recording', 2600);
+      return;
+    }
+    syncRecordingUi();
+    recordingTimer = setInterval(syncRecordingUi, 1000);
+  }
+
+  $('recBadge')?.addEventListener('click', () => {
+    stopRecording();
+    restoreStageFocus($('recBadge'));
+  });
+  video?.addEventListener('emptied', () => {
+    if (recorder && recorder.state !== 'inactive') stopRecording();
+  });
+
+  let windowFocused = typeof document.hasFocus === 'function' ? document.hasFocus() : true;
+  let windowOccluded = Boolean(document.hidden);
+  let bgPowerSaveTimer = null;
+
+  function clearBgPowerSaveTimer() {
+    if (bgPowerSaveTimer !== null) {
+      clearTimeout(bgPowerSaveTimer);
+      bgPowerSaveTimer = null;
+    }
+  }
+
+  function sendBgFps(cur, desiredFps) {
+    if (!cur?.id || cur.pc?.connectionState === 'closed' || cur.pc?.connectionState === 'failed') return;
+    if (cur.appliedBgFps === desiredFps) return;
+    cur.appliedBgFps = desiredFps;
+    api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', {
+      fps: desiredFps,
+    }).catch(() => {
+      if (getCurrent() === cur && cur.appliedBgFps === desiredFps) {
+        cur.appliedBgFps = undefined;
+      }
+    });
+  }
+
+  function evaluateBgPowerSave(immediate = false) {
+    clearBgPowerSaveTimer();
+    const cur = getCurrent();
+    if (!prefs || !cur?.id || cur.pc?.connectionState === 'closed' || cur.pc?.connectionState === 'failed') return;
+    const fullFps = streamMode(prefs).fps;
+    let desiredFps;
+    let delayMs = 0;
+    if (!prefs.bgPowerSave || (windowFocused && !windowOccluded)) {
+      desiredFps = fullFps;
+      delayMs = 0;
+    } else if (windowOccluded) {
+      desiredFps = 5;
+      delayMs = immediate ? 0 : 1500;
+    } else {
+      desiredFps = Math.min(30, fullFps);
+      delayMs = immediate ? 0 : 2000;
+    }
+    if (cur.appliedBgFps === desiredFps) return;
+    if (delayMs <= 0) {
+      sendBgFps(cur, desiredFps);
+      return;
+    }
+    bgPowerSaveTimer = setTimeout(() => {
+      bgPowerSaveTimer = null;
+      if (getCurrent() === cur) sendBgFps(cur, desiredFps);
+    }, delayMs);
+  }
+
+  window.addEventListener('focus', () => {
+    windowFocused = true;
+    evaluateBgPowerSave();
+  });
+  window.addEventListener('blur', () => {
+    windowFocused = false;
+    evaluateBgPowerSave();
+  });
+  document.addEventListener('visibilitychange', () => {
+    windowOccluded = Boolean(document.hidden);
+    evaluateBgPowerSave();
+  });
+  window.__picoframeNativeUI = Object.assign(window.__picoframeNativeUI || {}, {
+    onWindowFocusChange(focused) {
+      windowFocused = Boolean(focused);
+      evaluateBgPowerSave();
+    },
+    onWindowVisibility(visible) {
+      windowOccluded = !visible;
+      evaluateBgPowerSave();
+    },
+  });
+
+  let autoFitEnabled = false;
+  let autoFitBusy = false;
+  let autoFitDisplayId = null;
+  let autoFitBoundId = null;
+  let autoFitObserver = null;
+  let autoFitTimer = null;
+  let autoFitLastTarget = null;
+
+  function computeAutoFitTarget() {
+    const rect = stage.getBoundingClientRect();
+    const width = Math.max(640, Math.min(4096, Math.round(rect.width) & ~1));
+    const height = Math.max(600, Math.min(4096, Math.round(rect.height) & ~1));
+    const hiDPI = (window.devicePixelRatio || 1) >= 1.5;
+    return {
+      rawWidth: rect.width,
+      rawHeight: rect.height,
+      width,
+      height,
+      hiDPI,
+      refreshRate: viewerHz,
+    };
+  }
+
+  function disconnectAutoFitObserver() {
+    if (autoFitTimer !== null) {
+      clearTimeout(autoFitTimer);
+      autoFitTimer = null;
+    }
+    if (autoFitObserver) {
+      autoFitObserver.disconnect();
+      autoFitObserver = null;
+    }
+  }
+
+  function syncAutoFitToggleUi() {
+    const box = $('autoFitVirtualToggle');
+    if (box) {
+      box.checked = autoFitEnabled;
+      box.disabled = autoFitBusy;
+    }
+  }
+
+  async function applyAutoFitMode(targetId, target) {
+    const updated = await api('/api/displays/' + encodeURIComponent(targetId) + '/mode', 'POST', {
+      width: target.width,
+      height: target.height,
+      hiDPI: target.hiDPI,
+      refreshRate: target.refreshRate,
+    });
+    autoFitLastTarget = { width: target.width, height: target.height, hiDPI: target.hiDPI };
+    if (host?.displays) {
+      host = {
+        ...host,
+        displays: host.displays.map((d) => (d.id === updated.id ? updated : d)),
+      };
+    }
+    if (display?.id === updated.id) {
+      setDisplay(updated);
+      refreshBadges();
+      if (!touchViewer && prefs) zoom.setViewMode(prefs.view);
+    }
+    return updated;
+  }
+
+  function installAutoFitObserver() {
+    disconnectAutoFitObserver();
+    if (typeof ResizeObserver !== 'function') return;
+    autoFitObserver = new ResizeObserver(() => {
+      if (!autoFitEnabled || !autoFitBoundId) return;
+      if (autoFitTimer !== null) clearTimeout(autoFitTimer);
+      autoFitTimer = setTimeout(async () => {
+        autoFitTimer = null;
+        if (!autoFitEnabled || !autoFitBoundId || autoFitBusy || document.hidden) return;
+        const target = computeAutoFitTarget();
+        if (target.rawWidth <= 0 || target.rawHeight <= 0) return;
+        if (
+          autoFitLastTarget &&
+          Math.abs(target.width - autoFitLastTarget.width) < 16 &&
+          Math.abs(target.height - autoFitLastTarget.height) < 16 &&
+          target.hiDPI === autoFitLastTarget.hiDPI
+        ) {
+          return;
+        }
+        const curDisp = getDisplay();
+        if (!curDisp || curDisp.id !== autoFitBoundId) return;
+        const curHiDPI = (curDisp.pixelWidth || curDisp.width) > curDisp.width;
+        if (curDisp.width === target.width && curDisp.height === target.height && curHiDPI === target.hiDPI) {
+          autoFitLastTarget = { width: target.width, height: target.height, hiDPI: target.hiDPI };
+          return;
+        }
+        try {
+          await applyAutoFitMode(autoFitBoundId, target);
+        } catch {}
+      }, 600);
+    });
+    autoFitObserver.observe(stage);
+  }
+
+  async function enableAutoFit() {
+    if (autoFitBusy) return;
+    autoFitBusy = true;
+    syncAutoFitToggleUi();
+    try {
+      const target = computeAutoFitTarget();
+      let virtualDisp = display?.isVirtual
+        ? display
+        : (host?.displays || []).find((d) => d.isVirtual) || null;
+      let createdNew = false;
+      if (!virtualDisp) {
+        const created = await api('/api/displays', 'POST', {
+          virtual: true,
+          width: target.width,
+          height: target.height,
+          hiDPI: target.hiDPI,
+          refreshRate: target.refreshRate,
+        });
+        autoFitDisplayId = created.id;
+        autoFitBoundId = created.id;
+        autoFitEnabled = true;
+        createdNew = true;
+        if (host?.displays && !host.displays.some((d) => d.id === created.id)) {
+          host = { ...host, displays: [...host.displays, created] };
+        }
+        autoFitLastTarget = {
+          width: created.width || target.width,
+          height: created.height || target.height,
+          hiDPI: target.hiDPI,
+        };
+        await selectDisplay(created, true, beginSelection(), false);
+      } else {
+        autoFitBoundId = virtualDisp.id;
+        autoFitEnabled = true;
+        if (display?.id !== virtualDisp.id) {
+          await selectDisplay(virtualDisp, true, beginSelection(), false);
+        }
+        const curDisp = getDisplay() || virtualDisp;
+        const curHiDPI = (curDisp.pixelWidth || curDisp.width) > curDisp.width;
+        if (curDisp.width !== target.width || curDisp.height !== target.height || curHiDPI !== target.hiDPI) {
+          try {
+            await applyAutoFitMode(virtualDisp.id, target);
+          } catch {}
+        } else {
+          autoFitLastTarget = { width: target.width, height: target.height, hiDPI: target.hiDPI };
+        }
+      }
+      const cur = getCurrent();
+      if (cur?.id && autoFitEnabled && autoFitBoundId) {
+        api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', {
+          autoVirtualDisplayId: Number(autoFitBoundId),
+        }).catch(() => {});
+      }
+      if (autoFitEnabled) {
+        installAutoFitObserver();
+        if (createdNew) panels?.closePanel?.();
+      }
+    } catch (err) {
+      autoFitEnabled = false;
+      autoFitBoundId = null;
+      autoFitDisplayId = null;
+      disconnectAutoFitObserver();
+      transfer?.showToast?.(err?.message || 'Failed to enable auto-fit virtual display', 3200);
+    } finally {
+      autoFitBusy = false;
+      syncAutoFitToggleUi();
+    }
+  }
+
+  async function disableAutoFit({ switchToPrimary = true } = {}) {
+    disconnectAutoFitObserver();
+    const createdId = autoFitDisplayId;
+    autoFitEnabled = false;
+    autoFitBoundId = null;
+    autoFitDisplayId = null;
+    autoFitLastTarget = null;
+    syncAutoFitToggleUi();
+    const cur = getCurrent();
+    if (cur?.id) {
+      api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', {
+        autoVirtualDisplayId: 0,
+      }).catch(() => {});
+    }
+    if (createdId) {
+      autoFitBusy = true;
+      syncAutoFitToggleUi();
+      try {
+        if (switchToPrimary && display?.id === createdId) {
+          const refreshed = await api('/api/status').catch(() => host);
+          if (refreshed) host = refreshed;
+          const fallback =
+            (host?.displays || []).find((d) => d.primary && d.id !== createdId) ||
+            (host?.displays || []).find((d) => d.id !== createdId);
+          if (fallback) {
+            await selectDisplay(fallback, true);
+          }
+        }
+        await api('/api/displays/' + encodeURIComponent(createdId), 'DELETE');
+        if (host?.displays) {
+          host = { ...host, displays: host.displays.filter((d) => d.id !== createdId) };
+          displaySwitcher?.refresh();
+        }
+      } catch {
+      } finally {
+        autoFitBusy = false;
+        syncAutoFitToggleUi();
+      }
+    }
+  }
+
+  const autoFitController = {
+    isEnabled: () => autoFitEnabled,
+    isBusy: () => autoFitBusy,
+    setEnabled: (enabled) => (enabled ? enableAutoFit() : disableAutoFit({ switchToPrimary: true })),
+  };
 
   measureViewerHz().then((hz) => {
     viewerHz = hz;
@@ -705,12 +1210,19 @@ function startViewer() {
         panels?.openStreamPanel?.($('qualityButton'));
       },
       onWindowBecomeKey: () => {
+        windowFocused = true;
+        windowOccluded = false;
+        evaluateBgPowerSave();
         session?.onWindowFocus?.(false);
       },
       onWindowResignKey: () => {
+        windowFocused = false;
+        evaluateBgPowerSave();
         input?.releaseAll?.();
       },
       onWindowVisible: (wasOccluded) => {
+        windowOccluded = false;
+        evaluateBgPowerSave();
         session?.onWindowFocus?.(Boolean(wasOccluded));
       },
     };
@@ -774,6 +1286,35 @@ function startViewer() {
 
   async function selectDisplay(next, push, generation = beginSelection(), matchViewer = true) {
     if (!isSelectionCurrent(generation)) return;
+    let deferredDeleteAutoFitId = null;
+    if (autoFitEnabled && !next.isVirtual && !autoFitBusy) {
+      deferredDeleteAutoFitId = autoFitDisplayId;
+      disconnectAutoFitObserver();
+      autoFitEnabled = false;
+      autoFitBoundId = null;
+      autoFitDisplayId = null;
+      autoFitLastTarget = null;
+      syncAutoFitToggleUi();
+      const activeCur = getCurrent();
+      if (activeCur?.id) {
+        api('/api/sessions/' + encodeURIComponent(activeCur.id) + '/stream', 'POST', {
+          autoVirtualDisplayId: 0,
+        }).catch(() => {});
+      }
+    }
+    const cleanupDeferredAutoFit = () => {
+      if (!deferredDeleteAutoFitId) return;
+      const toDelete = deferredDeleteAutoFitId;
+      deferredDeleteAutoFitId = null;
+      api('/api/displays/' + encodeURIComponent(toDelete), 'DELETE')
+        .then(() => {
+          if (host?.displays) {
+            host = { ...host, displays: host.displays.filter((d) => d.id !== toDelete) };
+            displaySwitcher?.refresh();
+          }
+        })
+        .catch(() => {});
+    };
     if (next.isVirtual && matchViewer && !phoneViewer) {
       const isWin = host.platform === 'windows';
       const target = viewerMatchTarget(host.platform, { virtual: true });
@@ -812,6 +1353,8 @@ function startViewer() {
     prefs.audio = Boolean(prefs.audio);
     prefs.muteHostAudio = Boolean(prefs.muteHostAudio);
     prefs.sharedClipboard = Boolean(prefs.sharedClipboard);
+    prefs.lockOnDisconnect = Boolean(prefs.lockOnDisconnect);
+    prefs.bgPowerSave = prefs.bgPowerSave !== false;
     prefs.volume = normalizeVolume(prefs.volume, DEFAULTS.volume);
     prefs.lastVolume = normalizeVolume(saved.lastVolume ?? (prefs.volume > 0 ? prefs.volume : 50), 50);
     if (prefs.lastVolume <= 0) prefs.lastVolume = 50;
@@ -907,14 +1450,32 @@ function startViewer() {
             if (getCurrent() === prevSession) prevSession.clipboardSync = nextClip;
           }).catch(() => {});
         }
+        if (Boolean(prevSession.lockOnDisconnect) !== Boolean(prefs.lockOnDisconnect)) {
+          const nextLock = Boolean(prefs.lockOnDisconnect);
+          api('/api/sessions/' + encodeURIComponent(prevSession.id) + '/stream', 'POST', {
+            lockOnDisconnect: nextLock,
+          }).then(() => {
+            if (getCurrent() === prevSession) prevSession.lockOnDisconnect = nextLock;
+          }).catch(() => {});
+        }
+        prevSession.appliedBgFps = mode.fps;
+        evaluateBgPowerSave();
         prevSession.sendRaw?.('request-keyframe');
+        cleanupDeferredAutoFit();
         return;
       } catch {
-        if (!isSelectionCurrent(generation)) return;
+        if (!isSelectionCurrent(generation)) {
+          cleanupDeferredAutoFit();
+          return;
+        }
       }
     }
     session.stopSession();
-    await session.connect();
+    try {
+      await session.connect();
+    } finally {
+      cleanupDeferredAutoFit();
+    }
   }
 
   function createDisplayConfigHandler(activeSession) {
@@ -976,6 +1537,20 @@ function startViewer() {
       applyViewerFps();
       const cur = getCurrent();
       if (cur && cur.id && prefs) {
+        if (cur.appliedBgFps === undefined) cur.appliedBgFps = cur.fps;
+        if (prefs.lockOnDisconnect) {
+          api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', {
+            lockOnDisconnect: true,
+          }).then(() => {
+            if (getCurrent() === cur) cur.lockOnDisconnect = true;
+          }).catch(() => {});
+        }
+        if (autoFitEnabled && autoFitBoundId) {
+          api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', {
+            autoVirtualDisplayId: Number(autoFitBoundId),
+          }).catch(() => {});
+        }
+        evaluateBgPowerSave();
         const wantAudio = effectiveAudio(prefs);
         if (cur.audioStreaming !== wantAudio) {
           syncHostAudio(wantAudio, 'session-ready');
@@ -1082,6 +1657,7 @@ function startViewer() {
     mode: () => (prefs?.touch === 'direct' ? 'direct' : 'mouse'),
     getHost,
     getSwapCtrlCmd,
+    isViewOnly: () => viewOnly,
     send: (data) => getCurrent()?.sendInput(data) ?? false,
     cancelPending: () => getCurrent()?.sendInput.cancelPending?.(),
     onBeforePaste: transfer.syncClipboardBeforePaste,
@@ -1124,6 +1700,13 @@ function startViewer() {
     restoreStageFocus,
     onPanelChange: (kind) => syncNativeQuickState(kind),
     onClipboardToggle: (enabled) => transfer?.setClipboardEnabled?.(enabled),
+    getViewOnly,
+    setViewOnly,
+    onBgPowerSaveChange: () => evaluateBgPowerSave(true),
+    onTakeScreenshot: takeScreenshot,
+    onToggleRecording: toggleRecording,
+    getRecordingState,
+    autoFit: autoFitController,
   });
   displaySwitcher = installDisplaySwitcher({
     toolbar,
@@ -1152,6 +1735,9 @@ function startViewer() {
 
   window.addEventListener('popstate', load);
   window.addEventListener('pagehide', () => {
+    stopRecording();
+    disconnectAutoFitObserver();
+    clearBgPowerSaveTimer();
     beginSelection();
     session.retireOnPageHide();
   });

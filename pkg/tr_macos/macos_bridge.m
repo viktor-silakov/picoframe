@@ -250,6 +250,37 @@ int32_t tr_mac_display_set_mode(
     uint32_t refresh_hz
 ) {
     if (display_id == 0 || width == 0 || height == 0) return -1;
+
+    CGVirtualDisplay *vdisp = nil;
+    os_unfair_lock_lock(&g_vdisp_lock);
+    for (int i = 0; i < TR_MAX_VDISPLAYS; i++) {
+        if (g_vdisplays[i].display_id == display_id) {
+            vdisp = (CGVirtualDisplay *)g_vdisplays[i].display;
+            break;
+        }
+    }
+    os_unfair_lock_unlock(&g_vdisp_lock);
+    if (vdisp) {
+        @autoreleasepool {
+            Class modeCls = NSClassFromString(@"CGVirtualDisplayMode");
+            Class settingsCls = NSClassFromString(@"CGVirtualDisplaySettings");
+            if (modeCls && settingsCls) {
+                CGFloat rate = refresh_hz > 0 ? (CGFloat)refresh_hz : 60.0;
+                CGVirtualDisplaySettings *settings = [settingsCls new];
+                CGVirtualDisplayMode *mode = [[modeCls alloc] initWithWidth:(NSUInteger)width
+                                                                     height:(NSUInteger)height
+                                                                refreshRate:rate];
+                if (settings && mode) {
+                    settings.hiDPI = (hidpi != 0) ? 1u : 0u;
+                    settings.modes = @[mode];
+                    if ([vdisp applySettings:settings]) {
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+
     CGDirectDisplayID did = (CGDirectDisplayID)display_id;
     CGDisplayModeRef orig = CGDisplayCopyDisplayMode(did);
     if (!orig) return -1;
@@ -877,6 +908,44 @@ void tr_mac_power_wake_display(void) {
         g_user_activity_assertion = aid;
     }
     os_unfair_lock_unlock(&g_power_lock);
+}
+
+int32_t tr_mac_lock_screen(void) {
+    typedef void (*SACLockScreenImmediateFn)(void);
+    static dispatch_once_t onceToken;
+    static SACLockScreenImmediateFn lockFn = NULL;
+    dispatch_once(&onceToken, ^{
+        void *handle = dlopen(
+            "/System/Library/PrivateFrameworks/login.framework/Versions/Current/login",
+            RTLD_LAZY | RTLD_LOCAL
+        );
+        if (handle) {
+            lockFn = (SACLockScreenImmediateFn)dlsym(handle, "SACLockScreenImmediate");
+        }
+    });
+    if (lockFn) {
+        lockFn();
+        return 0;
+    }
+    CGEventFlags flags = kCGEventFlagMaskControl | kCGEventFlagMaskCommand;
+    tr_mac_key_event(0x0C, 1, (uint64_t)flags);
+    tr_mac_key_event(0x0C, 0, 0);
+    return 0;
+}
+
+int32_t tr_mac_wake_display(void) {
+    os_unfair_lock_lock(&g_power_lock);
+    IOPMAssertionID aid = g_user_activity_assertion;
+    IOReturn err = IOPMAssertionDeclareUserActivity(
+        CFSTR("PicoFrame wake display"),
+        kIOPMUserActiveLocal,
+        &aid
+    );
+    if (err == kIOReturnSuccess && aid != kIOPMNullAssertionID) {
+        g_user_activity_assertion = aid;
+    }
+    os_unfair_lock_unlock(&g_power_lock);
+    return (err == kIOReturnSuccess) ? 0 : -1;
 }
 
 // ── Host Audio Output Mute / Restore ────────────────────────────────────────
@@ -3167,7 +3236,7 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     if (self.cleanedUp) return;
     WKWebView *wv = self.webView;
     if (wv) {
-        [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowResignKey && window.__picoframeNativeActions.onWindowResignKey();"
+        [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowResignKey && window.__picoframeNativeActions.onWindowResignKey(); window.__picoframeNativeUI?.onWindowFocusChange?.(false);"
              completionHandler:nil];
     }
 }
@@ -3183,7 +3252,7 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
         if (self.window && self.window.firstResponder != wv) {
             [self.window makeFirstResponder:wv];
         }
-        [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowBecomeKey && window.__picoframeNativeActions.onWindowBecomeKey();"
+        [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowBecomeKey && window.__picoframeNativeActions.onWindowBecomeKey(); window.__picoframeNativeUI?.onWindowFocusChange?.(true);"
              completionHandler:nil];
     }
 }
@@ -3192,17 +3261,24 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     (void)notification;
     if (self.cleanedUp || !self.window) return;
     BOOL isVisible = (self.window.occlusionState & NSWindowOcclusionStateVisible) != 0;
+    WKWebView *wv = self.webView;
     if (!isVisible) {
         self.wasOccluded = YES;
+        if (wv) {
+            [wv evaluateJavaScript:@"window.__picoframeNativeUI?.onWindowVisibility?.(false);"
+                 completionHandler:nil];
+        }
         return;
     }
     if (self.wasOccluded) {
         self.wasOccluded = NO;
-        WKWebView *wv = self.webView;
         if (wv) {
-            [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowVisible && window.__picoframeNativeActions.onWindowVisible(true);"
+            [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowVisible && window.__picoframeNativeActions.onWindowVisible(true); window.__picoframeNativeUI?.onWindowVisibility?.(true);"
                  completionHandler:nil];
         }
+    } else if (wv) {
+        [wv evaluateJavaScript:@"window.__picoframeNativeUI?.onWindowVisibility?.(true);"
+             completionHandler:nil];
     }
 }
 
