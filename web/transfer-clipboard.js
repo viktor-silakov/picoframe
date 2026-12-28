@@ -433,7 +433,8 @@ export function installClipboard({
     }
     await localSnapshot;
     if (signal?.aborted || activeSessionKey() !== sessKey) return false;
-    if (!force && remoteOwnsClipboard && !leftSinceRemoteOwnership) {
+    const effectiveForce = force || Boolean(pastedPayload?.localChanged);
+    if (!effectiveForce && remoteOwnsClipboard && !leftSinceRemoteOwnership) {
       await flushPendingClipboardWrite(sessKey);
       if (signal?.aborted || activeSessionKey() !== sessKey) return false;
       return true;
@@ -444,6 +445,17 @@ export function installClipboard({
       if (pastedPayload?.kind === 'image' && pastedPayload.pngBytes?.length >= 8) {
         const sig = pastedPayload.sig || pngSig(pastedPayload.pngBytes);
         local = { kind: 'image', pngBytes: pastedPayload.pngBytes, sig };
+      } else if (pastedPayload?.kind === 'image' && typeof pastedPayload.pngBase64 === 'string' && pastedPayload.pngBase64.length > 0) {
+        try {
+          const pngBytes = base64ToBytes(pastedPayload.pngBase64);
+          if (pngBytes.length >= 8 && pngBytes.length <= MAX_CLIPBOARD_PNG_BYTES) {
+            local = { kind: 'image', pngBytes, sig: pngSig(pngBytes) };
+          } else {
+            local = { kind: 'empty', sig: '' };
+          }
+        } catch {
+          local = { kind: 'empty', sig: '' };
+        }
       } else if (pastedPayload?.kind === 'files' && pastedPayload.files?.length > 0) {
         const { files } = pastedPayload;
         const sig =
@@ -504,8 +516,8 @@ export function installClipboard({
       return true;
     }
     if (local.kind === 'empty') return true;
-    if (!force && remoteOwnsClipboard && !leftSinceRemoteOwnership) return true;
-    if (!force && lastLocalSig !== null && local.sig === lastLocalSig) return true;
+    if (!effectiveForce && remoteOwnsClipboard && !leftSinceRemoteOwnership) return true;
+    if (!effectiveForce && lastLocalSig !== null && local.sig === lastLocalSig) return true;
 
     const runPost = async () => {
       if (signal?.aborted || activeSessionKey() !== sessKey) return false;
@@ -514,8 +526,8 @@ export function installClipboard({
         try { await clipboardWriteInFlight; } catch {}
       }
       if (signal?.aborted || activeSessionKey() !== sessKey) return false;
-      if (!force && remoteOwnsClipboard && !leftSinceRemoteOwnership) return true;
-      if (!force && lastLocalSig !== null && local.sig === lastLocalSig) return true;
+      if (!effectiveForce && remoteOwnsClipboard && !leftSinceRemoteOwnership) return true;
+      if (!effectiveForce && lastLocalSig !== null && local.sig === lastLocalSig) return true;
 
       const postVersion = ++remoteClipboardVersion;
       cancelPendingClipboardWrite();

@@ -537,6 +537,16 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
         : (event.ctrlKey && !event.metaKey);
       held.add(code);
       clearPendingPaste();
+      if (typeof window !== 'undefined' && window.__picoframeNativeClipboard?.available &&
+          typeof window.__picoframeNativeClipboard.readFresh === 'function') {
+        event.preventDefault();
+        paste(
+          () => emitKey('down', 'KeyV', mods, false),
+          window.__picoframeNativeClipboard.readFresh(),
+          () => { held.delete('KeyV'); metaChordKeys.delete('KeyV'); },
+        );
+        return;
+      }
       if (!isNativePaste) {
         event.preventDefault();
         paste(

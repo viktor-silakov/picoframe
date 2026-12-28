@@ -2762,9 +2762,14 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
 
 // ── Native WebKit Viewer ────────────────────────────────────────────────────
 
+@protocol TrPasteboardCaptureDelegate <NSObject>
+- (void)capturePasteboardForCommandV;
+@end
+
 @interface TrViewerWebView : WKWebView {
     BOOL _forwardingKeyEquiv;
 }
+@property(nonatomic, weak) id<TrPasteboardCaptureDelegate> pasteDelegate;
 @end
 
 @implementation TrViewerWebView
@@ -2787,6 +2792,9 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
             if (kc == 0x2E && otherMods == NSEventModifierFlagOption) {
                 return [super performKeyEquivalent:event];
             }
+            if (kc == 0x09 && (otherMods == 0 || otherMods == NSEventModifierFlagShift)) {
+                [self.pasteDelegate capturePasteboardForCommandV];
+            }
             _forwardingKeyEquiv = YES;
             @try {
                 [self keyDown:event];
@@ -2797,6 +2805,21 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
         }
     }
     return [super performKeyEquivalent:event];
+}
+
+- (void)keyDown:(NSEvent *)event {
+    if (!_forwardingKeyEquiv && event.type == NSEventTypeKeyDown) {
+        NSEventModifierFlags mods =
+            event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
+        if ((mods & NSEventModifierFlagCommand) != 0) {
+            uint16_t kc = event.keyCode;
+            NSEventModifierFlags otherMods = mods & ~NSEventModifierFlagCommand;
+            if (kc == 0x09 && (otherMods == 0 || otherMods == NSEventModifierFlagShift)) {
+                [self.pasteDelegate capturePasteboardForCommandV];
+            }
+        }
+    }
+    [super keyDown:event];
 }
 
 - (void)flagsChanged:(NSEvent *)event {
@@ -3184,7 +3207,7 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 - (instancetype)initWithBaseURL:(NSURL *)baseURL;
 @end
 
-@interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate>
+@interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate, TrPasteboardCaptureDelegate>
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, weak) WKWebView *webView;
 @property(nonatomic, strong) NSButton *muteButton;
@@ -3203,6 +3226,10 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 @property(nonatomic, assign) BOOL clipboardReadInFlight;
 @property(nonatomic, strong) dispatch_queue_t clipboardQueue;
 @property(nonatomic, strong) NSTimer *clipboardTimer;
+@property(nonatomic, copy) NSString *capturedPasteText;
+@property(nonatomic, assign) BOOL capturedPasteChanged;
+@property(nonatomic, assign) uint64_t capturedPasteAtNs;
+@property(nonatomic, assign) uint64_t suppressPasteboardPollUntilNs;
 @property(nonatomic, copy) NSString *activeSessionId;
 @property(nonatomic, copy) NSString *baseTitle;
 @property(nonatomic, copy) NSString *activeDisplayName;
@@ -3439,8 +3466,33 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     }
 }
 
+- (void)capturePasteboardForCommandV {
+    if (self.cleanedUp || !self.clipboardTimer) return;
+    NSPasteboard *pb = [NSPasteboard generalPasteboard];
+    NSInteger cc = [pb changeCount];
+    BOOL changed = (cc != self.lastPasteboardChangeCount);
+    NSString *str = [pb stringForType:NSPasteboardTypeString];
+    if (str && str.length > 0) {
+        NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
+        if (!utf8 || utf8.length > TR_CLIPBOARD_TEXT_MAX_BYTES) {
+            str = nil;
+        }
+    } else {
+        str = nil;
+    }
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    self.capturedPasteText = str;
+    self.capturedPasteChanged = changed;
+    self.capturedPasteAtNs = nowNs;
+    self.suppressPasteboardPollUntilNs = nowNs + 400ULL * 1000000ULL;
+    if (str) {
+        self.lastPasteboardChangeCount = cc;
+    }
+}
+
 - (void)pollLocalPasteboardIfKey {
     if (self.cleanedUp || !self.window || !self.window.isKeyWindow) return;
+    if (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < self.suppressPasteboardPollUntilNs) return;
     [self pollLocalPasteboard];
 }
 
@@ -3738,6 +3790,88 @@ static void tr_viewer_update_volume_ui(NSButton *muteBtn, NSTextField *volLbl, B
     if (![action isKindOfClass:[NSString class]]) return;
     NSString *act = (NSString *)action;
     __weak TrViewerDelegate *weakDel = self.delegate;
+    if ([act isEqualToString:@"read"]) {
+        id rawReqId = dict[@"reqId"];
+        if (![rawReqId isKindOfClass:[NSNumber class]]) return;
+        long long reqId = [(NSNumber *)rawReqId longLongValue];
+        if (reqId <= 0) return;
+        void (^handleRead)(void) = ^{
+            TrViewerDelegate *del = weakDel;
+            if (!del || del.cleanedUp) return;
+            WKWebView *wv = del.webView;
+            if (!wv) return;
+            uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (del.capturedPasteText != nil &&
+                nowNs >= del.capturedPasteAtNs &&
+                (nowNs - del.capturedPasteAtNs) <= 1000ULL * 1000000ULL) {
+                NSString *text = del.capturedPasteText;
+                BOOL changed = del.capturedPasteChanged;
+                del.capturedPasteText = nil;
+                del.capturedPasteChanged = NO;
+                NSString *js = [NSString stringWithFormat:
+                    @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._resolveRead(%lld, 'text', %@, %@);",
+                    reqId,
+                    tr_viewer_json_string_literal(text),
+                    changed ? @"true" : @"false"];
+                [wv evaluateJavaScript:js completionHandler:nil];
+                return;
+            }
+            del.capturedPasteText = nil;
+            del.capturedPasteChanged = NO;
+            NSInteger prevCc = del.lastPasteboardChangeCount;
+            dispatch_queue_t q = del.clipboardQueue;
+            if (!q) {
+                q = dispatch_queue_create("com.picoframe.viewer.clipboard", DISPATCH_QUEUE_SERIAL);
+                del.clipboardQueue = q;
+            }
+            dispatch_async(q, ^{
+                @autoreleasepool {
+                    NSPasteboard *bgPb = [NSPasteboard generalPasteboard];
+                    NSInteger cc = [bgPb changeCount];
+                    BOOL changed = (cc != prevCc);
+                    NSString *kind = @"empty";
+                    NSString *payload = @"";
+                    NSString *str = [bgPb stringForType:NSPasteboardTypeString];
+                    if (str && str.length > 0) {
+                        NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
+                        if (utf8 && utf8.length <= TR_CLIPBOARD_TEXT_MAX_BYTES) {
+                            kind = @"text";
+                            payload = str;
+                        }
+                    } else {
+                        NSData *png = tr_mac_pasteboard_read_png(bgPb);
+                        if (png && png.length >= 8 && png.length <= TR_CLIPBOARD_PNG_MAX_BYTES) {
+                            NSString *b64 = [png base64EncodedStringWithOptions:0];
+                            if (b64 && b64.length > 0) {
+                                kind = @"image";
+                                payload = b64;
+                            }
+                        }
+                    }
+                    NSString *js = [NSString stringWithFormat:
+                        @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._resolveRead(%lld, '%@', %@, %@);",
+                        reqId,
+                        kind,
+                        tr_viewer_json_string_literal(payload),
+                        changed ? @"true" : @"false"];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        TrViewerDelegate *strongDel = weakDel;
+                        if (!strongDel || strongDel.cleanedUp) return;
+                        if (changed) {
+                            strongDel.lastPasteboardChangeCount = cc;
+                        }
+                        WKWebView *mainWv = strongDel.webView;
+                        if (mainWv) {
+                            [mainWv evaluateJavaScript:js completionHandler:nil];
+                        }
+                    });
+                }
+            });
+        };
+        if ([NSThread isMainThread]) handleRead();
+        else dispatch_async(dispatch_get_main_queue(), handleRead);
+        return;
+    }
     if ([act isEqualToString:@"write"]) {
         id rawText = dict[@"text"];
         if (![rawText isKindOfClass:[NSString class]]) return;
@@ -4043,6 +4177,46 @@ int32_t tr_mac_open_viewer_ex(
             @"      h.postMessage({ action: 'writeImage', pngBase64: b });\n"
             @"      return true;\n"
             @"    } catch (_) { return false; }\n"
+            @"  },\n"
+            @"  _pendingReads: {},\n"
+            @"  _nextReadId: 1,\n"
+            @"  readFresh: function() {\n"
+            @"    var self = this;\n"
+            @"    return new Promise(function(resolve) {\n"
+            @"      try {\n"
+            @"        var h = window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.picoframeClipboard;\n"
+            @"        if (!self.available || !h) { resolve(undefined); return; }\n"
+            @"        var id = self._nextReadId++;\n"
+            @"        var timer = setTimeout(function() {\n"
+            @"          if (self._pendingReads[id]) {\n"
+            @"            delete self._pendingReads[id];\n"
+            @"            resolve(undefined);\n"
+            @"          }\n"
+            @"        }, 400);\n"
+            @"        self._pendingReads[id] = function(res) {\n"
+            @"          clearTimeout(timer);\n"
+            @"          resolve(res);\n"
+            @"        };\n"
+            @"        h.postMessage({ action: 'read', reqId: id });\n"
+            @"      } catch (_) { resolve(undefined); }\n"
+            @"    });\n"
+            @"  },\n"
+            @"  _resolveRead: function(id, kind, data, localChanged) {\n"
+            @"    var cb = this._pendingReads[id];\n"
+            @"    if (!cb) return;\n"
+            @"    delete this._pendingReads[id];\n"
+            @"    var changed = Boolean(localChanged);\n"
+            @"    if (kind === 'text' && typeof data === 'string' && data.length > 0) {\n"
+            @"      this.lastText = data;\n"
+            @"      this.lastImageBase64 = '';\n"
+            @"      cb({ kind: 'text', text: data, localChanged: changed });\n"
+            @"    } else if (kind === 'image' && typeof data === 'string' && data.length > 0) {\n"
+            @"      this.lastText = '';\n"
+            @"      this.lastImageBase64 = data;\n"
+            @"      cb({ kind: 'image', pngBase64: data, localChanged: changed });\n"
+            @"    } else {\n"
+            @"      cb({ kind: 'empty', localChanged: changed });\n"
+            @"    }\n"
             @"  },\n"
             @"  _dispatchLocalChange: function(text) {\n"
             @"    var s = String(text || '');\n"
@@ -4354,6 +4528,7 @@ int32_t tr_mac_open_viewer_ex(
 
         TrViewerWebView *webView = [[TrViewerWebView alloc] initWithFrame:win.contentView.bounds
                                                             configuration:cfg];
+        webView.pasteDelegate = delegate;
         delegate.webView = webView;
         __weak TrViewerDelegate *weakDelegate = delegate;
         if (!isHeadless) {
