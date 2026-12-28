@@ -2,6 +2,7 @@ import { api, readStorage, removeStorage, writeStorage } from './api.js';
 import { copyTextToClipboard } from './clipboard-data.js';
 import { getLanguage, localizeError, t } from './i18n.js';
 import { formatNetworkPath, initConnectionAuth } from './panels.js';
+import { createDecodeBackoff, formatDropSummary } from './rtc-stats.js';
 
 export const $ = (id) => document.getElementById(id);
 
@@ -185,6 +186,8 @@ export function initOverlay({
   recordRtcStats = (stats, pc) => session?.recordRtcStats?.(stats, pc),
   readInboundVideoDiag = (pc) => session?.readInboundVideoDiag?.(pc),
   clearConnectOverlay = () => session?.clearConnectOverlay?.(),
+  getDecodeBackoffTarget,
+  onDecodeFpsCapChange,
   reveal,
   load,
 } = {}) {
@@ -205,7 +208,13 @@ export function initOverlay({
   const statsListeners = new Set();
   let latestStats = null;
   const weakNet = createWeakNetworkDetector();
+  const decodeBackoff = createDecodeBackoff();
   let weakNetSession = null;
+  const resetDecodeBackoff = (targetSession = null) => {
+    const res = decodeBackoff.reset();
+    if (targetSession) targetSession.decodeFpsCap = null;
+    if (res.changed) onDecodeFpsCapChange?.(null);
+  };
   let lastAIDiag = null;
   let aiCopyResetTimer = null;
   let slowConnectTimer;
@@ -398,12 +407,15 @@ export function initOverlay({
         hudSynthFreezeSec = 0;
         if (weakNetSession !== null) {
           weakNet.reset();
+          resetDecodeBackoff(weakNetSession);
           weakNetSession = null;
         }
         return;
       }
       if (curSession !== weakNetSession) {
         weakNet.reset();
+        resetDecodeBackoff(weakNetSession);
+        curSession.decodeFpsCap = null;
         weakNetSession = curSession;
       }
       if (curSession !== hudFreezeSession) {
@@ -420,6 +432,7 @@ export function initOverlay({
         latestStats = null;
         setRevealNetState('err');
         weakNet.reset();
+        resetDecodeBackoff(curSession);
         weakNetSession = null;
         if (statsListeners.size > 0) {
           try {
@@ -525,12 +538,24 @@ export function initOverlay({
         if (hasDelta && curSession.pc.connectionState === 'connected') {
           const prefs = getPrefs();
           const transfer = getTransfer?.();
+          const backoffTarget = getDecodeBackoffTarget?.() || { eligible: false, baseFps: 60 };
+          const backoffRes = decodeBackoff.sample({
+            eligible: backoffTarget.eligible,
+            baseFps: backoffTarget.baseFps,
+            framesDroppedDelta,
+            lossPct,
+            pktsDelta,
+            decodeMs: decMs,
+          });
+          curSession.decodeFpsCap = backoffRes.cap;
+          if (backoffRes.changed) onDecodeFpsCapChange?.(backoffRes.cap);
+          const localCpuOnlyDrops = lossPct < 1 && (rtt === null || rtt < 220) && backoffRes.cap !== null;
           const canShow = Boolean(prefs && transfer && !transfer.hasActionToast?.());
           const check = weakNet.sample({
             rttMs: rtt,
             lossPct,
             pktsDelta,
-            framesDroppedDelta,
+            framesDroppedDelta: localCpuOnlyDrops ? 0 : framesDroppedDelta,
             canTrigger: canShow,
           });
           if (check.trigger) {
@@ -565,6 +590,7 @@ export function initOverlay({
         const sinceFreezeMs = hudFreezeBumpAt > 0 ? (performance.now() - hudFreezeBumpAt) : Infinity;
         const recentFreeze = sinceFreezeMs < 5000;
         const warmFreeze = sinceFreezeMs < 30000;
+        const activeDecodeCap = curSession.decodeFpsCap ?? null;
         const parts = [
           codec?.mimeType ? codec.mimeType.split('/')[1]?.toUpperCase() : null,
           fps !== null ? fps + ' fps' : null,
@@ -573,7 +599,9 @@ export function initOverlay({
           mbps !== null ? mbps.toFixed(1) + ' Mbps' : null,
           lossPct >= 0.1 ? t('hud.loss', { pct: lossPct.toFixed(1) }) : t('hud.loss', { pct: '0' }),
           freezeLabel,
-          dropped > 0 ? `${dropped} drop` : null,
+          dropped > 0 || Number.isFinite(activeDecodeCap)
+            ? formatDropSummary(dropped, lost, activeDecodeCap)
+            : null,
           decMs !== null && decMs >= 12 ? `dec ${Math.round(decMs)}ms` : null,
         ].filter(Boolean);
         $('statsHudText').textContent = parts.join(' · ') || t('hud.waiting');

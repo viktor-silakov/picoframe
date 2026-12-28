@@ -2,6 +2,7 @@ import { api } from './api.js';
 import { resolveOfferMaxSize } from './display-mode.js';
 import { t } from './i18n.js';
 import { canSwapCtrlCmd } from './input.js';
+import { formatDropSummary } from './rtc-stats.js';
 
 export function formatNetworkPath(path) {
   if (!path) return '';
@@ -581,12 +582,14 @@ export function renderStreamPanel({
     );
 
     // 2. Video
+    const decodeCap = getCurrent()?.decodeFpsCap ?? null;
     const codecText = (lastCodec || lastSender?.codec || '').toUpperCase();
     const fpsText = Number.isFinite(lastFps)
       ? `${Math.round(lastFps)} fps`
       : (lastSender?.fps ? `${lastSender.fps} fps` : '');
     videoCard.main.textContent = join(fpsText, codecText) || 'Waiting…';
-    videoCard.sub.textContent = lastRes || '—';
+    const decodeCapText = Number.isFinite(decodeCap) ? `CPU cap ${decodeCap} fps` : '';
+    videoCard.sub.textContent = join(lastRes, decodeCapText) || '—';
 
     // 3. Freezes
     const hasNativeFreeze = Number.isFinite(lastFreezeCount);
@@ -594,7 +597,7 @@ export function renderStreamPanel({
     const fSec = hasNativeFreeze ? activeFreezeSec : synthFreezeSec;
     const fDurText = fSec >= 10 ? `${fSec.toFixed(1)}s` : `${fSec.toFixed(2)}s`;
     freezesCard.main.textContent = `${fCount} · ${fDurText}`;
-    const dropText = Number.isFinite(lastDropped) ? `drop ${lastDropped}` : 'drop 0';
+    const dropText = formatDropSummary(lastDropped, lastPacketsLost, decodeCap);
     const avgFreezeText = fCount > 0 ? `avg ${Math.round((fSec / fCount) * 1000)} ms` : 'smooth';
     freezesCard.sub.textContent = join(dropText, avgFreezeText);
     const sinceFreezeMs = lastFreezeBumpAt > 0 ? (performance.now() - lastFreezeBumpAt) : Infinity;
