@@ -58,6 +58,9 @@ pub extern service MacSys {
     fn lock_screen() -> i32 = "tr_mac_lock_screen";
     fn wake_display() -> i32 = "tr_mac_wake_display";
     fn set_host_audio_muted(muted: i32) -> i32 = "tr_mac_set_host_audio_muted";
+    fn run_curtain_window(display_id: u32) -> i32 = "tr_mac_run_curtain_window";
+    fn curtain_set(display_id: u32, enabled: i32) -> i32 = "tr_mac_curtain_set";
+    fn curtain_is_active() -> i32 = "tr_mac_curtain_is_active";
 
     fn capture_start(
         display_id: u32,
@@ -372,6 +375,8 @@ pub service SystemActionSys default SystemActionSys.Live {
     fn lock_screen() -> i32;
     fn wake_display() -> i32;
     fn key_event(keycode: u16, down: bool, flags: u64);
+    fn curtain_set(display_id: u32, enabled: bool) -> i32;
+    fn curtain_is_active() -> bool;
 }
 
 pub layer SystemActionSys.Live: SystemActionSys needs { MacSys } {
@@ -385,6 +390,14 @@ pub layer SystemActionSys.Live: SystemActionSys needs { MacSys } {
 
     fn key_event(keycode: u16, down: bool, flags: u64) {
         MacSys.key_event(keycode, if down { 1 } else { 0 }, flags)
+    }
+
+    fn curtain_set(display_id: u32, enabled: bool) -> i32 {
+        MacSys.curtain_set(display_id, if enabled { 1 } else { 0 })
+    }
+
+    fn curtain_is_active() -> bool {
+        MacSys.curtain_is_active() != 0
     }
 }
 
@@ -404,6 +417,18 @@ pub fn wake_display() needs { SystemActionSys } fails { MacError } {
 
 pub fn system_key_event(keycode: u16, down: bool, flags: u64) needs { SystemActionSys } {
     SystemActionSys.key_event(keycode, down, flags)
+}
+
+pub fn curtain_set(display_id: u32, enabled: bool) -> i32 needs { SystemActionSys } {
+    SystemActionSys.curtain_set(display_id, enabled)
+}
+
+pub fn curtain_is_active() -> bool needs { SystemActionSys } {
+    SystemActionSys.curtain_is_active()
+}
+
+pub fn run_curtain_window(display_id: u32) -> i32 needs { MacSys } {
+    MacSys.run_curtain_window(display_id)
 }
 
 pub fn set_host_audio_muted(muted: bool) -> bool needs { MacSys } {

@@ -76,6 +76,8 @@ export function renderStreamPanel({
   onClipboardToggle,
   getViewOnly,
   setViewOnly,
+  getCurtain,
+  setCurtain,
   onBgPowerSaveChange,
   onTakeScreenshot,
   onToggleRecording,
@@ -278,6 +280,19 @@ export function renderStreamPanel({
       setViewOnly?.(checked);
     },
   );
+
+  if (host?.platform === 'macos') {
+    const curtainCheck = checkField(
+      toggleGrid,
+      'privacyCurtainToggle',
+      'Privacy curtain',
+      getCurtain?.(),
+      'Black out the remote Mac physical display (Ctrl+Opt+Esc on host to exit)',
+      () => {
+        setCurtain?.(curtainCheck.checked);
+      },
+    );
+  }
 
   checkField(
     toggleGrid,
@@ -646,9 +661,15 @@ export function renderStreamPanel({
   async function readSender(session) {
     if (samplingSender || !session?.id || session.pc.connectionState !== 'connected' || !isVisible(session)) return;
     samplingSender = true;
+    const hadSessionCurtain = Boolean(session.curtain);
     try {
       const record = await api('/api/sessions/' + encodeURIComponent(session.id) + '/stats');
       if (!isVisible(session)) return;
+      if (hadSessionCurtain && record?.hostCurtainActive === false && getCurtain?.()) {
+        session.curtain = false;
+        setCurtain?.(false, { syncHost: false });
+        showToast?.('Privacy curtain exited on host', 3000);
+      }
       const now = performance.now();
       if (previousSender && previousSenderAt > 0 && now > previousSenderAt) {
         const dt = (now - previousSenderAt) / 1000;

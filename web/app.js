@@ -161,6 +161,83 @@ function startViewer() {
     restoreStageFocus($('viewOnlyBadge'));
   });
 
+  // Intentionally per-session only: never persist across reloads so a fresh launch never blacks out a remote Mac.
+  let curtainEnabled = false;
+  let curtainRequestSeq = 0;
+  let curtainPollTimer = null;
+  let curtainPollInFlight = false;
+  const syncCurtainUi = () => {
+    const badge = $('curtainBadge');
+    if (badge) badge.hidden = !curtainEnabled;
+    const toggle = $('privacyCurtainToggle');
+    if (toggle) toggle.checked = curtainEnabled;
+  };
+  const stopCurtainPoll = () => {
+    if (curtainPollTimer !== null) {
+      clearInterval(curtainPollTimer);
+      curtainPollTimer = null;
+    }
+  };
+  const pollCurtainStatus = async () => {
+    if (curtainPollInFlight || !curtainEnabled) return;
+    const cur = getCurrent();
+    if (!cur?.id || cur.pc?.connectionState !== 'connected' || !cur.curtain) return;
+    curtainPollInFlight = true;
+    try {
+      const rec = await api('/api/sessions/' + encodeURIComponent(cur.id) + '/stats');
+      if (getCurrent() === cur && curtainEnabled && cur.curtain && rec?.hostCurtainActive === false) {
+        cur.curtain = false;
+        void setCurtain(false, { syncHost: false });
+        transfer?.showToast?.('Privacy curtain exited on host', 3000);
+      }
+    } catch {
+      // Ignore transient poll errors.
+    } finally {
+      curtainPollInFlight = false;
+    }
+  };
+  const startCurtainPoll = () => {
+    if (curtainPollTimer !== null) return;
+    curtainPollTimer = setInterval(() => {
+      void pollCurtainStatus();
+    }, 3000);
+  };
+  const getCurtain = () => curtainEnabled;
+  const setCurtain = async (enabled, { syncHost = true } = {}) => {
+    const prev = curtainEnabled;
+    const next = Boolean(enabled);
+    const reqSeq = ++curtainRequestSeq;
+    curtainEnabled = next;
+    syncCurtainUi();
+    if (!next) stopCurtainPoll();
+    const cur = getCurrent();
+    if (!syncHost || !cur?.id) return;
+    try {
+      await api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', { curtain: next });
+      if (reqSeq !== curtainRequestSeq || getCurrent() !== cur) return;
+      cur.curtain = next;
+      if (curtainEnabled && next) startCurtainPoll();
+      transfer?.showToast?.(
+        next ? 'Privacy curtain enabled (Ctrl+Opt+Esc on host to exit)' : 'Privacy curtain disabled',
+        next ? 4000 : 2200,
+      );
+    } catch (err) {
+      if (reqSeq === curtainRequestSeq && getCurrent() === cur) {
+        curtainEnabled = prev;
+        syncCurtainUi();
+        if (curtainEnabled && cur.curtain) startCurtainPoll();
+      }
+      transfer?.showToast?.(err?.detail || err?.message || 'Failed to update privacy curtain', 3000);
+    }
+  };
+  const curtainBadge = $('curtainBadge');
+  if (curtainBadge) {
+    curtainBadge.onclick = () => {
+      if (curtainEnabled) void setCurtain(false);
+      restoreStageFocus(curtainBadge);
+    };
+  }
+
   function timestampSuffix(d = new Date()) {
     const p = (n) => String(n).padStart(2, '0');
     return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
@@ -1232,6 +1309,7 @@ function startViewer() {
   async function load() {
     const generation = beginSelection();
     panels?.closePanel();
+    if (curtainEnabled) void setCurtain(false, { syncHost: false });
     session.stopSession();
     display = null;
     syncCursorBaked();
@@ -1521,7 +1599,10 @@ function startViewer() {
     getDisplay,
     getPrefs,
     refreshSound,
-    onAudioOutputSync: syncAudioOutput,
+    onAudioOutputSync: (opts) => {
+      if (opts?.teardown && curtainEnabled) void setCurtain(false, { syncHost: false });
+      syncAudioOutput(opts);
+    },
     scheduleHide,
     onFirstFrame: () => {
       if (!hasPlayedFirstFrame) {
@@ -1537,6 +1618,15 @@ function startViewer() {
       applyViewerFps();
       const cur = getCurrent();
       if (cur && cur.id && prefs) {
+        if (!cur._curtainConnBound) {
+          cur._curtainConnBound = true;
+          cur.pc?.addEventListener?.('connectionstatechange', () => {
+            const st = cur.pc?.connectionState;
+            if ((st === 'closed' || st === 'failed' || st === 'disconnected') && curtainEnabled) {
+              void setCurtain(false, { syncHost: false });
+            }
+          });
+        }
         if (cur.appliedBgFps === undefined) cur.appliedBgFps = cur.fps;
         if (prefs.lockOnDisconnect) {
           api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', {
@@ -1702,6 +1792,8 @@ function startViewer() {
     onClipboardToggle: (enabled) => transfer?.setClipboardEnabled?.(enabled),
     getViewOnly,
     setViewOnly,
+    getCurtain,
+    setCurtain,
     onBgPowerSaveChange: () => evaluateBgPowerSave(true),
     onTakeScreenshot: takeScreenshot,
     onToggleRecording: toggleRecording,
@@ -1735,6 +1827,7 @@ function startViewer() {
 
   window.addEventListener('popstate', load);
   window.addEventListener('pagehide', () => {
+    if (curtainEnabled) void setCurtain(false, { syncHost: false });
     stopRecording();
     disconnectAutoFitObserver();
     clearBgPowerSaveTimer();

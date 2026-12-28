@@ -15,11 +15,15 @@
 #import <VideoToolbox/VideoToolbox.h>
 #import <WebKit/WebKit.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
 #include <math.h>
 #include <os/lock.h>
+#include <poll.h>
 #include <signal.h>
+#include <spawn.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -28,6 +32,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -1244,6 +1249,7 @@ typedef struct {
     BOOL _forceKeyframe;
     BOOL _dropUntilKeyframe;
     BOOL _stopped;
+    uint32_t _display_id;
     uint64_t _kfReqGen;
     CVImageBufferRef _lastPixelBuf;
     CMTime _lastInputPts;
@@ -1259,6 +1265,7 @@ typedef struct {
 - (void)requestKeyframe;
 - (void)setBitrateKbps:(uint32_t)kbps;
 - (void)setShowCursor:(BOOL)showCursor;
+- (BOOL)updateExcludedWindowId:(uint32_t)windowId;
 - (void)stopSession;
 @end
 
@@ -1933,6 +1940,86 @@ static void tr_vt_output_cb(
     [stream updateConfiguration:cfg completionHandler:^(NSError *e) { (void)e; }];
 }
 
+- (BOOL)updateExcludedWindowId:(uint32_t)windowId {
+    os_unfair_lock_lock(&_lock);
+    if (_stopped || !_stream) {
+        os_unfair_lock_unlock(&_lock);
+        return NO;
+    }
+    SCStream *stream = _stream;
+    uint32_t did = _display_id;
+    os_unfair_lock_unlock(&_lock);
+
+    SCDisplay *target = nil;
+    SCWindow *excluded = nil;
+    int maxAttempts = (windowId != 0) ? 6 : 1;
+    for (int attempt = 0; attempt < maxAttempts; attempt++) {
+        if (attempt > 0) {
+            usleep(50000);
+        }
+        __block SCShareableContent *content = nil;
+        __block NSError *scErr = nil;
+        dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                                  onScreenWindowsOnly:YES
+                                                    completionHandler:^(SCShareableContent *c, NSError *e) {
+            content = c;
+            scErr = e;
+            dispatch_semaphore_signal(sem);
+        }];
+        if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0 ||
+            scErr != nil || !content) {
+            continue;
+        }
+        SCDisplay *foundDisp = nil;
+        for (SCDisplay *d in content.displays) {
+            if ((uint32_t)d.displayID == did) {
+                foundDisp = d;
+                break;
+            }
+        }
+        if (!foundDisp) {
+            continue;
+        }
+        if (windowId == 0) {
+            target = foundDisp;
+            break;
+        }
+        for (SCWindow *w in content.windows) {
+            if ((uint32_t)w.windowID == windowId) {
+                target = foundDisp;
+                excluded = w;
+                break;
+            }
+        }
+        if (target && excluded) {
+            break;
+        }
+    }
+
+    if (!target) {
+        return NO;
+    }
+    if (windowId != 0 && !excluded) {
+        return NO;
+    }
+
+    SCContentFilter *filter = [[SCContentFilter alloc]
+        initWithDisplay:target
+        excludingWindows:(excluded ? @[excluded] : @[])];
+    __block NSError *updErr = nil;
+    dispatch_semaphore_t updSem = dispatch_semaphore_create(0);
+    [stream updateContentFilter:filter completionHandler:^(NSError *e) {
+        updErr = e;
+        dispatch_semaphore_signal(updSem);
+    }];
+    if (dispatch_semaphore_wait(updSem, dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC)) != 0 ||
+        updErr != nil) {
+        return NO;
+    }
+    return YES;
+}
+
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
     (void)stream;
     if (@available(macOS 13.0, *)) {
@@ -2067,6 +2154,12 @@ static struct {
 } g_sessions[TR_MAX_SESSIONS];
 static int64_t g_next_handle = 1;
 
+static os_unfair_lock g_curtain_lock = OS_UNFAIR_LOCK_INIT;
+static pid_t g_curtain_pid = 0;
+static int g_curtain_stdin_fd = -1;
+static uint32_t g_curtain_wid = 0;
+static uint32_t g_curtain_display_id = 0;
+
 static TrCaptureSession *tr_lookup_session(int64_t handle) {
     if (handle <= 0) return nil;
     os_unfair_lock_lock(&g_reg_lock);
@@ -2124,6 +2217,7 @@ int64_t tr_mac_capture_start_ex(
 
         BOOL wantAudio = (capture_audio != 0);
         TrCaptureSession *sess = [[TrCaptureSession alloc] initWithHevc:(hevc != 0) captureAudio:wantAudio];
+        sess->_display_id = (uint32_t)target.displayID;
         if (wantAudio && ![sess setupOpusEncoder]) {
             [sess stopSession];
             return 0;
@@ -2168,7 +2262,21 @@ int64_t tr_mac_capture_start_ex(
         VTCompressionSessionPrepareToEncodeFrames(vt);
         sess->_vt = vt;
 
-        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:@[]];
+        os_unfair_lock_lock(&g_curtain_lock);
+        uint32_t curtainWid = g_curtain_wid;
+        uint32_t curtainDid = g_curtain_display_id;
+        os_unfair_lock_unlock(&g_curtain_lock);
+
+        NSArray<SCWindow *> *excludedWindows = @[];
+        if (curtainWid != 0 && curtainDid == (uint32_t)target.displayID) {
+            for (SCWindow *w in content.windows) {
+                if ((uint32_t)w.windowID == curtainWid) {
+                    excludedWindows = @[w];
+                    break;
+                }
+            }
+        }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:target excludingWindows:excludedWindows];
         SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
         cfg.width = w;
         cfg.height = h;
@@ -4193,4 +4301,418 @@ int32_t tr_mac_open_viewer(
     size_t title_len
 ) {
     return tr_mac_open_viewer_ex(url_utf8, url_len, title_utf8, title_len, 0);
+}
+
+// ── Privacy Curtain ─────────────────────────────────────────────────────────
+
+static NSScreen *tr_curtain_find_screen(uint32_t display_id) {
+    if (display_id != 0) {
+        for (NSScreen *screen in [NSScreen screens]) {
+            NSNumber *num = (NSNumber *)screen.deviceDescription[@"NSScreenNumber"];
+            if (num && [num unsignedIntValue] == display_id) {
+                return screen;
+            }
+        }
+    }
+    NSScreen *mainScreen = [NSScreen mainScreen];
+    if (mainScreen) return mainScreen;
+    return [[NSScreen screens] firstObject];
+}
+
+static NSArray<TrCaptureSession *> *tr_curtain_collect_sessions(uint32_t filterDisplayId) {
+    NSMutableArray<TrCaptureSession *> *list = [NSMutableArray array];
+    os_unfair_lock_lock(&g_reg_lock);
+    for (int i = 0; i < TR_MAX_SESSIONS; i++) {
+        if (g_sessions[i].handle != 0 && g_sessions[i].session != nil) {
+            TrCaptureSession *s = g_sessions[i].session;
+            if (filterDisplayId == 0 || s->_display_id == filterDisplayId) {
+                [list addObject:s];
+            }
+        }
+    }
+    os_unfair_lock_unlock(&g_reg_lock);
+    return list;
+}
+
+int32_t tr_mac_run_curtain_window(uint32_t display_id) {
+    @autoreleasepool {
+        NSApplication *app = [NSApplication sharedApplication];
+        [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
+
+        NSScreen *targetScreen = tr_curtain_find_screen(display_id);
+        if (!targetScreen) {
+            return -1;
+        }
+
+        NSWindow *win = [[NSWindow alloc] initWithContentRect:targetScreen.frame
+                                                    styleMask:NSWindowStyleMaskBorderless
+                                                      backing:NSBackingStoreBuffered
+                                                        defer:NO];
+        win.level = NSScreenSaverWindowLevel;
+        win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces
+                               | NSWindowCollectionBehaviorFullScreenAuxiliary
+                               | NSWindowCollectionBehaviorStationary
+                               | NSWindowCollectionBehaviorIgnoresCycle;
+        win.backgroundColor = [NSColor blackColor];
+        win.opaque = YES;
+        win.ignoresMouseEvents = YES;
+        win.sharingType = NSWindowSharingNone;
+        win.hasShadow = NO;
+        win.releasedWhenClosed = NO;
+
+        NSTextField *label = [NSTextField labelWithString:@"PicoFrame \u00B7 Privacy Curtain Active\nPress Ctrl+Opt+Esc to exit"];
+        label.editable = NO;
+        label.selectable = NO;
+        label.bezeled = NO;
+        label.drawsBackground = NO;
+        label.alignment = NSTextAlignmentCenter;
+        label.textColor = [NSColor colorWithWhite:0.28 alpha:1.0];
+        label.font = [NSFont systemFontOfSize:14.0];
+        [label sizeToFit];
+
+        NSRect bounds = win.contentView.bounds;
+        CGFloat lw = label.frame.size.width + 24.0;
+        CGFloat lh = label.frame.size.height + 8.0;
+        label.frame = NSMakeRect(
+            floor((bounds.size.width - lw) * 0.5),
+            floor((bounds.size.height - lh) * 0.5),
+            lw,
+            lh
+        );
+        label.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin | NSViewMaxYMargin;
+        [win.contentView addSubview:label];
+
+        [app finishLaunching];
+        [win setFrame:targetScreen.frame display:YES];
+        [win orderFrontRegardless];
+
+        uint32_t wid = win.windowNumber > 0 ? (uint32_t)win.windowNumber : 0u;
+        printf("CURTAIN_WID=%u\n", wid);
+        fflush(stdout);
+
+        dispatch_source_t stdinSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_READ,
+            (uintptr_t)STDIN_FILENO,
+            0,
+            dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)
+        );
+        if (stdinSource) {
+            dispatch_source_set_event_handler(stdinSource, ^{
+                uint8_t buf[64];
+                ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+                if (n < 0 && (errno == EINTR || errno == EAGAIN)) {
+                    return;
+                }
+                if (n <= 0) {
+                    dispatch_source_cancel(stdinSource);
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [NSApp terminate:nil];
+                    });
+                }
+            });
+            dispatch_resume(stdinSource);
+        }
+
+        signal(SIGTERM, SIG_IGN);
+        signal(SIGINT, SIG_IGN);
+
+        dispatch_source_t sigtermSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGTERM, 0, dispatch_get_main_queue());
+        if (sigtermSource) {
+            dispatch_source_set_event_handler(sigtermSource, ^{
+                [NSApp terminate:nil];
+            });
+            dispatch_resume(sigtermSource);
+        }
+
+        dispatch_source_t sigintSource = dispatch_source_create(
+            DISPATCH_SOURCE_TYPE_SIGNAL, (uintptr_t)SIGINT, 0, dispatch_get_main_queue());
+        if (sigintSource) {
+            dispatch_source_set_event_handler(sigintSource, ^{
+                [NSApp terminate:nil];
+            });
+            dispatch_resume(sigintSource);
+        }
+
+        NSEventModifierFlags reqMods = NSEventModifierFlagControl | NSEventModifierFlagOption;
+        id globalMon = [NSEvent addGlobalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^(NSEvent *ev) {
+            if (ev.keyCode == 53 && (ev.modifierFlags & reqMods) == reqMods) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSApp terminate:nil];
+                });
+            }
+        }];
+        id localMon = [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskKeyDown handler:^NSEvent *(NSEvent *ev) {
+            if (ev.keyCode == 53 && (ev.modifierFlags & reqMods) == reqMods) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSApp terminate:nil];
+                });
+                return nil;
+            }
+            return ev;
+        }];
+
+        __weak NSWindow *weakWin = win;
+        id screenObs = [[NSNotificationCenter defaultCenter]
+            addObserverForName:NSApplicationDidChangeScreenParametersNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification *note) {
+                        (void)note;
+                        NSWindow *strongWin = weakWin;
+                        if (!strongWin) return;
+                        NSScreen *scr = tr_curtain_find_screen(display_id);
+                        if (scr) {
+                            [strongWin setFrame:scr.frame display:YES];
+                        }
+                    }];
+
+        [app run];
+
+        if (screenObs) {
+            [[NSNotificationCenter defaultCenter] removeObserver:screenObs];
+        }
+        if (globalMon) {
+            [NSEvent removeMonitor:globalMon];
+        }
+        if (localMon) {
+            [NSEvent removeMonitor:localMon];
+        }
+        if (stdinSource) {
+            dispatch_source_cancel(stdinSource);
+        }
+        if (sigtermSource) {
+            dispatch_source_cancel(sigtermSource);
+        }
+        if (sigintSource) {
+            dispatch_source_cancel(sigintSource);
+        }
+        signal(SIGTERM, SIG_DFL);
+        signal(SIGINT, SIG_DFL);
+        return 0;
+    }
+}
+
+int32_t tr_mac_curtain_is_active(void) {
+    os_unfair_lock_lock(&g_curtain_lock);
+    pid_t pid = g_curtain_pid;
+    if (pid <= 0) {
+        os_unfair_lock_unlock(&g_curtain_lock);
+        return 0;
+    }
+
+    int st = 0;
+    pid_t r = 0;
+    do {
+        r = waitpid(pid, &st, WNOHANG);
+    } while (r < 0 && errno == EINTR);
+
+    if (r == 0) {
+        os_unfair_lock_unlock(&g_curtain_lock);
+        return 1;
+    }
+
+    int fd = g_curtain_stdin_fd;
+    g_curtain_pid = 0;
+    g_curtain_stdin_fd = -1;
+    g_curtain_wid = 0;
+    g_curtain_display_id = 0;
+    os_unfair_lock_unlock(&g_curtain_lock);
+
+    if (fd >= 0) {
+        close(fd);
+    }
+    for (TrCaptureSession *s in tr_curtain_collect_sessions(0)) {
+        [s updateExcludedWindowId:0];
+    }
+    return 0;
+}
+
+int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
+    if (enabled == 0) {
+        os_unfair_lock_lock(&g_curtain_lock);
+        pid_t pid = g_curtain_pid;
+        int fd = g_curtain_stdin_fd;
+        g_curtain_pid = 0;
+        g_curtain_stdin_fd = -1;
+        g_curtain_wid = 0;
+        g_curtain_display_id = 0;
+        os_unfair_lock_unlock(&g_curtain_lock);
+
+        if (fd >= 0) {
+            close(fd);
+        }
+        if (pid > 0) {
+            kill(pid, SIGTERM);
+            BOOL reaped = NO;
+            for (int i = 0; i < 30; i++) {
+                int st = 0;
+                pid_t r = waitpid(pid, &st, WNOHANG);
+                if (r == pid || (r < 0 && errno == ECHILD)) {
+                    reaped = YES;
+                    break;
+                }
+                usleep(10000);
+            }
+            if (!reaped) {
+                kill(pid, SIGKILL);
+                int st = 0;
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            }
+        }
+        for (TrCaptureSession *s in tr_curtain_collect_sessions(0)) {
+            [s updateExcludedWindowId:0];
+        }
+        return 0;
+    }
+
+    uint32_t effDisplay = display_id != 0 ? display_id : (uint32_t)CGMainDisplayID();
+    (void)tr_mac_curtain_is_active();
+
+    os_unfair_lock_lock(&g_curtain_lock);
+    BOOL alreadyActive = (g_curtain_pid > 0 && g_curtain_wid != 0);
+    BOOL sameDisplay = (alreadyActive && g_curtain_display_id == effDisplay);
+    os_unfair_lock_unlock(&g_curtain_lock);
+
+    if (sameDisplay) {
+        return 0;
+    }
+    if (alreadyActive) {
+        tr_mac_curtain_set(0, 0);
+    }
+
+    char rawPath[PATH_MAX];
+    uint32_t pathSz = (uint32_t)sizeof(rawPath);
+    if (_NSGetExecutablePath(rawPath, &pathSz) != 0) {
+        return -1;
+    }
+    char resolvedPath[PATH_MAX];
+    if (!realpath(rawPath, resolvedPath)) {
+        return -1;
+    }
+
+    int inPipe[2] = { -1, -1 };
+    int outPipe[2] = { -1, -1 };
+    if (pipe(inPipe) != 0) {
+        return -1;
+    }
+    if (pipe(outPipe) != 0) {
+        close(inPipe[0]);
+        close(inPipe[1]);
+        return -1;
+    }
+    fcntl(inPipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(outPipe[0], F_SETFD, FD_CLOEXEC);
+
+    posix_spawn_file_actions_t fa;
+    if (posix_spawn_file_actions_init(&fa) != 0) {
+        close(inPipe[0]);
+        close(inPipe[1]);
+        close(outPipe[0]);
+        close(outPipe[1]);
+        return -1;
+    }
+    posix_spawn_file_actions_adddup2(&fa, inPipe[0], STDIN_FILENO);
+    posix_spawn_file_actions_adddup2(&fa, outPipe[1], STDOUT_FILENO);
+    if (inPipe[0] != STDIN_FILENO) posix_spawn_file_actions_addclose(&fa, inPipe[0]);
+    if (inPipe[1] != STDIN_FILENO) posix_spawn_file_actions_addclose(&fa, inPipe[1]);
+    if (outPipe[0] != STDOUT_FILENO) posix_spawn_file_actions_addclose(&fa, outPipe[0]);
+    if (outPipe[1] != STDOUT_FILENO) posix_spawn_file_actions_addclose(&fa, outPipe[1]);
+
+    char dispStr[32];
+    snprintf(dispStr, sizeof(dispStr), "%u", effDisplay);
+    char *const argv[] = {
+        resolvedPath,
+        (char *)"curtain",
+        (char *)"--display",
+        dispStr,
+        NULL
+    };
+    extern char **environ;
+    pid_t pid = 0;
+    int spRc = posix_spawn(&pid, resolvedPath, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+    close(inPipe[0]);
+    close(outPipe[1]);
+
+    if (spRc != 0 || pid <= 0) {
+        close(inPipe[1]);
+        close(outPipe[0]);
+        return -1;
+    }
+
+    char lineBuf[128];
+    size_t lineLen = 0;
+    uint32_t wid = 0;
+    struct timespec startTs;
+    clock_gettime(CLOCK_MONOTONIC, &startTs);
+    for (;;) {
+        struct timespec nowTs;
+        clock_gettime(CLOCK_MONOTONIC, &nowTs);
+        int64_t elapsedMs = ((int64_t)(nowTs.tv_sec - startTs.tv_sec) * 1000LL)
+                          + ((int64_t)(nowTs.tv_nsec - startTs.tv_nsec) / 1000000LL);
+        int remainMs = (int)(3000LL - elapsedMs);
+        if (remainMs <= 0) break;
+
+        struct pollfd pfd;
+        pfd.fd = outPipe[0];
+        pfd.events = POLLIN;
+        pfd.revents = 0;
+        int prc = poll(&pfd, 1, remainMs);
+        if (prc < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (prc == 0) break;
+        if (pfd.revents & (POLLIN | POLLHUP)) {
+            ssize_t rn = read(outPipe[0], lineBuf + lineLen, sizeof(lineBuf) - 1 - lineLen);
+            if (rn < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (rn == 0) break;
+            lineLen += (size_t)rn;
+            lineBuf[lineLen] = '\0';
+            char *nl = strchr(lineBuf, '\n');
+            if (nl) {
+                *nl = '\0';
+                char *tag = strstr(lineBuf, "CURTAIN_WID=");
+                if (tag) {
+                    unsigned long parsed = strtoul(tag + strlen("CURTAIN_WID="), NULL, 10);
+                    if (parsed > 0 && parsed <= UINT32_MAX) {
+                        wid = (uint32_t)parsed;
+                    }
+                }
+                break;
+            }
+            if (lineLen >= sizeof(lineBuf) - 1) break;
+        } else if (pfd.revents & (POLLERR | POLLNVAL)) {
+            break;
+        }
+    }
+    close(outPipe[0]);
+
+    if (wid == 0) {
+        close(inPipe[1]);
+        kill(pid, SIGKILL);
+        int st = 0;
+        while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        return -1;
+    }
+
+    os_unfair_lock_lock(&g_curtain_lock);
+    g_curtain_pid = pid;
+    g_curtain_stdin_fd = inPipe[1];
+    g_curtain_wid = wid;
+    g_curtain_display_id = effDisplay;
+    os_unfair_lock_unlock(&g_curtain_lock);
+
+    NSArray<TrCaptureSession *> *sessions = tr_curtain_collect_sessions(effDisplay);
+    for (TrCaptureSession *s in sessions) {
+        if (![s updateExcludedWindowId:wid]) {
+            tr_mac_curtain_set(0, 0);
+            return -1;
+        }
+    }
+    return 0;
 }

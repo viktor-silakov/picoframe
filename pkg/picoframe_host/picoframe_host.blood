@@ -41,6 +41,7 @@ pub struct CliArgs {
     pub idle_exit_secs: u64,
     pub tcp_media_enabled: bool,
     pub tcp_media_port: u16,
+    pub curtain_display_id: u32,
 }
 
 pub struct DownloadEntry {
@@ -67,6 +68,7 @@ pub linear struct ActiveSession {
     pub mute_host_audio: bool,
     pub clipboard_sync: bool,
     pub lock_on_disconnect: bool,
+    pub curtain_enabled: bool,
     pub auto_virtual_display_id: u32,
     pub hevc: bool,
     pub show_cursor: bool,
@@ -110,6 +112,8 @@ pub linear struct HostState {
     pub idle_exit_secs: u64,
     pub power_asserted: bool,
     pub host_audio_muted: bool,
+    pub host_curtain_active: bool,
+    pub host_curtain_display_id: u32,
     pub download_tokens: Map<str, DownloadEntry>,
     pub download_token_order: std.VecDeque<str>,
     pub virtual_displays: Vec<u32>,
@@ -142,6 +146,7 @@ priv fn default_cli_args() -> CliArgs {
         idle_exit_secs: 0u64,
         tcp_media_enabled: false,
         tcp_media_port: 0u16,
+        curtain_display_id: 0u32,
     }
 }
 
@@ -211,6 +216,38 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
         }
         if n > 2u64 {
             out.broadcast_ip = args[2].clone()
+        }
+        return out
+    }
+    if first == "curtain" {
+        out.cmd = "curtain"
+        let ci: u64 = 1u64
+        while ci < n {
+            let carg: str = args[ci]
+            if carg == "--display" && ci + 1u64 < n {
+                match parse_u64_str(args[ci + 1u64]) {
+                    .Some(v) => {
+                        if v <= 4294967295u64 {
+                            out.curtain_display_id = v.to_u32()
+                        }
+                    }
+                    .None => {}
+                }
+                ci = ci + 2u64
+                continue
+            } else if carg.starts_with("--display=") {
+                match parse_u64_str(str_slice_range(carg, 10u64, carg.len())) {
+                    .Some(v) => {
+                        if v <= 4294967295u64 {
+                            out.curtain_display_id = v.to_u32()
+                        }
+                    }
+                    .None => {}
+                }
+                ci = ci + 1u64
+                continue
+            }
+            ci = ci + 1u64
         }
         return out
     }
@@ -444,6 +481,8 @@ pub fn host_state_new(
         idle_exit_secs: 0u64,
         power_asserted: false,
         host_audio_muted: false,
+        host_curtain_active: false,
+        host_curtain_display_id: 0u32,
         download_tokens: Map.new<str, DownloadEntry>(),
         download_token_order: std.VecDeque.new<str>(),
         virtual_displays: Vec.new<u32>(),
@@ -464,12 +503,15 @@ pub fn close_active_session(move sess: ActiveSession) needs { tr_macos.MacSys, s
     rtc_session_close(move rtc)
 }
 
-pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
-    let HostState { sessions, power_asserted, host_audio_muted, tcp_media_listener, .. } = move state
+pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
+    let HostState { sessions, power_asserted, host_audio_muted, host_curtain_active, tcp_media_listener, .. } = move state
     Vec.drain_with(move sessions) { move s => close_active_session(move s) }
     match move tcp_media_listener {
         .Some(lfd) => std.sys.Net.close_quiet(move lfd),
         .None => {}
+    }
+    if host_curtain_active {
+        let _ = tr_macos.curtain_set(0u32, false)
     }
     if host_audio_muted {
         let _ = tr_macos.set_host_audio_muted(false)
@@ -479,9 +521,14 @@ pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, std.sys.
     }
 }
 
-priv fn clear_all_sessions(mut state: HostState) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
+priv fn clear_all_sessions(mut state: HostState) needs { tr_macos.MacSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
     let old: Vec<ActiveSession> = std.mem.replace(mut state.sessions, Vec.new_linear<ActiveSession>())
     Vec.drain_with(move old) { move s => close_active_session(move s) }
+    if state.host_curtain_active {
+        let _ = tr_macos.curtain_set(0u32, false)
+        state.host_curtain_active = false
+        state.host_curtain_display_id = 0u32
+    }
     if state.host_audio_muted {
         let _ = tr_macos.set_host_audio_muted(false)
         state.host_audio_muted = false
@@ -506,6 +553,58 @@ priv fn sync_host_audio_mute(mut state: HostState) needs { tr_macos.MacSys } {
         let _ = tr_macos.set_host_audio_muted(want_mute)
         state.host_audio_muted = want_mute
     }
+}
+
+priv fn clear_sessions_curtain_flag(mut state: HostState) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
+    let tmp: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
+    while state.sessions.len_linear() > 0u64 {
+        match (try Vec.pop_linear(mut state.sessions)) {
+            .Ok(sess) => {
+                sess.curtain_enabled = false
+                tmp.push_linear(move sess)
+            }
+            .Err(_) => break,
+        }
+    }
+    while tmp.len_linear() > 0u64 {
+        match (try Vec.pop_linear(mut tmp)) {
+            .Ok(sess) => state.sessions.push_linear(move sess),
+            .Err(_) => break,
+        }
+    }
+    Vec.drain_with(move tmp) { move s => close_active_session(move s) }
+}
+
+priv fn sync_host_curtain(mut state: HostState) -> bool needs { tr_macos.MacSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
+    let want_curtain: bool = false
+    let want_did: u32 = 0u32
+    let i: u64 = 0u64
+    while i < state.sessions.len_linear() {
+        if state.sessions[i].curtain_enabled {
+            want_curtain = true
+            want_did = state.sessions[i].display_id
+            break
+        }
+        i = i + 1u64
+    }
+    if want_curtain {
+        if !state.host_curtain_active || state.host_curtain_display_id != want_did || !tr_macos.curtain_is_active() {
+            let rc: i32 = tr_macos.curtain_set(want_did, true)
+            if rc != 0 {
+                clear_sessions_curtain_flag(mut state)
+                state.host_curtain_active = false
+                state.host_curtain_display_id = 0u32
+                return false
+            }
+            state.host_curtain_active = true
+            state.host_curtain_display_id = want_did
+        }
+    } else if state.host_curtain_active {
+        let _ = tr_macos.curtain_set(0u32, false)
+        state.host_curtain_active = false
+        state.host_curtain_display_id = 0u32
+    }
+    true
 }
 
 priv fn find_session_index(sessions: Vec<ActiveSession>, id: str) -> Option<u64> {
@@ -1501,6 +1600,7 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
 
     if reaped_any {
         sync_host_audio_mute(mut state)
+        let _ = sync_host_curtain(mut state)
         let vi: u64 = 0u64
         while vi < reaped_vdisp_ids.len() {
             cleanup_closed_session_actions(mut state, reaped_vdisp_ids[vi], false)
@@ -1882,7 +1982,7 @@ priv fn find_oldest_unestablished_session_index(sessions: Vec<ActiveSession>) ->
 priv fn handle_offer_post(
     mut state: HostState,
     body: [u8],
-) -> tr_http_server.HttpResponseData needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Net, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     let parsed: tr_json.JsonValue = match parse_json_body(body) {
         .Ok(v) => v,
         .Err(resp) => return resp,
@@ -1911,6 +2011,7 @@ priv fn handle_offer_post(
     let mute_host_audio: bool = json_get_bool(parsed, "muteHostAudio") ?? false
     let clipboard_sync: bool = json_get_bool(parsed, "clipboardSync") ?? true
     let lock_on_disconnect: bool = json_get_bool(parsed, "lockOnDisconnect") ?? false
+    let want_curtain: bool = json_get_bool(parsed, "curtain") ?? false
     let max_mbps: i64 = json_get_i64(parsed, "maxBitrateMbps") ?? 0i64
     let bitrate_kbps: u32 = if max_mbps > 0i64 {
         let clamped_mbps: i64 = if max_mbps > 200i64 { 200i64 } else { max_mbps }
@@ -1926,6 +2027,7 @@ priv fn handle_offer_post(
                     .Ok(evicted) => {
                         close_active_session(move evicted)
                         sync_host_audio_mute(mut state)
+                        let _ = sync_host_curtain(mut state)
                     }
                     .Err(_) => {}
                 }
@@ -2042,6 +2144,7 @@ priv fn handle_offer_post(
         mute_host_audio: mute_host_audio,
         clipboard_sync: clipboard_sync,
         lock_on_disconnect: lock_on_disconnect,
+        curtain_enabled: want_curtain,
         auto_virtual_display_id: 0u32,
         hevc: want_hevc,
         show_cursor: show_cursor,
@@ -2058,6 +2161,15 @@ priv fn handle_offer_post(
     }
     state.sessions.push_linear(move active)
     sync_host_audio_mute(mut state)
+    let curtain_ok: bool = sync_host_curtain(mut state)
+    if want_curtain && !curtain_ok {
+        match (try Vec.pop_linear(mut state.sessions)) {
+            .Ok(failed_sess) => close_active_session(move failed_sess),
+            .Err(_) => {}
+        }
+        sync_host_audio_mute(mut state)
+        return json_error(500i64, "Failed to enable privacy curtain.", "CURTAIN_FAILED", false)
+    }
     let _ = try tr_macos.power_prevent_sleep(true)
     tr_macos.power_wake_display()
     state.power_asserted = true
@@ -2116,6 +2228,7 @@ priv fn handle_session_request(
             .Err(_) => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
         }
         sync_host_audio_mute(mut state)
+        let _ = sync_host_curtain(mut state)
         if state.sessions.len_linear() == 0u64 && state.power_asserted {
             let _ = try tr_macos.power_prevent_sleep(false)
             state.power_asserted = false
@@ -2134,6 +2247,12 @@ priv fn handle_session_request(
             .Some(i) => i,
             .None => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
         }
+        let curtain_alive: bool = tr_macos.curtain_is_active()
+        if state.host_curtain_active && !curtain_alive {
+            state.host_curtain_active = false
+            state.host_curtain_display_id = 0u32
+            clear_sessions_curtain_flag(mut state)
+        }
         let st: RtcSessionStats = rtc_session_stats(state.sessions[idx].rtc)
         let audio_en: bool = state.sessions[idx].audio_enabled
         let sess_mute_host: bool = state.sessions[idx].mute_host_audio
@@ -2145,7 +2264,9 @@ priv fn handle_session_request(
         let sess_show_cursor: bool = state.sessions[idx].show_cursor
         let sess_clip_sync: bool = state.sessions[idx].clipboard_sync
         let sess_lock_on_disc: bool = state.sessions[idx].lock_on_disconnect
-        let jb = tr_json.JsonBuilder.with_capacity(384u64)
+        let sess_curtain: bool = state.sessions[idx].curtain_enabled
+        let host_curtain: bool = state.host_curtain_active
+        let jb = tr_json.JsonBuilder.with_capacity(448u64)
         jb.obj_begin()
         jb.kv_uint("packetsSent", st.packets_sent)
         jb.kv_uint("bytesSent", st.bytes_sent)
@@ -2165,6 +2286,8 @@ priv fn handle_session_request(
         jb.kv_bool("showCursor", sess_show_cursor)
         jb.kv_bool("clipboardSync", sess_clip_sync)
         jb.kv_bool("lockOnDisconnect", sess_lock_on_disc)
+        jb.kv_bool("curtain", sess_curtain)
+        jb.kv_bool("hostCurtainActive", host_curtain)
         jb.obj_end()
         return json_response(200i64, take_json_or_empty(move jb), "")
     }
@@ -2289,6 +2412,13 @@ priv fn handle_session_request(
         if json_has_key(parsed, "lockOnDisconnect") {
             sess.lock_on_disconnect = json_get_bool(parsed, "lockOnDisconnect") ?? sess.lock_on_disconnect
         }
+        let curtain_opt: Option<bool> = json_get_bool(parsed, "curtain")
+        match curtain_opt {
+            .Some(want_curtain) => {
+                sess.curtain_enabled = want_curtain
+            }
+            .None => {}
+        }
         match json_get_i64(parsed, "autoVirtualDisplayId") {
             .Some(vid_i64) => {
                 if vid_i64 >= 0i64 && vid_i64 <= 4294967295i64 {
@@ -2323,13 +2453,25 @@ priv fn handle_session_request(
             .None => {}
         }
         let resp_audio: bool = sess.audio_enabled
+        let resp_curtain: bool = sess.curtain_enabled
         state.sessions.push_linear(move sess)
         if (audio_opt is .Some(_)) || mute_host_touched {
             sync_host_audio_mute(mut state)
         }
+        let want_curtain_on: bool = match curtain_opt {
+            .Some(v) => v,
+            .None => false,
+        }
+        if curtain_opt is .Some(_) {
+            let curtain_ok: bool = sync_host_curtain(mut state)
+            if want_curtain_on && !curtain_ok {
+                return json_error(500i64, "Failed to enable privacy curtain.", "CURTAIN_FAILED", false)
+            }
+        }
         let jb = tr_json.JsonBuilder.with_capacity(96u64)
         jb.obj_begin()
         jb.kv_bool("audio", resp_audio)
+        jb.kv_bool("curtain", resp_curtain)
         if keyframe_req {
             jb.kv_bool("keyframeRequested", true)
         }
@@ -2380,6 +2522,7 @@ priv fn handle_session_request(
             restart_session_capture(mut sess)
         }
         state.sessions.push_linear(move sess)
+        let _ = sync_host_curtain(mut state)
         return json_response(200i64, "{}", "")
     }
 
@@ -3727,6 +3870,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     msg.push("  picoframe qr <text>\n")
     msg.push("  picoframe wake <mac> [broadcast_ip]\n")
     msg.push("  picoframe view <url> [--title TITLE]\n")
+    msg.push("  picoframe curtain [--display ID]\n")
     msg.push("  picoframe install-service | uninstall-service\n")
     msg.push("  picoframe [start] [--bind IP] [--port PORT] [--direct] [--direct-port PORT]\n")
     msg.push("                    [--tailscale] [--web-dir DIR] [--token TOK] [--max-requests N]\n")
@@ -3822,6 +3966,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             if !tr_macos.open_viewer_ex(cli.view_url, title, cli.view_headless) {
                 std.sys.Stdio.eprintln("view: failed to open viewer for ${cli.view_url}")
             }
+            return ()
+        }
+        if cli.cmd == "curtain" {
+            let _ = tr_macos.run_curtain_window(cli.curtain_display_id)
             return ()
         }
 

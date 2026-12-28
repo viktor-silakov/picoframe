@@ -7,6 +7,11 @@ priv service MockSystemActionCtrl {
     fn key_count() -> i32;
     fn last_key_down() -> u16;
     fn last_flags_down() -> u64;
+    fn curtain_set_count() -> i32;
+    fn curtain_active() -> bool;
+    fn curtain_display_id() -> u32;
+    fn set_curtain_fail(fail: bool);
+    fn simulate_curtain_exit();
 }
 
 priv layer SystemActionMock: tr_macos.SystemActionSys, MockSystemActionCtrl {
@@ -15,6 +20,10 @@ priv layer SystemActionMock: tr_macos.SystemActionSys, MockSystemActionCtrl {
     let keys: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
     let last_key: std.cell.Cell<u16> = std.cell.Cell.new(0u16)
     let last_flags: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    let curtain_calls: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
+    let curtain_on: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    let curtain_did: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    let curtain_should_fail: std.cell.Cell<bool> = std.cell.Cell.new(false)
 
     fn lock_screen() -> i32 {
         std.cell.Cell.set(locks, std.cell.Cell.get(locks) + 1)
@@ -34,11 +43,39 @@ priv layer SystemActionMock: tr_macos.SystemActionSys, MockSystemActionCtrl {
         }
     }
 
+    fn curtain_set(display_id: u32, enabled: bool) -> i32 {
+        std.cell.Cell.set(curtain_calls, std.cell.Cell.get(curtain_calls) + 1)
+        if enabled {
+            if std.cell.Cell.get(curtain_should_fail) {
+                return -1
+            }
+            std.cell.Cell.set(curtain_on, true)
+            std.cell.Cell.set(curtain_did, display_id)
+            0
+        } else {
+            std.cell.Cell.set(curtain_on, false)
+            std.cell.Cell.set(curtain_did, 0u32)
+            0
+        }
+    }
+
+    fn curtain_is_active() -> bool {
+        std.cell.Cell.get(curtain_on)
+    }
+
     fn lock_count() -> i32 { std.cell.Cell.get(locks) }
     fn wake_count() -> i32 { std.cell.Cell.get(wakes) }
     fn key_count() -> i32 { std.cell.Cell.get(keys) }
     fn last_key_down() -> u16 { std.cell.Cell.get(last_key) }
     fn last_flags_down() -> u64 { std.cell.Cell.get(last_flags) }
+    fn curtain_set_count() -> i32 { std.cell.Cell.get(curtain_calls) }
+    fn curtain_active() -> bool { std.cell.Cell.get(curtain_on) }
+    fn curtain_display_id() -> u32 { std.cell.Cell.get(curtain_did) }
+    fn set_curtain_fail(fail: bool) { std.cell.Cell.set(curtain_should_fail, fail) }
+    fn simulate_curtain_exit() {
+        std.cell.Cell.set(curtain_on, false)
+        std.cell.Cell.set(curtain_did, 0u32)
+    }
 }
 
 priv fn t_make_req_with_headers(method: str, path: str, query: str, extra_hdrs: str) -> Request {
@@ -2336,5 +2373,188 @@ test "per-session lockOnDisconnect and autoVirtualDisplayId lifecycle in offer, 
         assert state.sessions.len_linear() == 0u64
         assert !is_virtual_display(state.virtual_displays.view_of(), 987654322u32)
         assert MockSystemActionCtrl.lock_count() == 2
+    }
+}
+
+test "parse_cli_args supports curtain and --display flag" {
+    let c1_args: Vec<str> = Vec.new()
+    c1_args.push("curtain")
+    c1_args.push("--display")
+    c1_args.push("42")
+    let c1 = parse_cli_args(c1_args)
+    assert c1.cmd == "curtain"
+    assert c1.curtain_display_id == 42u32
+
+    let c2_args: Vec<str> = Vec.new()
+    c2_args.push("curtain")
+    c2_args.push("--display=99")
+    let c2 = parse_cli_args(c2_args)
+    assert c2.cmd == "curtain"
+    assert c2.curtain_display_id == 99u32
+
+    let c3_args: Vec<str> = Vec.new()
+    c3_args.push("curtain")
+    let c3 = parse_cli_args(c3_args)
+    assert c3.cmd == "curtain"
+    assert c3.curtain_display_id == 0u32
+}
+
+test "privacy curtain lifecycle: offer, stream toggle, failure rollback, local exit sync, display switch, delete, reap, and shutdown" {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_curtain")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+        assert !state.host_curtain_active
+        assert !MockSystemActionCtrl.curtain_active()
+
+        // 1. Offer without curtain defaults false
+        let jb1 = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb1.obj_begin()
+        jb1.kv_str("sdp", t_sample_offer_sdp())
+        jb1.kv_int("fps", 60i64)
+        jb1.obj_end()
+        let r1 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), std.bytes.of_str(jb1.take() ?? "{}").view_of(), false)
+        assert r1.status == 200i64
+        let s1: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r1.body.view_of())?)?, "sessionID")
+        let disp1: u32 = state.sessions[0].display_id
+
+        let st1_def = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_def.status == 200i64
+        let st1_def_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st1_def.body.view_of())?)?
+        assert !t_field_bool(st1_def_val, "curtain")
+        assert !t_field_bool(st1_def_val, "hostCurtainActive")
+
+        // 2. Stream toggle ON -> enables curtain on session display
+        let r_on = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtain\":true}").view_of(), false)
+        assert r_on.status == 200i64
+        assert state.host_curtain_active
+        assert MockSystemActionCtrl.curtain_active()
+        assert MockSystemActionCtrl.curtain_display_id() == disp1
+
+        let st1_on = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_on.status == 200i64
+        let st1_on_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st1_on.body.view_of())?)?
+        assert t_field_bool(st1_on_val, "curtain")
+        assert t_field_bool(st1_on_val, "hostCurtainActive")
+
+        // 3. Display switch follow (via /display if 2+ displays exist, and via sync_host_curtain on display change)
+        let host_displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
+        if host_displays.len() >= 2u64 {
+            let alt_did: u32 = if host_displays[0].id == disp1 { host_displays[1].id } else { host_displays[0].id }
+            let sw = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/display", "", ""), std.bytes.of_str("{\"displayId\":\"$alt_did\"}").view_of(), false)
+            assert sw.status == 200i64
+            assert MockSystemActionCtrl.curtain_active()
+            assert MockSystemActionCtrl.curtain_display_id() == alt_did
+            assert state.host_curtain_display_id == alt_did
+        }
+        match (try Vec.pop_linear(mut state.sessions)) {
+            .Ok(sess_sw) => {
+                sess_sw.display_id = 777u32
+                state.sessions.push_linear(move sess_sw)
+            }
+            .Err(_) => assert false,
+        }
+        assert sync_host_curtain(mut state)
+        assert MockSystemActionCtrl.curtain_active()
+        assert MockSystemActionCtrl.curtain_display_id() == 777u32
+        assert state.host_curtain_display_id == 777u32
+
+        // 4. Local emergency exit simulation syncs stats and session state
+        MockSystemActionCtrl.simulate_curtain_exit()
+        let st1_exited = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$s1/stats", "", ""), empty_body, false)
+        assert st1_exited.status == 200i64
+        let st1_ex_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st1_exited.body.view_of())?)?
+        assert !t_field_bool(st1_ex_val, "curtain")
+        assert !t_field_bool(st1_ex_val, "hostCurtainActive")
+        assert !state.host_curtain_active
+        assert !state.sessions[0].curtain_enabled
+
+        // 5. Stream toggle ON then OFF
+        assert host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtain\":true}").view_of(), false).status == 200i64
+        assert MockSystemActionCtrl.curtain_active()
+        assert host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtain\":false}").view_of(), false).status == 200i64
+        assert !state.host_curtain_active
+        assert !MockSystemActionCtrl.curtain_active()
+
+        // 6. Failure on stream and offer returns 500 and leaves curtain_enabled=false
+        MockSystemActionCtrl.set_curtain_fail(true)
+        let r_stream_fail = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtain\":true}").view_of(), false)
+        assert r_stream_fail.status == 500i64
+        assert !state.host_curtain_active
+        assert !state.sessions[0].curtain_enabled
+        assert !MockSystemActionCtrl.curtain_active()
+
+        let jb_fail = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb_fail.obj_begin()
+        jb_fail.kv_str("sdp", t_sample_offer_sdp())
+        jb_fail.kv_int("fps", 60i64)
+        jb_fail.kv_bool("curtain", true)
+        jb_fail.obj_end()
+        let offer_curtain_bytes: Vec<u8> = std.bytes.of_str(jb_fail.take() ?? "{}")
+        let r_offer_fail = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_curtain_bytes.view_of(), false)
+        assert r_offer_fail.status == 500i64
+        assert state.sessions.len_linear() == 1u64
+        assert !state.host_curtain_active
+        MockSystemActionCtrl.set_curtain_fail(false)
+
+        // 7. Offer with curtain=true + multi-session DELETE teardown
+        let r2 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_curtain_bytes.view_of(), false)
+        assert r2.status == 200i64
+        let s2: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r2.body.view_of())?)?, "sessionID")
+        assert state.host_curtain_active
+        assert MockSystemActionCtrl.curtain_active()
+
+        // Delete s1 (no curtain); s2 still wants curtain -> stays active
+        assert host_handle_request(mut state, t_make_req("DELETE", "/api/sessions/$s1", "", ""), empty_body, false).status == 200i64
+        assert state.host_curtain_active
+        assert MockSystemActionCtrl.curtain_active()
+
+        // Delete s2 (last session with curtain) -> tears down curtain
+        assert host_handle_request(mut state, t_make_req("DELETE", "/api/sessions/$s2", "", ""), empty_body, false).status == 200i64
+        assert !state.host_curtain_active
+        assert !MockSystemActionCtrl.curtain_active()
+
+        // 8. Reaping last stale session tears down curtain
+        let r3 = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), offer_curtain_bytes.view_of(), false)
+        assert r3.status == 200i64
+        assert state.host_curtain_active
+        assert MockSystemActionCtrl.curtain_active()
+        let reap_start_ns: u64 = state.sessions[0].last_recv_ns
+        assert host_tick_at(mut state, reap_start_ns + SESSION_REAP_NS)
+        assert state.sessions.len_linear() == 0u64
+        assert !state.host_curtain_active
+        assert !MockSystemActionCtrl.curtain_active()
+
+        // 9. host_state_close disables active curtain cleanly
+        let state2: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        assert host_handle_request(mut state2, t_make_req("POST", "/api/offer", "", ""), offer_curtain_bytes.view_of(), false).status == 200i64
+        assert state2.host_curtain_active
+        assert MockSystemActionCtrl.curtain_active()
+        host_state_close(move state2)
+        assert !MockSystemActionCtrl.curtain_active()
     }
 }

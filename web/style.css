@@ -2127,7 +2127,8 @@ dialog[data-kind='stream'] {
   display: none;
 }
 #viewOnlyBadge,
-#recBadge {
+#recBadge,
+.statusPill {
   pointer-events: auto;
   display: inline-flex;
   align-items: center;
@@ -2178,6 +2179,16 @@ dialog[data-kind='stream'] {
   box-shadow: 0 0 8px rgba(239, 68, 68, 0.75);
   animation: recPulse 1.2s ease-in-out infinite;
   flex: none;
+}
+.statusPillCurtain {
+  background: rgba(99, 102, 241, 0.22);
+  border: 1px solid rgba(129, 140, 248, 0.52);
+  color: #e0e7ff;
+}
+.statusPillCurtain:hover:not(:disabled) {
+  background: rgba(99, 102, 241, 0.38);
+  border-color: rgba(165, 180, 252, 0.78);
+  color: #ffffff;
 }
 @keyframes recPulse {
   0%, 100% { opacity: 1; }
