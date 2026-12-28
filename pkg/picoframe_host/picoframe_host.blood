@@ -1129,12 +1129,13 @@ pub fn dispatch_binary_input_at(frame: [u8], disp_x: f64, disp_y: f64, disp_w: f
         if frame.len() != 10u64 || disp_w <= 0.0 || disp_h <= 0.0 {
             return false
         }
+        let mods: u8 = frame[1]
         let x_raw: u16 = read_u16_le(frame, 2u64)
         let y_raw: u16 = read_u16_le(frame, 4u64)
         let _seq: u32 = read_u32_le(frame, 6u64)
         let px: f64 = disp_x + scale_coord(x_raw, disp_w)
         let py: f64 = disp_y + scale_coord(y_raw, disp_h)
-        tr_macos.mouse_move(px, py)
+        tr_macos.mouse_move_flags(px, py, mod_bits_to_cg_flags(mods))
         return true
     }
     if tag == 0x02u8 || tag == 0x03u8 {
@@ -1142,6 +1143,7 @@ pub fn dispatch_binary_input_at(frame: [u8], disp_x: f64, disp_y: f64, disp_w: f
             return false
         }
         let down: bool = tag == 0x02u8
+        let mods: u8 = frame[1]
         let dom_btn: u8 = frame[2]
         let cg_btn: i32 = if dom_btn == 0u8 {
             0i32
@@ -1159,7 +1161,7 @@ pub fn dispatch_binary_input_at(frame: [u8], disp_x: f64, disp_y: f64, disp_w: f
         let _seq: u32 = read_u32_le(frame, 7u64)
         let px: f64 = disp_x + scale_coord(x_raw, disp_w)
         let py: f64 = disp_y + scale_coord(y_raw, disp_h)
-        tr_macos.mouse_button(px, py, cg_btn, down)
+        tr_macos.mouse_button_flags(px, py, cg_btn, down, mod_bits_to_cg_flags(mods))
         return true
     }
     if tag == 0x04u8 {

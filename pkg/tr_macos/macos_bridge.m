@@ -528,9 +528,10 @@ static uint64_t tr_mac_double_click_interval_ns(void) {
     return (uint64_t)(sec * 1e9);
 }
 
-void tr_mac_mouse_move(double x, double y) {
+void tr_mac_mouse_move_flags(double x, double y, uint64_t flags) {
     os_unfair_lock_lock(&g_input_lock);
     uint32_t btns = g_mouse_buttons_mask;
+    g_active_mod_flags = (CGEventFlags)flags;
     CGEventFlags modFlags = g_active_mod_flags;
     os_unfair_lock_unlock(&g_input_lock);
 
@@ -564,7 +565,14 @@ void tr_mac_mouse_move(double x, double y) {
     }
 }
 
-void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
+void tr_mac_mouse_move(double x, double y) {
+    os_unfair_lock_lock(&g_input_lock);
+    CGEventFlags modFlags = g_active_mod_flags;
+    os_unfair_lock_unlock(&g_input_lock);
+    tr_mac_mouse_move_flags(x, y, (uint64_t)modFlags);
+}
+
+void tr_mac_mouse_button_flags(double x, double y, int32_t button, int32_t down, uint64_t flags) {
     int32_t safeBtn = (button >= 0 && button <= 7) ? button : 2;
     CGMouseButton btn = kCGMouseButtonLeft;
     CGEventType type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
@@ -580,7 +588,7 @@ void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
     uint64_t nowNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     uint64_t dblNs = tr_mac_double_click_interval_ns();
     int64_t clickState = 1;
-    CGEventFlags modFlags = 0;
+    CGEventFlags modFlags = (CGEventFlags)flags;
 
     os_unfair_lock_lock(&g_input_lock);
     if (down) {
@@ -601,7 +609,7 @@ void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
         g_mouse_buttons_mask &= ~btnBit;
         clickState = (g_last_click_btn == safeBtn && g_click_state >= 1) ? g_click_state : 1;
     }
-    modFlags = g_active_mod_flags;
+    g_active_mod_flags = modFlags;
     os_unfair_lock_unlock(&g_input_lock);
 
     CGEventRef ev = CGEventCreateMouseEvent(NULL, type, CGPointMake(x, y), btn);
@@ -614,6 +622,13 @@ void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
         CGEventPost(kCGHIDEventTap, ev);
         CFRelease(ev);
     }
+}
+
+void tr_mac_mouse_button(double x, double y, int32_t button, int32_t down) {
+    os_unfair_lock_lock(&g_input_lock);
+    CGEventFlags modFlags = g_active_mod_flags;
+    os_unfair_lock_unlock(&g_input_lock);
+    tr_mac_mouse_button_flags(x, y, button, down, (uint64_t)modFlags);
 }
 
 void tr_mac_mouse_wheel_flags(int32_t dx, int32_t dy, uint64_t flags) {
@@ -4398,6 +4413,7 @@ int32_t tr_mac_open_viewer_ex(
             [win center];
             [win setTitle:title];
             win.titleVisibility = NSWindowTitleVisible;
+            win.acceptsMouseMovedEvents = YES;
             win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         }
         win.backgroundColor = bg;

@@ -541,7 +541,15 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
           typeof window.__picoframeNativeClipboard.readFresh === 'function') {
         event.preventDefault();
         paste(
-          () => emitKey('down', 'KeyV', mods, false),
+          () => {
+            const hadWireMeta = wireHeld.has('MetaLeft') || wireHeld.has('MetaRight');
+            emitKey('down', 'KeyV', mods, false);
+            if (!hadWireMeta) {
+              emitKey('up', 'KeyV', 0, false);
+              held.delete('KeyV');
+              metaChordKeys.delete('KeyV');
+            }
+          },
           window.__picoframeNativeClipboard.readFresh(),
           () => { held.delete('KeyV'); metaChordKeys.delete('KeyV'); },
         );
