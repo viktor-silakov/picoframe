@@ -1507,6 +1507,7 @@ function startViewer() {
         }
         if (!isSelectionCurrent(generation) || getCurrent() !== prevSession) return;
         session.claimTab(display.id);
+        session.notifyDisplayChange?.(display.name);
         prevSession.applyAudio?.();
         syncAudioOutput();
         const want = effectiveAudio(prefs);

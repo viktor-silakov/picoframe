@@ -195,9 +195,10 @@ export function initSession({
     }
   }
 
-  function notifyNativeSession(id) {
+  function notifyNativeSession(id, displayName) {
     try {
-      window.webkit?.messageHandlers?.picoframeSession?.postMessage({ id: id || '' });
+      const disp = id ? String(displayName ?? getDisplay()?.name ?? '') : '';
+      window.webkit?.messageHandlers?.picoframeSession?.postMessage({ id: id || '', display: disp });
     } catch {}
   }
 
@@ -1142,6 +1143,9 @@ export function initSession({
     resetStartupRecovery,
     resetHevcAutoFallback,
     claimTab,
+    notifyDisplayChange: (name) => {
+      if (current?.id) notifyNativeSession(current.id, name);
+    },
     stopSession,
     connect,
     onWindowFocus,

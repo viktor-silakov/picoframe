@@ -3182,10 +3182,14 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 @property(nonatomic, assign) NSInteger lastPasteboardChangeCount;
 @property(nonatomic, strong) NSTimer *clipboardTimer;
 @property(nonatomic, copy) NSString *activeSessionId;
+@property(nonatomic, copy) NSString *baseTitle;
+@property(nonatomic, copy) NSString *activeDisplayName;
+@property(nonatomic, weak) NSView *titlebarAccessoryView;
 @property(nonatomic, strong) NSURL *baseURL;
 @property(nonatomic, assign) BOOL cleanedUp;
 @property(nonatomic, assign) BOOL wasOccluded;
 - (void)cleanupViewerState;
+- (void)syncWindowTitle;
 - (void)pollLocalPasteboard;
 - (void)quitViewer:(id)sender;
 - (void)toggleControls:(id)sender;
@@ -3273,12 +3277,32 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
         return;
     }
     id rawId = dict[@"id"];
+    NSString *nextSid = nil;
     if ([rawId isKindOfClass:[NSString class]]) {
         NSString *sid = (NSString *)rawId;
-        del.activeSessionId = tr_viewer_is_valid_session_id(sid) ? [sid copy] : nil;
-    } else {
-        del.activeSessionId = nil;
+        if (tr_viewer_is_valid_session_id(sid)) {
+            nextSid = [sid copy];
+        }
     }
+    id rawDisp = dict[@"display"];
+    NSString *nextDisp = nil;
+    if ([rawDisp isKindOfClass:[NSString class]]) {
+        NSCharacterSet *ctrl = [NSCharacterSet controlCharacterSet];
+        NSArray<NSString *> *parts = [(NSString *)rawDisp componentsSeparatedByCharactersInSet:ctrl];
+        NSString *joined = [[parts componentsJoinedByString:@" "]
+            stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        if (joined.length > 64) {
+            joined = [joined substringToIndex:64];
+        }
+        if (joined.length > 0) {
+            nextDisp = joined;
+        }
+    }
+    del.activeSessionId = nextSid;
+    del.activeDisplayName = nextSid ? nextDisp : nil;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [del syncWindowTitle];
+    });
 }
 @end
 
@@ -3493,6 +3517,31 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     [self cleanupViewerState];
 }
 
+- (void)syncWindowTitle {
+    NSWindow *win = self.window;
+    if (!win) return;
+    NSString *base = (self.baseTitle && self.baseTitle.length > 0) ? self.baseTitle : @"PicoFrame";
+    NSString *sid = (self.activeSessionId && self.activeSessionId.length > 0) ? self.activeSessionId : nil;
+    NSString *disp = (self.activeDisplayName && self.activeDisplayName.length > 0) ? self.activeDisplayName : nil;
+
+    NSString *fullTitle = sid
+        ? [NSString stringWithFormat:@"%@ · %@", base, sid]
+        : base;
+    win.title = fullTitle;
+    win.miniwindowTitle = fullTitle;
+    if (@available(macOS 11.0, *)) {
+        win.subtitle = disp ? disp : @"";
+    }
+
+    NSView *acc = self.titlebarAccessoryView;
+    if (acc) {
+        NSMutableArray<NSString *> *lines = [NSMutableArray arrayWithObject:base];
+        if (sid) [lines addObject:[NSString stringWithFormat:@"Session: %@", sid]];
+        if (disp) [lines addObject:[NSString stringWithFormat:@"Display: %@", disp]];
+        acc.toolTip = [lines componentsJoinedByString:@"\n"];
+    }
+}
+
 static NSImage *tr_viewer_symbol(NSString *name, NSString *fallbackName, NSString *desc) {
     NSImage *img = [NSImage imageWithSystemSymbolName:name accessibilityDescription:desc];
     if (!img && fallbackName) {
@@ -3687,7 +3736,26 @@ static void tr_viewer_update_volume_ui(NSButton *muteBtn, NSTextField *volLbl, B
 }
 @end
 
-static NSMenu *tr_viewer_build_menu(NSString *appTitle, TrViewerDelegate *delegate) {
+static NSString *tr_viewer_dock_badge_for_title(NSString *title) {
+    if (!title || title.length == 0 || [title isEqualToString:@"PicoFrame"]) {
+        return nil;
+    }
+    NSString *cand = title;
+    NSRange sep = [cand rangeOfString:@"·" options:NSBackwardsSearch];
+    if (sep.location != NSNotFound && NSMaxRange(sep) < cand.length) {
+        cand = [cand substringFromIndex:NSMaxRange(sep)];
+    }
+    cand = [cand stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (cand.length == 0 || [cand isEqualToString:@"PicoFrame"]) {
+        return nil;
+    }
+    if (cand.length > 8) {
+        cand = [cand substringToIndex:8];
+    }
+    return cand;
+}
+
+static NSMenu *tr_viewer_build_menu(NSString *appTitle, TrViewerDelegate *delegate, NSMenu **outWindowMenu) {
     NSMenu *mainMenu = [[NSMenu alloc] init];
 
     NSMenuItem *appMenuItem = [[NSMenuItem alloc] init];
@@ -3719,6 +3787,14 @@ static NSMenu *tr_viewer_build_menu(NSString *appTitle, TrViewerDelegate *delega
     toggleItem.target = delegate;
     [viewMenu addItem:toggleItem];
     [viewMenuItem setSubmenu:viewMenu];
+
+    NSMenuItem *windowMenuItem = [[NSMenuItem alloc] init];
+    [mainMenu addItem:windowMenuItem];
+    NSMenu *windowMenu = [[NSMenu alloc] initWithTitle:@"Window"];
+    [windowMenu addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@""];
+    [windowMenu addItemWithTitle:@"Zoom" action:@selector(performZoom:) keyEquivalent:@""];
+    [windowMenuItem setSubmenu:windowMenu];
+    if (outWindowMenu) *outWindowMenu = windowMenu;
 
     return mainMenu;
 }
@@ -4112,6 +4188,7 @@ int32_t tr_mac_open_viewer_ex(
 
         TrViewerDelegate *delegate = [[TrViewerDelegate alloc] init];
         delegate.window = win;
+        delegate.baseTitle = title;
         delegate.baseURL = url;
         sessionHandler.delegate = delegate;
         clipboardHandler.delegate = delegate;
@@ -4120,10 +4197,18 @@ int32_t tr_mac_open_viewer_ex(
                               reason:@"PicoFrame live remote desktop viewer"];
         [win setDelegate:delegate];
         if (!isHeadless) {
-            [app setMainMenu:tr_viewer_build_menu(title, delegate)];
+            NSMenu *windowMenu = nil;
+            [app setMainMenu:tr_viewer_build_menu(title, delegate, &windowMenu)];
+            if (windowMenu) [app setWindowsMenu:windowMenu];
+            NSString *dockBadge = tr_viewer_dock_badge_for_title(title);
+            if (dockBadge) {
+                [app.dockTile setBadgeLabel:dockBadge];
+                [app.dockTile display];
+            }
             NSTitlebarAccessoryViewController *acc = [[NSTitlebarAccessoryViewController alloc] init];
             acc.layoutAttribute = NSLayoutAttributeRight;
             NSView *accView = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 278.0, 24.0)];
+            delegate.titlebarAccessoryView = accView;
 
             NSButton * (^makeIconBtn)(CGFloat, CGFloat, NSButtonType, NSString *, NSString *, NSString *, NSString *, SEL) =
                 ^NSButton *(CGFloat x, CGFloat w, NSButtonType btype, NSString *symName, NSString *fallbackSym, NSString *fallbackTitle, NSString *tip, SEL sel) {
@@ -4220,6 +4305,7 @@ int32_t tr_mac_open_viewer_ex(
 
             acc.view = accView;
             [win addTitlebarAccessoryViewController:acc];
+            [delegate syncWindowTitle];
         }
 
         TrViewerWebView *webView = [[TrViewerWebView alloc] initWithFrame:win.contentView.bounds
