@@ -1935,6 +1935,10 @@ static void tr_vt_output_cb(
     }
     SCStream *stream = _stream;
     SCStreamConfiguration *cfg = _stream_cfg;
+    if (cfg.showsCursor == showCursor) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
     cfg.showsCursor = showCursor;
     os_unfair_lock_unlock(&_lock);
     [stream updateConfiguration:cfg completionHandler:^(NSError *e) { (void)e; }];
@@ -1942,6 +1946,7 @@ static void tr_vt_output_cb(
 
 - (void)setFps:(uint32_t)fps {
     uint32_t targetFps = (fps > 0 && fps <= 240) ? fps : 60u;
+    CMTime nextInterval = CMTimeMake(95, (int32_t)(targetFps * 100));
     os_unfair_lock_lock(&_lock);
     if (_stopped || !_stream || !_stream_cfg) {
         os_unfair_lock_unlock(&_lock);
@@ -1949,7 +1954,11 @@ static void tr_vt_output_cb(
     }
     SCStream *stream = _stream;
     SCStreamConfiguration *cfg = _stream_cfg;
-    cfg.minimumFrameInterval = CMTimeMake(95, (int32_t)(targetFps * 100));
+    if (CMTIME_COMPARE_INLINE(cfg.minimumFrameInterval, ==, nextInterval)) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    cfg.minimumFrameInterval = nextInterval;
     VTCompressionSessionRef vt = _vt;
     if (vt) CFRetain(vt);
     os_unfair_lock_unlock(&_lock);
@@ -2753,11 +2762,16 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
 
 // ── Native WebKit Viewer ────────────────────────────────────────────────────
 
-@interface TrViewerWebView : WKWebView
+@interface TrViewerWebView : WKWebView {
+    BOOL _forwardingKeyEquiv;
+}
 @end
 
 @implementation TrViewerWebView
 - (BOOL)performKeyEquivalent:(NSEvent *)event {
+    if (_forwardingKeyEquiv) {
+        return NO;
+    }
     if (event.type == NSEventTypeKeyDown) {
         NSEventModifierFlags mods =
             event.modifierFlags & NSEventModifierFlagDeviceIndependentFlagsMask;
@@ -2773,7 +2787,12 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
             if (kc == 0x2E && otherMods == NSEventModifierFlagOption) {
                 return [super performKeyEquivalent:event];
             }
-            [self keyDown:event];
+            _forwardingKeyEquiv = YES;
+            @try {
+                [self keyDown:event];
+            } @finally {
+                _forwardingKeyEquiv = NO;
+            }
             return YES;
         }
     }
@@ -3089,12 +3108,13 @@ static void tr_viewer_diag_write_line(BOOL allowFileLog, const char *line) {
         char dcBuf[24];
         tr_diag_copy_token(dict, @"dc", dcBuf, sizeof(dcBuf), "none");
         long dcQueued = tr_diag_long(dict, @"dcBuf", -1);
+        long pendMs = tr_diag_long(dict, @"pendMs", 0);
         char line[512];
         snprintf(
             line,
             sizeof(line),
-            "[viewer-diag] event=%s w=%ld ready=%ld paused=%d muted=%d trkMuted=%d dec=%ld kf=%ld drop=%ld frz=%ld lost=%ld nack=%ld jbMs=%ld rtt=%ld pres=%ld luma=%ld focus=%d dc=%s dcBuf=%ld",
-            evBuf, w, ready, paused, muted, trackMuted, dec, kf, drop, frz, lost, nack, jbMs, rtt, pres, luma, focus, dcBuf, dcQueued
+            "[viewer-diag] event=%s w=%ld ready=%ld paused=%d muted=%d trkMuted=%d dec=%ld kf=%ld drop=%ld frz=%ld lost=%ld nack=%ld jbMs=%ld rtt=%ld pres=%ld luma=%ld focus=%d dc=%s dcBuf=%ld pendMs=%ld",
+            evBuf, w, ready, paused, muted, trackMuted, dec, kf, drop, frz, lost, nack, jbMs, rtt, pres, luma, focus, dcBuf, dcQueued, pendMs
         );
         tr_viewer_diag_write_line(_logToFile, line);
         return;
@@ -3180,6 +3200,8 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 @property(nonatomic, strong) id<NSObject> activityToken;
 @property(nonatomic, strong) id<NSObject> inputSourceObserver;
 @property(nonatomic, assign) NSInteger lastPasteboardChangeCount;
+@property(nonatomic, assign) BOOL clipboardReadInFlight;
+@property(nonatomic, strong) dispatch_queue_t clipboardQueue;
 @property(nonatomic, strong) NSTimer *clipboardTimer;
 @property(nonatomic, copy) NSString *activeSessionId;
 @property(nonatomic, copy) NSString *baseTitle;
@@ -3423,33 +3445,55 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
 }
 
 - (void)pollLocalPasteboard {
-    if (self.cleanedUp) return;
+    if (self.cleanedUp || self.clipboardReadInFlight) return;
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     NSInteger cc = [pb changeCount];
     if (cc == self.lastPasteboardChangeCount) return;
-    self.lastPasteboardChangeCount = cc;
     WKWebView *wv = self.webView;
     if (!wv) return;
-    NSString *str = [pb stringForType:NSPasteboardTypeString];
-    if (str && str.length > 0) {
-        NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
-        if (!utf8 || utf8.length > TR_CLIPBOARD_TEXT_MAX_BYTES) return;
-        NSString *js = [NSString stringWithFormat:
-            @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._dispatchLocalChange(%@);",
-            tr_viewer_json_string_literal(str)];
-        [wv evaluateJavaScript:js completionHandler:nil];
-        return;
+    self.lastPasteboardChangeCount = cc;
+    self.clipboardReadInFlight = YES;
+    dispatch_queue_t q = self.clipboardQueue;
+    if (!q) {
+        q = dispatch_queue_create("com.picoframe.viewer.clipboard", DISPATCH_QUEUE_SERIAL);
+        self.clipboardQueue = q;
     }
-    NSData *png = tr_mac_pasteboard_read_png(pb);
-    if (png && png.length >= 8 && png.length <= TR_CLIPBOARD_PNG_MAX_BYTES) {
-        NSString *b64 = [png base64EncodedStringWithOptions:0];
-        if (b64 && b64.length > 0) {
-            NSString *js = [NSString stringWithFormat:
-                @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._dispatchLocalImage(%@);",
-                tr_viewer_json_string_literal(b64)];
-            [wv evaluateJavaScript:js completionHandler:nil];
+    __weak TrViewerDelegate *weakSelf = self;
+    dispatch_async(q, ^{
+        @autoreleasepool {
+            NSPasteboard *bgPb = [NSPasteboard generalPasteboard];
+            NSString *js = nil;
+            NSString *str = [bgPb stringForType:NSPasteboardTypeString];
+            if (str && str.length > 0) {
+                NSData *utf8 = [str dataUsingEncoding:NSUTF8StringEncoding];
+                if (utf8 && utf8.length <= TR_CLIPBOARD_TEXT_MAX_BYTES) {
+                    js = [NSString stringWithFormat:
+                        @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._dispatchLocalChange(%@);",
+                        tr_viewer_json_string_literal(str)];
+                }
+            } else {
+                NSData *png = tr_mac_pasteboard_read_png(bgPb);
+                if (png && png.length >= 8 && png.length <= TR_CLIPBOARD_PNG_MAX_BYTES) {
+                    NSString *b64 = [png base64EncodedStringWithOptions:0];
+                    if (b64 && b64.length > 0) {
+                        js = [NSString stringWithFormat:
+                            @"window.__picoframeNativeClipboard && window.__picoframeNativeClipboard._dispatchLocalImage(%@);",
+                            tr_viewer_json_string_literal(b64)];
+                    }
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                TrViewerDelegate *strongSelf = weakSelf;
+                if (!strongSelf) return;
+                strongSelf.clipboardReadInFlight = NO;
+                if (strongSelf.cleanedUp || strongSelf.lastPasteboardChangeCount != cc) return;
+                WKWebView *mainWv = strongSelf.webView;
+                if (mainWv && js) {
+                    [mainWv evaluateJavaScript:js completionHandler:nil];
+                }
+            });
         }
-    }
+    });
 }
 
 - (void)windowDidResignKey:(NSNotification *)notification {

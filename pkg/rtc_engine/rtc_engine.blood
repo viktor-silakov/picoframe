@@ -28,6 +28,8 @@ pub struct RtcSessionStats {
     pub packets_recv: u64,
     pub frames_sent: u64,
     pub audio_packets_sent: u64,
+    pub sctp_messages_recv: u64,
+    pub dtls_decrypt_errors: u64,
     pub dtls_established: bool,
     pub ice_nominated: bool,
     pub target_bitrate_bps: u64,
@@ -863,7 +865,9 @@ priv fn handle_dtls_packet(
             .Ok(plain) => {
                 sctp_handle_packet(mut sess, move plain, reply_addr, mut out_payloads)
             }
-            .Err(_) => {}
+            .Err(_) => {
+                sess.stats.dtls_decrypt_errors = sess.stats.dtls_decrypt_errors + 1
+            }
         }
         return ()
     }
@@ -1188,6 +1192,8 @@ pub fn rtc_session_new_ex(
             packets_recv: 0,
             frames_sent: 0,
             audio_packets_sent: 0,
+            sctp_messages_recv: 0,
+            dtls_decrypt_errors: 0,
             dtls_established: false,
             ice_nominated: false,
             target_bitrate_bps: target_bps,
@@ -1886,6 +1892,8 @@ pub fn rtc_session_stats(sess: RtcSession) -> RtcSessionStats {
         packets_recv: sess.stats.packets_recv,
         frames_sent: sess.stats.frames_sent,
         audio_packets_sent: sess.audio_packets_sent,
+        sctp_messages_recv: sess.sctp.messages_recv,
+        dtls_decrypt_errors: sess.stats.dtls_decrypt_errors,
         dtls_established: sess.dtls.established,
         ice_nominated: sess.peer_addr.is_some(),
         target_bitrate_bps: sess.bwe.target_bps,

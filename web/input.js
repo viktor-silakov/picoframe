@@ -9,7 +9,7 @@ export { canSwapCtrlCmd };
 const buttonBits = [1, 4, 2, 8, 16];
 const clamp = (n) => Math.max(0, Math.min(1, n));
 
-export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, getHost, getSwapCtrlCmd, isViewOnly = () => false, onBeforePaste, onRemoteClipboardAction, pasteTimeoutMs = 10000 }) {
+export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboard, send, cancelPending, mode, getHost, getSwapCtrlCmd, isViewOnly = () => false, onBeforePaste, onRemoteClipboardAction, pasteTimeoutMs = 2500 }) {
   const rawTransmit = send;
   const viewOnly = () => Boolean(isViewOnly?.());
   let wireButtons = 0;
@@ -29,6 +29,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     return ok;
   }
   let pendingInput = null;
+  let pendingInputSince = 0;
   let inputGeneration = 0;
   let queuedMove = null;
   const queuedTaps = [];
@@ -41,6 +42,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
         return;
       }
       if (!result?.then) return result;
+      pendingInputSince = performance.now();
       pendingInput = Promise.resolve(result).catch(() => {});
     } else {
       const generation = inputGeneration;
@@ -52,41 +54,24 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
         .catch(() => {});
     }
     const tail = pendingInput;
-    tail.finally(() => { if (pendingInput === tail) pendingInput = null; });
+    tail.finally(() => {
+      if (pendingInput === tail) {
+        pendingInput = null;
+        pendingInputSince = 0;
+      }
+    });
   }
   function commitTap(tap, emitTap) {
     if (!tap) return;
-    if (!pendingInput) {
-      emitTap(tap, false);
-      return;
-    }
-    queuedTaps.push({ tap, emitTap });
-    enqueue(() => {
-      const idx = queuedTaps.findIndex((entry) => entry.tap === tap);
-      if (idx >= 0) queuedTaps.splice(idx, 1);
-      emitTap(tap, true);
-    });
+    emitTap(tap, false);
   }
   send = (event) => {
     if (viewOnly()) return;
-    if (event?.type === 'key' || event?.type === 'text') flushPendingTapRef?.();
-    if (pendingInput && event.type === 'pointer' && event.action === 'move') {
-      if (
-        queuedMove &&
-        queuedMove.event.buttons === event.buttons &&
-        queuedMove.event.modifiers === event.modifiers
-      ) {
-        queuedMove.event = event;
-      } else {
-        const slot = { event };
-        queuedMove = slot;
-        enqueue(() => {
-          if (queuedMove === slot) queuedMove = null;
-          transmit(slot.event);
-        });
-      }
+    if (event?.type === 'pointer' || event?.type === 'wheel' || event?.type === 'magnify') {
+      transmit(event);
       return;
     }
+    if (event?.type === 'key' || event?.type === 'text') flushPendingTapRef?.();
     queuedMove = null;
     enqueue(() => transmit(event));
   };
@@ -721,6 +706,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     activePasteControllers.clear();
     clearPendingPaste();
     pendingInput = null;
+    pendingInputSince = 0;
     queuedMove = null;
     queuedTaps.length = 0;
     endPinch();
@@ -839,6 +825,9 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     scroll(dx, dy) {
       if (viewOnly() || !zoom.frame) return;
       send({ type: 'wheel', ...state.pos, dx, dy, modifiers: modifiers() });
+    },
+    getPendingInputMs() {
+      return pendingInput && pendingInputSince > 0 ? Math.max(0, Math.round(performance.now() - pendingInputSince)) : 0;
     },
   };
 }

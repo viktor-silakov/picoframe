@@ -756,6 +756,7 @@ export function initSession({
             focus: typeof document.hasFocus === 'function' ? document.hasFocus() : true,
             dc: channel?.readyState || 'none',
             dcBuf: channel?.bufferedAmount ?? -1,
+            pendMs: getInput?.()?.getPendingInputMs?.() ?? 0,
           });
         } catch {}
       };

@@ -2612,5 +2612,12 @@ test "stream fps update keeps capture handle in place without restarting SCStrea
         assert r60.status == 200i64
         assert state.sessions[0].fps == 60u32
         assert state.sessions[0].capture_handle == handle_before
+
+        let empty_body: [u8; 0] = []
+        let st_resp = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$sid/stats", "", ""), empty_body, false)
+        assert st_resp.status == 200i64
+        let st_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(st_resp.body.view_of())?)?
+        assert t_field_i64(st_val, "inputMsgsRecv") == 0i64
+        assert t_field_i64(st_val, "dtlsDecryptErr") == 0i64
     }
 }

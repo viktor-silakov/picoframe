@@ -2273,6 +2273,8 @@ priv fn handle_session_request(
         jb.kv_uint("packetsRecv", st.packets_recv)
         jb.kv_uint("framesSent", st.frames_sent)
         jb.kv_uint("audioPacketsSent", st.audio_packets_sent)
+        jb.kv_uint("inputMsgsRecv", st.sctp_messages_recv)
+        jb.kv_uint("dtlsDecryptErr", st.dtls_decrypt_errors)
         jb.kv_bool("audioEnabled", audio_en)
         jb.kv_bool("muteHostAudio", sess_mute_host)
         jb.kv_bool("hostAudioMuted", host_muted)
