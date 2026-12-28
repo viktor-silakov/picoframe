@@ -2558,3 +2558,59 @@ test "privacy curtain lifecycle: offer, stream toggle, failure rollback, local e
         assert !MockSystemActionCtrl.curtain_active()
     }
 }
+
+test "stream fps update keeps capture handle in place without restarting SCStream" {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_fps_live")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            0u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+
+        let jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        jb.obj_begin()
+        jb.kv_str("sdp", t_sample_offer_sdp())
+        jb.kv_int("fps", 60i64)
+        jb.obj_end()
+        let r_offer = host_handle_request(
+            mut state,
+            t_make_req("POST", "/api/offer", "", ""),
+            std.bytes.of_str(jb.take() ?? "{}").view_of(),
+            false,
+        )
+        assert r_offer.status == 200i64
+        let sid: str = t_field_str(tr_json.parse(std.text.from_utf8_slice(r_offer.body.view_of())?)?, "sessionID")
+        let handle_before: i64 = state.sessions[0].capture_handle
+        assert state.sessions[0].fps == 60u32
+
+        let r30 = host_handle_request(
+            mut state,
+            t_make_req("POST", "/api/sessions/$sid/stream", "", ""),
+            std.bytes.of_str("{\"fps\":30}").view_of(),
+            false,
+        )
+        assert r30.status == 200i64
+        assert state.sessions[0].fps == 30u32
+        assert state.sessions[0].capture_handle == handle_before
+
+        let r60 = host_handle_request(
+            mut state,
+            t_make_req("POST", "/api/sessions/$sid/stream", "", ""),
+            std.bytes.of_str("{\"fps\":60}").view_of(),
+            false,
+        )
+        assert r60.status == 200i64
+        assert state.sessions[0].fps == 60u32
+        assert state.sessions[0].capture_handle == handle_before
+    }
+}

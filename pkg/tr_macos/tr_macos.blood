@@ -97,6 +97,7 @@ pub extern service MacSys {
     fn capture_request_keyframe(handle: i64) = "tr_mac_capture_request_keyframe";
     fn capture_set_bitrate(handle: i64, bitrate_kbps: u32) = "tr_mac_capture_set_bitrate";
     fn capture_set_show_cursor(handle: i64, show_cursor: i32) = "tr_mac_capture_set_show_cursor";
+    fn capture_set_fps(handle: i64, fps: u32) = "tr_mac_capture_set_fps";
     fn capture_stop(handle: i64) = "tr_mac_capture_stop";
     fn cursor_shape(@ptr mut buf: [u8], cap: std.ffi.CSize) -> i32 = "tr_mac_cursor_shape";
     fn test_opus_encode_sine(
@@ -666,6 +667,10 @@ pub fn capture_set_bitrate(handle: i64, bitrate_kbps: u32) needs { MacSys } {
 
 pub fn capture_set_show_cursor(handle: i64, show_cursor: bool) needs { MacSys } {
     MacSys.capture_set_show_cursor(handle, if show_cursor { 1 } else { 0 })
+}
+
+pub fn capture_set_fps(handle: i64, fps: u32) needs { MacSys } {
+    MacSys.capture_set_fps(handle, fps)
 }
 
 pub fn capture_stop(handle: i64) needs { MacSys } {

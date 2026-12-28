@@ -2126,6 +2126,11 @@ dialog[data-kind='stream'] {
 #statusPills:not(:has(> :not([hidden]))) {
   display: none;
 }
+#viewOnlyBadge[hidden],
+#recBadge[hidden],
+.statusPill[hidden] {
+  display: none;
+}
 #viewOnlyBadge,
 #recBadge,
 .statusPill {

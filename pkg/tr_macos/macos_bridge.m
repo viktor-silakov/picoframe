@@ -1940,6 +1940,28 @@ static void tr_vt_output_cb(
     [stream updateConfiguration:cfg completionHandler:^(NSError *e) { (void)e; }];
 }
 
+- (void)setFps:(uint32_t)fps {
+    uint32_t targetFps = (fps > 0 && fps <= 240) ? fps : 60u;
+    os_unfair_lock_lock(&_lock);
+    if (_stopped || !_stream || !_stream_cfg) {
+        os_unfair_lock_unlock(&_lock);
+        return;
+    }
+    SCStream *stream = _stream;
+    SCStreamConfiguration *cfg = _stream_cfg;
+    cfg.minimumFrameInterval = CMTimeMake(95, (int32_t)(targetFps * 100));
+    VTCompressionSessionRef vt = _vt;
+    if (vt) CFRetain(vt);
+    os_unfair_lock_unlock(&_lock);
+
+    if (vt) {
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_ExpectedFrameRate, (__bridge CFNumberRef)@(targetFps));
+        VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(targetFps * 30));
+        CFRelease(vt);
+    }
+    [stream updateConfiguration:cfg completionHandler:^(NSError *e) { (void)e; }];
+}
+
 - (BOOL)updateExcludedWindowId:(uint32_t)windowId {
     os_unfair_lock_lock(&_lock);
     if (_stopped || !_stream) {
@@ -2428,6 +2450,11 @@ void tr_mac_capture_set_bitrate(int64_t handle, uint32_t bitrate_kbps) {
 void tr_mac_capture_set_show_cursor(int64_t handle, int32_t show_cursor) {
     TrCaptureSession *sess = tr_lookup_session(handle);
     if (sess) [sess setShowCursor:(show_cursor != 0)];
+}
+
+void tr_mac_capture_set_fps(int64_t handle, uint32_t fps) {
+    TrCaptureSession *sess = tr_lookup_session(handle);
+    if (sess) [sess setFps:fps];
 }
 
 void tr_mac_capture_stop(int64_t handle) {

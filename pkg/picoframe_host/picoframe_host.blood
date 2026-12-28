@@ -2381,14 +2381,14 @@ priv fn handle_session_request(
                 sess.bitrate_kbps = max_kbps
                 sess.applied_bitrate_kbps = max_kbps
                 rtc_session_set_bitrate_limits(mut sess.rtc, MIN_ADAPTED_BITRATE_KBPS, max_kbps)
-                if sess.capture_handle > 0i64 && !fps_changed {
+                if sess.capture_handle > 0i64 {
                     tr_macos.capture_set_bitrate(sess.capture_handle, max_kbps)
                 }
             }
             .None => {}
         }
         match json_get_bool(parsed, "showCursor") {
-            .Some(sc) => apply_session_show_cursor(mut sess, sc, !fps_changed)
+            .Some(sc) => apply_session_show_cursor(mut sess, sc, true)
             .None => {}
         }
         let keyframe_req: bool = match json_get_bool(parsed, "forceKeyframe") {
@@ -2428,7 +2428,7 @@ priv fn handle_session_request(
             .None => {}
         }
         if fps_changed && sess.capture_handle > 0i64 {
-            restart_session_capture(mut sess)
+            tr_macos.capture_set_fps(sess.capture_handle, sess.fps)
         }
         if keyframe_req && sess.capture_handle > 0i64 {
             tr_macos.capture_request_keyframe(sess.capture_handle)
