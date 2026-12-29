@@ -1,0 +1,23 @@
+# Changelog
+
+All notable changes to PicoFrame will be documented in this file.
+
+## [0.1.0] - 2026-12-29
+
+First public release of PicoFrame for macOS (Apple Silicon `arm64`).
+
+### Highlights
+- **Single-binary host + native `WKWebView` viewer** (`808.8 KiB` stripped binary, `579.0 KiB` `.tar.gz` `.app` bundle) written in Blood `0.0.23` with zero third-party dynamic libraries.
+- **Custom zero-MbedTLS WebRTC stack**: pure Blood DTLS 1.2 + AES-128-GCM paired with Apple `SecKey` P-256, hardware AES-CTR SRTP/SRTCP (RFC 3711), ICE-Lite UDP + ICE-TCP fallback, SCTP DataChannels, 2048-slot NACK/RTX retransmission ring, RTP pacing, and TWCC/OWD bandwidth estimation.
+- **120 fps hardware video & Opus audio**: `ScreenCaptureKit` + `VideoToolbox` HEVC/H.264, 48 kHz stereo `AudioToolbox` Opus with silence DTX (`-98%` idle audio packets), 0–150% Web Audio client gain boost, and CoreAudio **Mute Host** toggle.
+- **Crash-proof macOS Privacy Curtain**: blacks out the physical host monitor while keeping the remote stream clear via `ScreenCaptureKit` `excludingWindows`, with automatic recovery on disconnect, crash, or local escape hotkey.
+- **Native macOS viewer UX**: native titlebar quick controls (Stream, Audio, Mute), Dock tile session badge, live session title/subtitle/tooltip, Window menu, and `--headless` mode for automated testing.
+- **Daily-driver input & display polish**:
+  - Dynamic in-place `CGVirtualDisplay` HiDPI Auto-Fit resizing
+  - Non-blocking `~10 ms` live FPS updates (`5 / 30 / 60 / 90 / 120 fps`) and background power save
+  - Local-CPU adaptive FPS backoff (`120 → 60 → 30 fps`) with explicit `(local)` vs `(net)` drop attribution in HUD and telemetry panel
+  - Bidirectional clipboard (2 MiB text + 4 MiB PNG) with synchronous `Cmd+V` capture for instant voice dictation paste
+  - Full keyboard & mouse fidelity: `CapsLock` layout switching, Cyrillic/RU `Cmd` shortcuts, double/triple-click `clickState`, side mouse buttons, 60 Hz single-cursor shape sync, and live modifier flag sync on mouse events
+  - View-Only mode, Lock-on-Exit, zero-host-load local screenshot/recording, drag-and-drop file transfers, mDNS discovery, terminal UTF-8 QR pairing, and Wake-on-LAN
+- **Offline-first & private**: zero cloud accounts, zero telemetry, zero external CDN calls (all 9 UI language packs served locally from the host).
+- **Verified locally**: 258 Blood workspace unit/integration tests, 16 headless security E2E checks, and headless auto-reconnect + `SIGTERM` cleanup E2E tests.
