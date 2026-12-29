@@ -23,7 +23,7 @@
 
 Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, OpenSSL, or `libwebrtc`, and still require a cloud account or relay.
 
-**PicoFrame** takes the opposite path. Written in [Blood](https://blood-lang.org) (`0.0.23`) with a lean Objective-C bridge to Apple system frameworks, the entire release `.app` archive is **579 KiB** — and packs **both the WebRTC host and a native macOS `WKWebView` viewer** inside one **808.8 KiB** stripped `arm64` binary. Connect from any browser or launch the built-in native window over LAN, Tailscale, WireGuard, ZeroTier, NetBird, or SSH/tunnel forwards.
+**PicoFrame** takes the opposite path. Written in [Blood](https://blood-lang.org) (`0.0.23`) with a lean Objective-C bridge to Apple system frameworks, the entire release `.app` archive is **579 KiB** — and packs **both the WebRTC host and a native macOS `WKWebView` viewer** inside one **809.3 KiB** stripped `arm64` binary. Connect from any browser or launch the built-in native window over LAN, Tailscale, WireGuard, ZeroTier, NetBird, or SSH/tunnel forwards.
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash
@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/insta
 
 ```sh
 # Install a specific version
-curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | PICOFRAME_VERSION=v0.1.1 bash
+curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | PICOFRAME_VERSION=v0.1.2 bash
 
 # Uninstall
 curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash -s -- --uninstall
@@ -133,7 +133,7 @@ picoframe wake <mac>      # Send a Wake-on-LAN magic packet
 
 | Feature | **PicoFrame** | Moonlight + Sunshine | RustDesk | Parsec | TeamViewer | Apple Screen Sharing |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Package / binary size** | **579 KiB** `.tar.gz` / **808.8 KiB** binary (host + viewer) | 10–43 MB | 26–89 MB | 50–120 MB | 65–200 MB | Built-in |
+| **Package / binary size** | **579 KiB** `.tar.gz` / **809.3 KiB** binary (host + viewer) | 10–43 MB | 26–89 MB | 50–120 MB | 65–200 MB | Built-in |
 | **Third-party runtime / crypto / WebRTC libs** | **0 — Apple Frameworks only** | FFmpeg + Boost + OpenSSL | Rust + third-party libs | Proprietary | Electron / Qt + proprietary | Built-in (VNC) |
 | **Browser viewer + native viewer** | **Both included** | Native client only | Limited web client | Native client only | Paid web client | VNC client only |
 | **120 fps hardware HEVC / H.264** | **Yes** (`ScreenCaptureKit` + `VideoToolbox`) | Yes | Partial | Yes | No | No |
@@ -178,7 +178,7 @@ For context against larger WebRTC engines (reference figures from the [`LewisOrt
 
 | Workload / Metric | Google `libwebrtc M158` | `TailRTC` (Swift/C11 + MbedTLS) | **PicoFrame (Blood, zero-MbedTLS)** |
 | :--- | ---: | ---: | ---: |
-| **Stripped Binary Footprint (`arm64`)** | 12.1 MiB (`WebRTC.framework`) | 1.47 MiB | **808.8 KiB** (host + native viewer, **-46%**) |
+| **Stripped Binary Footprint (`arm64`)** | 12.1 MiB (`WebRTC.framework`) | 1.47 MiB | **809.3 KiB** (host + native viewer, **-46%**) |
 | **60 fps Clean LAN** | 59.6 fps (11 drops), CPU 52.2% | 60.0 fps (0 drops), CPU 45.3% | **60.1 fps** (`0` drops, `0` freezes), **7.8–11.5% host CPU** |
 | **120 fps Clean LAN** | 117.5 fps (20 drops) | 120.3 fps (0 drops) | **119.7 fps** LAN / **119.9 fps** loopback (`0` drops), **10.2–19.5% host CPU** |
 | **DTLS / Crypto Library** | BoringSSL | Bundled MbedTLS | **Pure Blood AES-128-GCM + Apple `SecKey` P-256** |

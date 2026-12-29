@@ -2,7 +2,7 @@
 
 All notable changes to PicoFrame will be documented in this file.
 
-## [Unreleased]
+## [0.1.2] - 2026-12-29
 
 ### Fixed
 - `install.sh` no longer says "PicoFrame needs a Mac with Apple Silicon" on a supported Mac when `/usr/sbin` is not in `PATH`.
