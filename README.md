@@ -1,5 +1,7 @@
 <div align="center">
 
+![PicoFrame — 579 KiB native macOS remote desktop](assets/hero-banner.png)
+
 # PicoFrame
 
 **A 579 KiB native macOS remote desktop — host and viewer in one binary.**
@@ -27,6 +29,8 @@ Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, Ope
 
 ## What Makes PicoFrame Different
 
+![PicoFrame native macOS viewer and live WebRTC telemetry panel](assets/ui-showcase.png)
+
 - **One 579 KiB Bundle = Host + Native Viewer**
   Connect from Chrome/Safari/Firefox or launch `picoframe view <url>` for a dedicated native macOS window with titlebar quick controls, Dock badge, live session subtitle/tooltip, and a `--headless` mode for automated testing.
 - **Crash-Proof macOS Privacy Curtain**
@@ -42,6 +46,8 @@ Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, Ope
   - **View-Only**, **Lock-on-Exit**, **zero-host-load local screenshot/recording**, drag-and-drop file transfer, mDNS discovery, terminal UTF-8 QR pairing, and Wake-on-LAN
 - **100% Local & Offline-First**
   Zero cloud accounts, zero telemetry, zero external CDN requests (even all 9 UI languages are served locally from the host).
+
+![Crash-proof macOS Privacy Curtain via ScreenCaptureKit excludingWindows](assets/privacy-curtain.png)
 
 ---
 
@@ -91,6 +97,8 @@ picoframe wake <mac>      # Send a Wake-on-LAN magic packet
 ---
 
 ## How PicoFrame Compares
+
+![PicoFrame 579 KiB package footprint vs typical macOS remote desktop apps](assets/size-comparison.png)
 
 | Feature | **PicoFrame** | Moonlight + Sunshine | RustDesk | Parsec | TeamViewer | Apple Screen Sharing |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
