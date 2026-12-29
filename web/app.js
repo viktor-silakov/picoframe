@@ -96,11 +96,11 @@ function startViewer() {
     displaySwitcher?.refresh();
   };
   const getPrefs = () => prefs;
-  let swapCtrlCmd = readStorage('localStorage', 'tailremote.swapCtrlCmd') === '1';
+  let swapCtrlCmd = readStorage('localStorage', 'picoframe.swapCtrlCmd') === '1';
   const getSwapCtrlCmd = () => swapCtrlCmd;
   const setSwapCtrlCmd = (enabled) => {
     swapCtrlCmd = Boolean(enabled);
-    writeStorage('localStorage', 'tailremote.swapCtrlCmd', swapCtrlCmd ? '1' : '0');
+    writeStorage('localStorage', 'picoframe.swapCtrlCmd', swapCtrlCmd ? '1' : '0');
     input?.releaseAll?.();
   };
   const getCurrent = () => session?.current;
@@ -733,7 +733,7 @@ function startViewer() {
     }
   });
 
-  const prefKey = () => 'tailremote.display.' + display.id;
+  const prefKey = () => 'picoframe.display.' + display.id;
   function save() {
     if (!display || !prefs) return;
     writeStorage('localStorage', prefKey(), JSON.stringify(prefs));
@@ -1183,7 +1183,7 @@ function startViewer() {
   let initialHideUntil = 0;
   const nativeToolbar = Boolean(window.__picoframeNativeToolbar);
   let nativeToolbarOpen = false;
-  let toolbarPinned = nativeToolbar ? false : readStorage('localStorage', 'tailremote.pinBar') === '1';
+  let toolbarPinned = nativeToolbar ? false : readStorage('localStorage', 'picoframe.pinBar') === '1';
   if (nativeToolbar) {
     document.body.classList.add('native-toolbar');
   }
@@ -1213,7 +1213,7 @@ function startViewer() {
   $('pinBarButton').onclick = () => {
     if (nativeToolbar) return;
     toolbarPinned = !toolbarPinned;
-    writeStorage('localStorage', 'tailremote.pinBar', toolbarPinned ? '1' : '0');
+    writeStorage('localStorage', 'picoframe.pinBar', toolbarPinned ? '1' : '0');
     refreshPin();
     restoreStageFocus($('pinBarButton'));
   };
@@ -1338,7 +1338,7 @@ function startViewer() {
         location.pathname.split('/')[1] === 'display'
           ? decodeURIComponent(location.pathname.split('/')[2] || '')
           : null;
-      const id = routeID ?? readStorage('localStorage', 'tailremote.lastDisplay');
+      const id = routeID ?? readStorage('localStorage', 'picoframe.lastDisplay');
       let next = host.displays.find((d) => d.id === id);
       const fellBackFromRoute = Boolean(routeID && !next);
       next ??= host.displays.find((d) => d.primary) || host.displays[0];
@@ -1461,14 +1461,14 @@ function startViewer() {
     if (prefs.codec === 'H264' && !hasH264) prefs.codec = 'auto';
     syncCursorBaked();
     save();
-    writeStorage('localStorage', 'tailremote.lastDisplay', display.id);
+    writeStorage('localStorage', 'picoframe.lastDisplay', display.id);
     const path = '/display/' + encodeURIComponent(display.id) + location.search;
     if (push) history.pushState(null, '', path);
     else if (location.pathname !== path) history.replaceState(null, '', path);
     document.title =
       host.displays.length > 1
-        ? host.name + ' · ' + display.name + ' · TailRemote'
-        : host.name + ' · TailRemote';
+        ? host.name + ' · ' + display.name + ' · PicoFrame'
+        : host.name + ' · PicoFrame';
     if (!touchViewer) zoom.setViewMode(prefs.view);
     setLabel('displayButton', display.name);
     $('displayButton').title = t('toolbar.displayTitle');

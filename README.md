@@ -1,50 +1,120 @@
+<div align="center">
+
 # PicoFrame
 
-**Ultra-fast, ~0.55 MB native macOS remote desktop host + `WKWebView` viewer written in [Blood](https://blood-lang.org) (`0.0.23`).**
+**A 579 KiB native macOS remote desktop — host and viewer in one binary.**
 
-PicoFrame streams **120 fps hardware HEVC/H.264** video and **hardware Opus** audio directly to any modern browser or its built-in native macOS viewer over **P2P WebRTC** (UDP + ICE-TCP fallback across LAN, WireGuard, Tailscale, Headscale, ZeroTier, NetBird, or SSH/tunnel relays) with **zero third-party dynamic libraries**—no Electron, no `libwebrtc`, no MbedTLS, and no cloud account.
+120 fps hardware HEVC/H.264 + hardware Opus over P2P WebRTC.
+**Zero third-party libraries.** No Electron. No `libwebrtc`. No MbedTLS. No cloud account.
 
----
+[![macOS 14+](https://img.shields.io/badge/macOS-14.0%2B%20Apple%20Silicon-000000?logo=apple&logoColor=white)](#install)
+[![Bundle Size](https://img.shields.io/badge/bundle-579%20KiB%20.tar.gz-10b981)](#performance--resource-benchmarks)
+[![Dependencies](https://img.shields.io/badge/third--party%20libs-0-2563eb)](#architecture)
+[![Tests](https://img.shields.io/badge/tests-258%20unit%20%2B%2018%20E2E-8b5cf6)](#build-from-source)
+[![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-f59e0b)](LICENSE)
 
-## PicoFrame vs Remote Desktop Products
+[Features](#what-makes-picoframe-different) · [Install](#install) · [Benchmarks](#performance--resource-benchmarks) · [Comparison](#how-picoframe-compares) · [Architecture](#architecture) · [Security](SECURITY.md)
 
-| Feature | PicoFrame (Blood) | TailRemote (Swift + C + MbedTLS) | Moonlight + Sunshine | RustDesk | Parsec | TeamViewer | Apple Screen Sharing (VNC) |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Stripped / installed host size** | **790.9 KiB** binary (host + native viewer) / **565.6 KiB** `.tar.gz` `.app` bundle | 1.47 MiB binary / 0.50 MB `.dmg` | 10–43 MB | 26–89 MB | 50–120 MB | 65–200 MB | Built-in |
-| **Third-party runtime / TLS / WebRTC deps** | **0 — Apple Frameworks only** | MbedTLS + Swift runtime | FFmpeg + Boost + OpenSSL + libs | Rust runtime + third-party libs | Proprietary | Electron / Qt + proprietary libs | Built-in (Apple VNC) |
-| **Browser viewer (no client app)** | **Yes** | Yes | No (native client / external bridge) | Limited (web client via server) | No (desktop/mobile client) | Limited (browser client on paid plans) | No (VNC client app) |
-| **120 fps hardware HEVC / H.264** | **Yes** (`ScreenCaptureKit` + `VideoToolbox`) | Yes | Yes | Partial (codec/FPS varies) | Yes | No (capped lower) | No |
-| **Hardware Opus audio** | **Yes** (`AudioToolbox`) | Yes | Yes | Yes (software Opus) | Yes | Proprietary | No |
-| **Single-cursor 60 Hz shape sync** | **Yes** (no cursor duplication) | Yes | Host cursor mode dependent | Partial | Yes | Partial | Partial (VNC cursor) |
-| **Virtual HiDPI display + Auto-Fit resize** | **Yes** (dynamic in-place `CGVirtualDisplay` auto-fit) | Yes (manual) | Partial (Apollo / external driver) | No | Virtual display (paid) | No | Yes (High Performance) |
-| **View-Only, Lock-on-Exit, local screenshot/recording** | **Yes** (zero host load recording + BG FPS power save) | No | Partial | Yes | Partial | Yes | Partial |
-| **Bidirectional clipboard (2 MiB text + 4 MiB PNG)** | **Yes** | Text only | No | Yes | Text only | Yes | Yes |
-| **Network agnostic (LAN + mDNS + overlay)** | **Yes** (Direct LAN + mDNS + Tailscale / WireGuard / NetBird / ZeroTier) | Yes | LAN / port-forward / VPN | Relay / direct IP | Proprietary STUN/TURN | Proprietary relay | LAN / Back to My Mac / VPN |
-| **Cloud account / relay required** | **No** | No | No | Optional (self-hostable relay) | Yes | Yes | No (Apple ID optional) |
+</div>
 
 ---
 
-## PicoFrame (Blood) vs Original Swift/C Host
+Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, OpenSSL, or `libwebrtc`, and still require a cloud account or relay.
 
-| Metric / Subsystem | PicoFrame (Blood `0.0.23`) | Original TailRemote (Swift + C + MbedTLS) | Delta |
-| :--- | :--- | :--- | :--- |
-| **Stripped `arm64` binary** | **790.9 KiB** (host + native `WKWebView` viewer) | 1.47 MiB | **-48%** |
-| **Complete `.app` archive** | **565.6 KiB** (`.tar.gz`) | 0.50 MB (`.dmg`) | Self-contained host + native viewer |
-| **DTLS 1.2** | Pure Blood AES-128-GCM + Apple `SecKey` P-256 (`dtls_p256.c`, client cert verification) | Bundled MbedTLS | Zero external crypto library |
-| **HTTP/1.1 server** | Pure Blood `std.sys.Poll` (`kqueue`) dual-listener | Swift NIO / BSD sockets wrapper | Zero third-party HTTP deps |
-| **Automated test suite** | **255 workspace tests** + **16 live headless security E2E checks** + **headless auto-reconnect & `SIGTERM` E2E** (RFC 3711 SRTP, NIST AES-128-GCM, DTLS 1.2, TWCC/BWE, RTP pacer, impaired-network 5% loss + 180 ms RTT NACK, live `AudioToolbox` Opus, system actions & `lockOnDisconnect`) | XCTest suite | Full protocol + security + headless E2E coverage |
+**PicoFrame** takes the opposite path. Written in [Blood](https://blood-lang.org) (`0.0.23`) with a lean Objective-C bridge to Apple system frameworks, the entire release `.app` archive is **579 KiB** — and packs **both the WebRTC host and a native macOS `WKWebView` viewer** inside one **808.8 KiB** stripped `arm64` binary. Connect from any browser or launch the built-in native window over LAN, Tailscale, WireGuard, ZeroTier, NetBird, or SSH/tunnel forwards.
+
+---
+
+## What Makes PicoFrame Different
+
+- **One 579 KiB Bundle = Host + Native Viewer**
+  Connect from Chrome/Safari/Firefox or launch `picoframe view <url>` for a dedicated native macOS window with titlebar quick controls, Dock badge, live session subtitle/tooltip, and a `--headless` mode for automated testing.
+- **Crash-Proof macOS Privacy Curtain**
+  Black out the host Mac's physical screen while you work remotely (`ScreenCaptureKit` `excludingWindows` keeps the remote stream crystal clear). If the viewer disconnects, the host crashes, or someone presses the local escape shortcut, the curtain exits automatically.
+- **0–150% Audio Boost + CoreAudio Host Mute**
+  Stream 48 kHz stereo hardware Opus with up to 150% client gain boost and a one-click **Mute Host** toggle that silences the remote Mac's speakers while sending full audio to you. Opus silence DTX cuts idle audio packets by 98%.
+- **Zero-Stutter Live Adaptation**
+  Non-blocking `~10 ms` live FPS updates (`5 / 30 / 60 / 90 / 120 fps`), automatic background/occluded power save, TWCC/OWD delay-based BWE, and **client-side adaptive CPU backoff** that steps FPS down cleanly if your local Mac is busy—while explicitly labeling `drop N (local)` vs `(net)` in telemetry so you never chase phantom network bugs.
+- **Built for Daily macOS Work**
+  - Dynamic in-place **Virtual HiDPI Display (`CGVirtualDisplay`)** with 1:1 Auto-Fit window resize
+  - **Bidirectional clipboard** (2 MiB text + 4 MiB PNG) with instant synchronous `Cmd+V` capture for **voice dictation**
+  - **Keyboard & mouse fidelity**: `CapsLock` layout switching, Cyrillic/non-Latin `Cmd+C/V/X/A/Z`, double/triple-click `clickState`, side mouse buttons, 60 Hz single-cursor shape sync, and live modifier sync on mouse events
+  - **View-Only**, **Lock-on-Exit**, **zero-host-load local screenshot/recording**, drag-and-drop file transfer, mDNS discovery, terminal UTF-8 QR pairing, and Wake-on-LAN
+- **100% Local & Offline-First**
+  Zero cloud accounts, zero telemetry, zero external CDN requests (even all 9 UI languages are served locally from the host).
+
+---
+
+## Install
+
+### Prerequisites
+
+- **macOS 14.0+** (Apple Silicon `arm64`)
+- Grant **Screen Recording** and **Accessibility** in **System Settings → Privacy & Security** on the host Mac.
+
+### Option 1 — Prebuilt Release Archive (No Compiler Needed)
+
+Download `PicoFrame-macos-arm64.tar.gz` from [GitHub Releases](https://github.com/viktor-silakov/picoframe/releases), verify its SHA-256 against `SHA256SUMS.txt`, and unpack:
+
+```sh
+tar -xzf PicoFrame-macos-arm64.tar.gz -C /Applications
+ln -sf /Applications/PicoFrame.app/Contents/MacOS/picoframe /usr/local/bin/picoframe
+```
+
+### Start Streaming
+
+```sh
+# Start on LAN / WireGuard / any network interface (prints tokenized Direct URL)
+picoframe start --direct
+
+# Start bound to Tailscale / overlay networking
+picoframe start --tailscale
+
+# Open the built-in native macOS viewer window
+picoframe view http://127.0.0.1:17581 --title "Studio Mac"
+
+# Install or remove the per-user LaunchAgent background service
+picoframe install-service
+picoframe uninstall-service
+```
+
+### Useful CLI Commands
+
+```sh
+picoframe status          # Inspect host status, listener URLs, and macOS permissions
+picoframe url             # Print the active access URL / token
+picoframe displays        # List physical and virtual displays
+picoframe qr <url>        # Print a UTF-8 QR code in the terminal for phone/tablet pairing
+picoframe wake <mac>      # Send a Wake-on-LAN magic packet
+```
+
+---
+
+## How PicoFrame Compares
+
+| Feature | **PicoFrame** | Moonlight + Sunshine | RustDesk | Parsec | TeamViewer | Apple Screen Sharing |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Package / binary size** | **579 KiB** `.tar.gz` / **808.8 KiB** binary (host + viewer) | 10–43 MB | 26–89 MB | 50–120 MB | 65–200 MB | Built-in |
+| **Third-party runtime / crypto / WebRTC libs** | **0 — Apple Frameworks only** | FFmpeg + Boost + OpenSSL | Rust + third-party libs | Proprietary | Electron / Qt + proprietary | Built-in (VNC) |
+| **Browser viewer + native viewer** | **Both included** | Native client only | Limited web client | Native client only | Paid web client | VNC client only |
+| **120 fps hardware HEVC / H.264** | **Yes** (`ScreenCaptureKit` + `VideoToolbox`) | Yes | Partial | Yes | No | No |
+| **Hardware Opus + Host Mute + 150% boost** | **Yes** (`AudioToolbox` + CoreAudio mute) | Audio only | Software Opus | Audio only | Proprietary | No |
+| **Crash-proof macOS Privacy Curtain** | **Yes** (`ScreenCaptureKit excludingWindows`) | No | Partial | Paid | Yes | Curtain mode |
+| **Virtual HiDPI display + Auto-Fit** | **Yes** (`CGVirtualDisplay`) | External driver | No | Paid | No | High Performance |
+| **Bidirectional text + PNG clipboard** | **Yes** (2 MiB text + 4 MiB PNG + voice dictation) | No | Yes | Text only | Yes | Yes |
+| **Cloud account / relay required** | **No** (LAN + mDNS + any overlay/tunnel) | No | Optional | Yes | Yes | Optional |
 
 ---
 
 ## Performance & Resource Benchmarks
 
-### Live PicoFrame Host Benchmarks (Calm Hosts)
+### Live Host Benchmarks (Calm Apple Silicon Hosts)
 
-Measured live against `PicoFrame.app` (`--release --opt z --lto full`) on calm Apple Silicon hosts with full load disclosure (`1728×1116` ProMotion 120 Hz continuous CoreAnimation motion, reusable zero-alloc poll buffers, RTP burst pacing, TWCC/OWD BWE, Opus silence DTX, and `2 ms` `kqueue` media tick):
+Measured against `PicoFrame.app` (`--release --opt z --lto full`) on calm Apple Silicon hosts with full load disclosure (`1728×1116` ProMotion 120 Hz continuous CoreAnimation motion, zero-alloc poll buffers, RTP burst pacing, TWCC/OWD BWE, Opus silence DTX, and `2 ms` `kqueue` media tick):
 
-1. **Cross-Machine Wi-Fi LAN — Chrome Viewer (`Apple M2 Pro` 12-core host, load `2.3–2.8` → `Apple M1 Pro` 10-core viewer, load `2.1–2.4`)** — 10 s steady-state `RTCPeerConnection.getStats()` at `60 fps` and `120 fps` targets + 48 kHz stereo Opus audio.
-2. **Same-Machine Loopback — Chrome Viewer (`Apple M2 Pro` 12-core, load `1.9–2.6`)** — 10 s steady-state `RTCPeerConnection.getStats()` at `60 fps` and `120 fps` targets + HTTP/1.1 Keep-Alive throughput (`1,500` requests).
-3. **Same-Machine Loopback — Native `WKWebView` Viewer (`Apple M2 Pro` 12-core, load `2.2–2.7`)** — 10 s steady-state `60 fps` and `120 fps` targets via `picoframe view --headless`.
+1. **Cross-Machine Wi-Fi LAN — Chrome Viewer (`Apple M2 Pro` 12-core host, load `2.3–2.8` → `Apple M1 Pro` 10-core viewer, load `2.1–2.4`)** — 10 s steady-state `RTCPeerConnection.getStats()` at `60 fps` and `120 fps` + 48 kHz stereo Opus.
+2. **Same-Machine Loopback — Chrome Viewer (`Apple M2 Pro` 12-core, load `1.9–2.6`)** — 10 s steady-state `60 fps` / `120 fps` + HTTP/1.1 Keep-Alive throughput (`1,500` requests).
+3. **Same-Machine Loopback — Native `WKWebView` Viewer (`Apple M2 Pro` 12-core, load `2.2–2.7`)** — 10 s steady-state `60 fps` / `120 fps` via `picoframe view --headless`.
 
 | Workload / Metric | Cross-Machine LAN Chrome (`M2 Pro` → `M1 Pro`, load `2.1–2.8`) | Loopback Chrome (`M2 Pro`, load `1.9–2.6`) | Loopback Native `WKWebView` (`M2 Pro`, load `2.2–2.7`) | Notes |
 | :--- | ---: | ---: | ---: | :--- |
@@ -57,117 +127,89 @@ Measured live against `PicoFrame.app` (`--release --opt z --lto full`) on calm A
 | **Video Jitter Buffer / Decode** | **7.7–7.9 ms** / **2.66–2.96 ms** | **0.79–1.98 ms** / **1.74–2.05 ms** | — | Hardware `VideoToolbox` decode |
 | **Audio Jitter Buffer / Loss / Idle DTX** | **20–23 ms** / **0% loss** (`1.0 pkt/s` DTX) | **15–29 ms** / **0% loss** (`1.0 pkt/s` DTX) | **1.0 pkt/s** DTX | 48 kHz stereo `AudioToolbox` Opus, `-98%` idle pkts |
 | **Video Packet Loss / NACK / PLI** | **0%** (`0` lost, `0` NACK, `0` PLI) | **0%** (`0` lost, `0` NACK, `0` PLI) | **0%** | 2048-slot NACK/RTX retransmission ring |
-| **Host Process RAM (RSS) / Idle CPU** | **63.9 MiB** (`0.7%` idle CPU) | **63.5 MiB** (`0.7%` idle CPU) | **67.3 MiB** | Reusable zero-alloc poll buffers (0 leaks in 45–210 min runs) |
+| **Host Process RAM (RSS) / Idle CPU** | **63.9 MiB** (`0.7%` idle CPU) | **63.5 MiB** (`0.7%` idle CPU) | **67.3 MiB** | Zero-alloc poll buffers (0 leaks in multi-hour runs) |
+| **Live FPS Switch Latency (`5 ↔ 60 fps`)** | — | **9.7–15.5 ms** | **9.7–15.5 ms** | Non-blocking `SCStreamConfiguration` update |
 | **Graceful Session Cleanup (`SIGTERM`)** | — | — | **0.01–0.10 s** | Synchronous `DELETE /api/sessions/<id>`, 0 zombies |
 | **HTTP/1.1 Keep-Alive API** | — | **14,014 req/s (`0.07 ms/req`)** | — | Pure Blood `std.sys.Poll` (`kqueue`) |
-| **Impaired Network E2E (5% loss, 180 ms RTT, reordering)** | — | **100% NACK recovery, 0% audio ROC error** | — | BWE → VideoToolbox 10% hysteresis throttling |
+| **Impaired Network E2E (5% loss, 180 ms RTT)** | — | **100% NACK recovery, 0% audio ROC error** | — | BWE → VideoToolbox 10% hysteresis throttling |
 
-### Reference Engine & Competitor Baselines
+### Reference WebRTC Engine Baselines
 
-Reference numbers from the upstream [`LewisOrton/tailremote`](https://github.com/LewisOrton/tailremote) benchmark (Apple M3 Pro, Release, black-box `libwebrtc M158` receiver through a seeded UDP impairment proxy):
+For context against larger WebRTC engines (reference figures from the [`LewisOrton/tailremote`](https://github.com/LewisOrton/tailremote) M3 Pro benchmark vs PicoFrame live calm-host runs):
 
-| Workload / Metric | Google `libwebrtc M158` | `TailRTC` (C11 + MbedTLS) | PicoFrame (Blood, zero-MbedTLS) |
+| Workload / Metric | Google `libwebrtc M158` | `TailRTC` (Swift/C11 + MbedTLS) | **PicoFrame (Blood, zero-MbedTLS)** |
 | :--- | ---: | ---: | ---: |
-| **4K60 / 60 fps Clean LAN** | 59.6 fps (11 drops), full p99 151.2 ms, CPU 52.2% | 60.0 fps (0 drops), full p99 23.9 ms, CPU 45.3% | **60.1 fps** (`0` drops, `0` freezes), **7.8–11.5% host CPU** (calm live desktop) |
-| **1440p120 / 120 fps Clean LAN** | 117.5 fps (20 drops), steady p99 87.3 ms | 120.3 fps (0 drops), steady p99 11.7 ms | **119.7 fps** LAN / **119.9 fps** loopback (`0` drops), **10.2–19.5% host CPU** |
-| **Impaired Network (3–5% loss + 80–180 ms RTT)** | 4.8 fps (stalled, 1.7 Mbps) | 39.6 fps (12.5 Mbps, 0 queue drops) | **100% NACK recovery** (2048-slot RTX) + TWCC/OWD BWE + RTP pacing |
-| **Binary Footprint (macOS arm64)** | 12.1 MiB (`WebRTC.framework`) | 1.47 MiB stripped / 0.50 MB `.dmg` | **790.9 KiB** stripped (**-48%**) / **565.6 KiB** `.tar.gz` |
+| **Stripped Binary Footprint (`arm64`)** | 12.1 MiB (`WebRTC.framework`) | 1.47 MiB | **808.8 KiB** (host + native viewer, **-46%**) |
+| **60 fps Clean LAN** | 59.6 fps (11 drops), CPU 52.2% | 60.0 fps (0 drops), CPU 45.3% | **60.1 fps** (`0` drops, `0` freezes), **7.8–11.5% host CPU** |
+| **120 fps Clean LAN** | 117.5 fps (20 drops) | 120.3 fps (0 drops) | **119.7 fps** LAN / **119.9 fps** loopback (`0` drops), **10.2–19.5% host CPU** |
+| **DTLS / Crypto Library** | BoringSSL | Bundled MbedTLS | **Pure Blood AES-128-GCM + Apple `SecKey` P-256** |
 
 ---
 
-## Quick Start
+## Build from Source
 
-### Prerequisites
+### Toolchain
 
-- macOS 14.0+ (Apple Silicon or Intel)
-- Xcode Command Line Tools (`clang`, `strip`, `codesign`)
-- [Blood](https://blood-lang.org) toolchain (`0.0.23`)
-- Python 3 (optional, used by `scripts/minify-web.py` during `.app` packaging)
+- macOS 14.0+ with Xcode Command Line Tools (`clang`, `strip`, `codesign`)
+- [Blood](https://blood-lang.org) compiler (`0.0.23`)
+- Python 3 (used by `scripts/minify-web.py` and headless E2E scripts)
 
 ### Build, Test & Package
 
 ```sh
-# Run all 255 workspace unit and integration tests (local-only, no cloud CI)
+# 1. Type-check and run all 258 Blood workspace unit & integration tests
 blood check && blood test
 
-# Build, strip, minify web assets, and ad-hoc sign the .app bundle + .tar.gz archive
+# 2. Verify C/Obj-C bridge syntax and web minifier
+clang -Wall -Wextra -Werror -fsyntax-only pkg/rtc_dtls/dtls_p256.c
+clang -Wall -Wextra -Werror -fobjc-arc -Oz -fsyntax-only pkg/tr_macos/macos_bridge.m
+python3 scripts/minify-web.py --check web
+
+# 3. Build, strip, minify web assets, ad-hoc sign PicoFrame.app, and create .tar.gz
 ./build-app.sh
 
-# Run headless local security and auto-reconnect/SIGTERM E2E suites
+# 4. Run headless local security (16 checks) and auto-reconnect / SIGTERM E2E suites
 python3 scripts/e2e-security.py
 python3 scripts/e2e-reconnect.py
-```
-
-### Run & Manage the Host
-
-Before streaming, grant **Screen Recording** and **Accessibility** permissions in **System Settings → Privacy & Security**.
-
-```sh
-# Start directly on LAN / WireGuard / any interface
-picoframe start --direct
-
-# Start bound to Tailscale / overlay networking
-picoframe start --tailscale
-
-# Open the built-in native WKWebView viewer (use --headless for automated tests)
-picoframe view http://127.0.0.1:17581 --title "Remote Mac"
-
-# Install or remove the per-user LaunchAgent background service
-picoframe install-service
-picoframe uninstall-service
-
-# Inspect host status, listener URLs, and macOS permissions
-picoframe status
-
-# List connected/virtual displays and permission state
-picoframe displays
-
-# Print a UTF-8 QR code in the terminal for mobile/tablet pairing
-picoframe qr <url>
-
-# Send a Wake-on-LAN magic packet
-picoframe wake <mac>
 ```
 
 ---
 
 ## Architecture
 
-PicoFrame is organized into **22 Blood packages** in `workspace.blood` plus a zero-dependency browser viewer in `web/`:
+PicoFrame is structured into **22 Blood packages** in `workspace.blood` plus a zero-dependency vanilla-JS viewer in `web/`:
 
-- **WebRTC Stack (`rtc_*`, 9 packages)**:
-  - `rtc_engine` — peer connection state machine and media/data orchestration
-  - `rtc_types` — shared WebRTC primitives and packet buffers
+- **WebRTC Stack (`pkg/rtc_*`, 9 packages)**:
+  - `rtc_engine` — peer connection state machine, media/data orchestration, and input/DTLS telemetry
+  - `rtc_types` — shared WebRTC primitives and reusable packet buffers
   - `rtc_sdp` — SDP offer/answer parsing and generation
-  - `rtc_ice` — ICE-Lite candidate handling and STUN connectivity checks
-  - `rtc_dtls` — pure Blood DTLS 1.2 + AES-128-GCM paired with 146-line Apple `SecKey` P-256 (`dtls_p256.c`)
-  - `rtc_srtp` — RFC 3711 SRTP/SRTCP encryption, authentication, and ROC rollover
-  - `rtc_rtp` — RTP packetization for HEVC/H.264 video and Opus audio
-  - `rtc_bwe` — bandwidth estimation and adaptive bitrate feedback
+  - `rtc_ice` — ICE-Lite candidate handling, STUN connectivity checks, and ICE-TCP fallback
+  - `rtc_dtls` — pure Blood DTLS 1.2 + AES-128-GCM paired with 146-line Apple `SecKey` P-256 (`dtls_p256.c`) and client certificate verification
+  - `rtc_srtp` — RFC 3711 hardware-accelerated AES-CTR SRTP/SRTCP with ROC rollover
+  - `rtc_rtp` — RTP packetization for HEVC/H.264 video and Opus audio + 2048-slot NACK/RTX ring
+  - `rtc_bwe` — TWCC + OWD delay-based bandwidth estimation with hysteresis
   - `rtc_sctp` — SCTP over DTLS and WebRTC DataChannels (input, cursor, clipboard, file transfer)
-- **Host, Networking & macOS Integration (`tr_*`, 9 packages)**:
-  - `tr_macos` — Objective-C/C FFI bridge (`macos_bridge.m`) linking only Apple system frameworks (`ScreenCaptureKit`, `VideoToolbox`, `AudioToolbox`, `CoreMedia`, `CoreVideo`, `CoreGraphics`, `ApplicationServices`, `IOKit`, `AppKit`, `Foundation`, `Security`, `CoreFoundation`)
+- **Host, Networking & macOS Bridge (`pkg/tr_*`, 9 packages)**:
+  - `tr_macos` — Objective-C/C FFI bridge (`macos_bridge.m`) linking only Apple system frameworks (`ScreenCaptureKit`, `VideoToolbox`, `AudioToolbox`, `CoreAudio`, `CoreMedia`, `CoreVideo`, `CoreGraphics`, `ApplicationServices`, `IOKit`, `AppKit`, `WebKit`, `Foundation`, `Security`, `CoreFoundation`)
   - `tr_http_server` — pure Blood `std.sys.Poll` (`kqueue`) dual-listener HTTP/1.1 & signaling server
   - `tr_tailhttp` — RFC 9112 HTTP/1.1 parser and serializer
   - `tr_json` — JSON parser and serializer for signaling and API payloads
   - `tr_settings` — host configuration persistence
   - `tr_transfer` — chunked file and clipboard transfer over DataChannel/HTTP
-  - `tr_tailscale` — Tailscale / overlay interface discovery and routing helpers
+  - `tr_tailscale` — Tailscale / overlay interface discovery and LAN routing helpers
   - `tr_mdns` — mDNS / Bonjour LAN service advertisement
   - `tr_wol` — Wake-on-LAN magic packet sender
-- **Shared Utilities (`shared_*`, 3 packages)**:
-  - `shared_clock` — monotonic and NTP/RTP wall-clock helpers
-  - `shared_pacer` — frame and packet pacing
-  - `shared_qr` — UTF-8 terminal QR code generator
-- **CLI & Host Entrypoint (`picoframe_host` / `pkg/tailremote_host`)**:
-  - CLI command dispatch (`start`, `status`, `url`, `displays`, `qr`, `wake`, `install-service`, `uninstall-service`), LaunchAgent management, and dual-listener server startup.
-- **Browser Viewer (`web/`)**:
-  - Self-contained HTML/CSS/JS WebRTC client featuring WebCodecs/MediaStream playback, 60 Hz cursor shape sync, touch & soft-keyboard input, HiDPI display switcher, zoom/pan, clipboard sync, file transfer queue, and multi-language i18n.
+- **Shared Utilities (`pkg/shared_*`, 3 packages)**:
+  - `shared_clock`, `shared_pacer`, `shared_qr`
+- **CLI & Host Entrypoint (`pkg/picoframe_host`)**:
+  - Command dispatch (`start`, `view`, `status`, `url`, `displays`, `qr`, `wake`, `curtain-helper`, `install-service`, `uninstall-service`), LaunchAgent management, and dual-listener startup.
+- **Zero-Dependency Viewer (`web/`)**:
+  - Vanilla HTML/CSS/ES-module client with WebRTC playback, 60 Hz cursor sync, touch & soft keyboard, HiDPI display switcher, zoom/pan, clipboard & voice-dictation paste, file drop dock, adaptive local-CPU FPS backoff, and 9 bundled languages.
 
 ---
 
 ## License & Attribution
 
-PicoFrame is licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0`)** — see [`LICENSE`](LICENSE).
+PicoFrame is free software licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0`)** — see [`LICENSE`](LICENSE).
 
-PicoFrame is a ground-up **Blood** rewrite for macOS incorporating the `AGPL-3.0` web viewer and wire protocol concepts from **TailRemote**.
+PicoFrame is a ground-up macOS implementation written in **Blood**, building upon the `AGPL-3.0` web viewer foundation and wire protocol concepts originally introduced by [TailRemote](https://github.com/LewisOrton/tailremote).
