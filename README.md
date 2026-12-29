@@ -29,7 +29,7 @@ Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, Ope
 curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash
 ```
 
-![Two remote Macs side by side: copy a color on one, paste it on the other, then resize the remote display by dragging the window edge](assets/picoframe-readme-loop.gif)
+![The whole PicoFrame download is 579 KiB, smaller than a 1,447 KiB screenshot it took. Then a live remote session at 115–118 fps](assets/picoframe-readme-loop.gif)
 
 ---
 
