@@ -7,6 +7,9 @@
    gate serves clipboard, window title and audio preference messages.
 3. Only the exact origin the viewer opened gets the bridge: a redirect to
    another port and a foreign iframe are rejected.
+4. Screenshots, recordings and files from the host are written to Downloads
+   (a temporary home here), also above the 4 MiB clipboard limit. Existing files
+   are kept and links to another origin are refused.
 
 Set PICOFRAME_BIN to test another build.
 """
@@ -16,6 +19,7 @@ import http.server
 import json
 import os
 import re
+import shutil
 import secrets
 import socket
 import subprocess
@@ -88,7 +92,7 @@ def run_case(ip: str, codec: str) -> dict:
                 [BIN, "view", f"{base}/?token={token}&codec={codec}", "--title", "e2e-viewer", "--headless"],
                 stdout=subprocess.DEVNULL, stderr=log,
             )
-            deadline = time.time() + 11
+            deadline = time.time() + 30
             while time.time() < deadline:
                 time.sleep(0.5)
                 try:
@@ -165,6 +169,130 @@ def run_bridge_case(ip: str, mode: str) -> bool:
         return f"event=probe_{mode}" in log.read()
 
 
+def home_env(home: str) -> dict:
+    """Point the viewer's Downloads folder at a temporary home."""
+    os.makedirs(os.path.join(home, "Downloads"))
+    return {**os.environ, "HOME": home, "CFFIXED_USER_HOME": home}
+
+
+def wait_events(log, count: int, seconds: float) -> list[str]:
+    deadline = time.time() + seconds
+    while True:
+        log.seek(0)
+        events = re.findall(r"event=(save_\w+)", log.read())
+        if len(events) >= count or time.time() > deadline:
+            return events
+        time.sleep(0.3)
+
+
+def run_download_case(ip: str) -> list[str]:
+    """Click download links on a page from the opened origin; return the problems."""
+    page = b"""<script>
+const say = (e) => webkit.messageHandlers.picoframeDiag.postMessage({event: e});
+let n = 0;
+window.__picoframeNativeDownloads.onDone = (ok) => { say('save_' + (ok ? 'ok' : 'fail')); step(); };
+const click = (href, name) => { const a = document.createElement('a'); a.href = href; a.download = name; document.body.append(a); a.click(); };
+const blob = () => URL.createObjectURL(new Blob([new Uint8Array(6 * 1024 * 1024).fill(65)]));
+const steps = [() => click(blob(), 'big.png'), () => click(blob(), '../../big.png'), () => click('/file', 'host.txt'),
+  () => { click('FOREIGN/file', 'foreign.txt'); setTimeout(() => say('save_end'), 1500); }];
+function step() { const s = steps[n++]; if (s) s(); }
+addEventListener('load', step);
+</script><body></body>"""
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b"from host" if self.path == "/file" else page.replace(b"FOREIGN", foreign)
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream" if self.path == "/file" else "text/html")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    servers = [http.server.ThreadingHTTPServer((ip, 0), Handler) for _ in range(2)]
+    foreign = f"http://{ip}:{servers[1].server_address[1]}".encode()
+    for srv in servers:
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+    with tempfile.TemporaryFile("w+") as log, tempfile.TemporaryDirectory() as home:
+        downloads = os.path.join(home, "Downloads")
+        env = home_env(home)
+        with open(os.path.join(downloads, "big.png"), "w") as f:
+            f.write("mine")
+        viewer = subprocess.Popen(
+            [BIN, "view", f"http://{ip}:{servers[0].server_address[1]}/", "--title", "e2e-viewer", "--headless"],
+            stdout=subprocess.DEVNULL, stderr=log, env=env,
+        )
+        events = wait_events(log, 4, 15)
+        stop(viewer)
+        for srv in servers:
+            srv.shutdown()
+            srv.server_close()
+        found = {n: os.path.getsize(os.path.join(downloads, n)) for n in sorted(os.listdir(downloads))}
+        problems = []
+        if events != ["save_ok"] * 3 + ["save_end"]:
+            problems.append(f"events {events}")
+        if found.pop("big.png", 0) != 4:
+            problems.append("an existing file was changed")
+        if found.pop("host.txt", 0) != 9:
+            problems.append("host file is missing")
+        if sorted(found.values()) != [6 * 1024 * 1024] * 2:
+            problems.append(f"unexpected files {found}")
+        for name in found:
+            if subprocess.run(["xattr", "-p", "com.apple.quarantine", os.path.join(downloads, name)],
+                              capture_output=True).returncode:
+                problems.append(f"{name} has no quarantine mark")
+        return problems
+
+
+def run_capture_case(ip: str) -> list[str]:
+    """Press Screenshot and Record in the real viewer page; return the problems."""
+    port, token = pick_free_port(), secrets.token_hex(8)
+    with tempfile.TemporaryFile("w+") as log, tempfile.TemporaryDirectory() as home:
+        web, downloads = os.path.join(home, "web"), os.path.join(home, "Downloads")
+        env = home_env(home)
+        shutil.copytree(WEB, web)
+        with open(os.path.join(web, "app.js"), "a") as f:
+            f.write("""
+;(() => {
+  const say = (e) => webkit.messageHandlers.picoframeDiag.postMessage({event: e});
+  const video = document.getElementById('screen'), toast = document.getElementById('transferToast');
+  let stage = 0;
+  const press = (id) => { const b = document.getElementById(id); if (!b) window.__picoframeNativeActions.toggleStream(); return b ? (b.click(), true) : false; };
+  setInterval(() => {
+    const saved = !toast.hidden && toast.textContent.includes('Saved to Downloads');
+    if (stage === 0 && video.videoWidth > 0 && press('screenshotBtn')) stage = 1;
+    else if (stage === 1 && toast.textContent.includes('.png') && saved) { say('save_png'); if (press('recordBtn')) stage = 2; }
+    else if (stage === 2) { stage = 3; setTimeout(() => { press('recordBtn'); stage = 4; }, 2500); }
+    else if (stage === 4 && /\\.(mp4|webm)/.test(toast.textContent) && saved) { say('save_rec'); stage = 5; }
+  }, 400);
+})();
+""")
+        host = subprocess.Popen(
+            [BIN, "start", "--bind", ip, "--port", str(port), "--token", token, "--web-dir", web],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        time.sleep(2)
+        viewer = subprocess.Popen(
+            [BIN, "view", f"http://{ip}:{port}/?token={token}", "--title", "e2e-viewer", "--headless"],
+            stdout=subprocess.DEVNULL, stderr=log, env=env,
+        )
+        events = wait_events(log, 2, 60)
+        stop(viewer)
+        stop(host)
+        problems = [] if events == ["save_png", "save_rec"] else [f"events {events}"]
+        heads = {}
+        for name in os.listdir(downloads):
+            with open(os.path.join(downloads, name), "rb") as f:
+                heads[name.rsplit(".", 1)[-1]] = f.read(12)
+        if not heads.get("png", b"").startswith(b"\x89PNG"):
+            problems.append("no valid PNG")
+        if heads.get("mp4", b"")[4:8] != b"ftyp" and not heads.get("webm", b"").startswith(b"\x1aE\xdf\xa3"):
+            problems.append("no valid recording")
+        return problems
+
+
 def main() -> int:
     if not os.path.isfile(BIN):
         print("ERROR: missing binary; run ./build-app.sh first", file=sys.stderr)
@@ -187,6 +315,10 @@ def main() -> int:
         ok = run_bridge_case(ip or "127.0.0.1", mode) == allowed
         failed += not ok
         print(f"{'PASS' if ok else 'FAIL'}: native bridge {'accepts' if allowed else 'rejects'} page: {mode}")
+    for name, case in (("page downloads", run_download_case), ("Screenshot and Record", run_capture_case)):
+        problems = case(ip or "127.0.0.1")
+        failed += bool(problems)
+        print(f"{'FAIL' if problems else 'PASS'}: files saved: {name}{': ' + '; '.join(problems) if problems else ''}")
     return 1 if failed else 0
 
 

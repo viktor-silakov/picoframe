@@ -243,7 +243,16 @@ function startViewer() {
     return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
   }
 
-  function triggerBlobDownload(blob, filename) {
+  // The native viewer writes the file itself and reports the real result.
+  if (window.__picoframeNativeDownloads) {
+    window.__picoframeNativeDownloads.onDone = (ok, name) =>
+      transfer?.showToast?.(ok ? `Saved to Downloads: ${name}` : 'Could not save the file', 3000);
+  }
+
+  function saveBlob(blob, filename, doneText, oldViewerText) {
+    // Older native viewers cannot save files.
+    const native = window.__picoframeNativeDownloads;
+    if (!native) transfer?.showToast?.(window.__picoframeNativeClipboard ? oldViewerText : doneText, 2200);
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
@@ -283,8 +292,9 @@ function startViewer() {
         await navigator.clipboard.write([new ClipboardItem({ 'image/png': blob })]);
       }
     } catch {}
-    triggerBlobDownload(blob, `picoframe-${timestampSuffix()}.png`);
-    transfer?.showToast?.('Screenshot saved', 2200);
+    saveBlob(blob, `picoframe-${timestampSuffix()}.png`, 'Screenshot saved',
+      // The native clipboard takes PNGs up to 4 MiB.
+      blob.size > 4 * 1024 * 1024 ? 'Update PicoFrame on this Mac to save files' : 'Screenshot copied to the clipboard');
   }
 
   let recorder = null;
@@ -403,8 +413,7 @@ function startViewer() {
       if (savedChunks.length > 0) {
         const blob = new Blob(savedChunks, { type: savedMime });
         if (blob.size > 0) {
-          triggerBlobDownload(blob, `picoframe-${timestampSuffix()}.${savedExt}`);
-          transfer?.showToast?.('Recording saved', 2200);
+          saveBlob(blob, `picoframe-${timestampSuffix()}.${savedExt}`, 'Recording saved', 'Update PicoFrame on this Mac to save files');
         }
       }
     };
