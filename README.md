@@ -60,12 +60,17 @@ Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, Ope
 
 ### Option 1 — Prebuilt Release Archive (No Compiler Needed)
 
-Download `PicoFrame-macos-arm64.tar.gz` from [GitHub Releases](https://github.com/viktor-silakov/picoframe/releases), verify its SHA-256 against `SHA256SUMS.txt`, and unpack:
+Install directly via `curl` from [GitHub Releases](https://github.com/viktor-silakov/picoframe/releases) (recommended on macOS — `v0.1.0` is ad-hoc signed, so downloading with `curl` avoids browser quarantine flags):
 
 ```sh
+curl -fLO https://github.com/viktor-silakov/picoframe/releases/download/v0.1.0/PicoFrame-macos-arm64.tar.gz
+curl -fLO https://github.com/viktor-silakov/picoframe/releases/download/v0.1.0/SHA256SUMS.txt
+shasum -a 256 -c SHA256SUMS.txt
 tar -xzf PicoFrame-macos-arm64.tar.gz -C /Applications
 ln -sf /Applications/PicoFrame.app/Contents/MacOS/picoframe /usr/local/bin/picoframe
 ```
+
+> **Note on signing:** `v0.1.0` is ad-hoc signed (not Apple-notarized yet). If you downloaded the archive with a browser and macOS blocks launch, run `xattr -dr com.apple.quarantine /Applications/PicoFrame.app` or build from source below.
 
 ### Start Streaming
 
