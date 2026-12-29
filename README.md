@@ -12,7 +12,7 @@
 [![macOS 14+](https://img.shields.io/badge/macOS-14.0%2B%20Apple%20Silicon-000000?logo=apple&logoColor=white)](#install)
 [![Bundle Size](https://img.shields.io/badge/bundle-579%20KiB%20.tar.gz-10b981)](#performance--resource-benchmarks)
 [![Dependencies](https://img.shields.io/badge/third--party%20libs-0-2563eb)](#architecture)
-[![Tests](https://img.shields.io/badge/tests-258%20unit%20%2B%2018%20E2E-8b5cf6)](#build-from-source)
+[![Tests](https://img.shields.io/badge/tests-259%20unit%20%2B%2024%20E2E-8b5cf6)](#build-from-source)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-f59e0b)](LICENSE)
 
 [Features](#what-makes-picoframe-different) · [Install](#install) · [Benchmarks](#performance--resource-benchmarks) · [Comparison](#how-picoframe-compares) · [Architecture](#architecture) · [Security](SECURITY.md)
@@ -24,6 +24,12 @@
 Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, OpenSSL, or `libwebrtc`, and still require a cloud account or relay.
 
 **PicoFrame** takes the opposite path. Written in [Blood](https://blood-lang.org) (`0.0.23`) with a lean Objective-C bridge to Apple system frameworks, the entire release `.app` archive is **579 KiB** — and packs **both the WebRTC host and a native macOS `WKWebView` viewer** inside one **808.8 KiB** stripped `arm64` binary. Connect from any browser or launch the built-in native window over LAN, Tailscale, WireGuard, ZeroTier, NetBird, or SSH/tunnel forwards.
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash
+```
+
+![Two remote Macs side by side: copy a color on one, paste it on the other, then resize the remote display by dragging the window edge](assets/picoframe-readme-loop.gif)
 
 ---
 
@@ -39,6 +45,9 @@ Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, Ope
   Stream 48 kHz stereo hardware Opus with up to 150% client gain boost and a one-click **Mute Host** toggle that silences the remote Mac's speakers while sending full audio to you. Opus silence DTX cuts idle audio packets by 98%.
 - **Zero-Stutter Live Adaptation**
   Non-blocking `~10 ms` live FPS updates (`5 / 30 / 60 / 90 / 120 fps`), automatic background/occluded power save, TWCC/OWD delay-based BWE, and **client-side adaptive CPU backoff** that steps FPS down cleanly if your local Mac is busy—while explicitly labeling `drop N (local)` vs `(net)` in telemetry so you never chase phantom network bugs.
+
+  ![Switching a live session from 30 to 120 fps, shown by the built-in Stats HUD](assets/picoframe-fps-loop.gif)
+
 - **Built for Daily macOS Work**
   - Dynamic in-place **Virtual HiDPI Display (`CGVirtualDisplay`)** with 1:1 Auto-Fit window resize
   - **Bidirectional clipboard** (2 MiB text + 4 MiB PNG) with instant synchronous `Cmd+V` capture for **voice dictation**
@@ -58,19 +67,36 @@ Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, Ope
 - **macOS 14.0+** (Apple Silicon `arm64`)
 - Grant **Screen Recording** and **Accessibility** in **System Settings → Privacy & Security** on the host Mac.
 
-### Option 1 — Prebuilt Release Archive (No Compiler Needed)
-
-Install directly via `curl` from [GitHub Releases](https://github.com/viktor-silakov/picoframe/releases) (recommended on macOS — `v0.1.0` is ad-hoc signed, so downloading with `curl` avoids browser quarantine flags):
+### Install or Update
 
 ```sh
-curl -fLO https://github.com/viktor-silakov/picoframe/releases/download/v0.1.0/PicoFrame-macos-arm64.tar.gz
-curl -fLO https://github.com/viktor-silakov/picoframe/releases/download/v0.1.0/SHA256SUMS.txt
+curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash
+```
+
+[`install.sh`](install.sh) downloads the latest release, verifies its SHA-256 checksum, puts `PicoFrame.app` in `/Applications` and links the `picoframe` command. It does not use `sudo`. Run it again to update.
+
+```sh
+# Install a specific version
+curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | PICOFRAME_VERSION=v0.1.1 bash
+
+# Uninstall
+curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash -s -- --uninstall
+```
+
+<details>
+<summary>Manual install</summary>
+
+```sh
+curl -fLO https://github.com/viktor-silakov/picoframe/releases/latest/download/PicoFrame-macos-arm64.tar.gz
+curl -fLO https://github.com/viktor-silakov/picoframe/releases/latest/download/SHA256SUMS.txt
 shasum -a 256 -c SHA256SUMS.txt
 tar -xzf PicoFrame-macos-arm64.tar.gz -C /Applications
 ln -sf /Applications/PicoFrame.app/Contents/MacOS/picoframe /usr/local/bin/picoframe
 ```
 
-> **Note on signing:** `v0.1.0` is ad-hoc signed (not Apple-notarized yet). If you downloaded the archive with a browser and macOS blocks launch, run `xattr -dr com.apple.quarantine /Applications/PicoFrame.app` or build from source below.
+</details>
+
+> **Note on signing:** releases are ad-hoc signed (not Apple-notarized yet). Downloads made with `curl` are not quarantined. If you downloaded the archive with a browser and macOS blocks launch, run `xattr -dr com.apple.quarantine /Applications/PicoFrame.app`. After an update macOS may ask for Screen Recording and Accessibility again.
 
 ### Start Streaming
 
@@ -170,7 +196,7 @@ For context against larger WebRTC engines (reference figures from the [`LewisOrt
 ### Build, Test & Package
 
 ```sh
-# 1. Type-check and run all 258 Blood workspace unit & integration tests
+# 1. Type-check and run all 259 Blood workspace unit & integration tests
 blood check && blood test
 
 # 2. Verify C/Obj-C bridge syntax and web minifier
@@ -181,9 +207,13 @@ python3 scripts/minify-web.py --check web
 # 3. Build, strip, minify web assets, ad-hoc sign PicoFrame.app, and create .tar.gz
 ./build-app.sh
 
-# 4. Run headless local security (16 checks) and auto-reconnect / SIGTERM E2E suites
+# 4. Run headless local security (16 checks), auto-reconnect / SIGTERM, and native viewer (6 checks) E2E suites
 python3 scripts/e2e-security.py
 python3 scripts/e2e-reconnect.py
+python3 scripts/e2e-viewer.py
+
+# 5. Test install.sh offline against the local build
+./scripts/test-install.sh
 ```
 
 ---
