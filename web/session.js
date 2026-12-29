@@ -16,6 +16,8 @@ import { readInboundVideoDiag, summarizeRtcStats } from './rtc-stats.js';
 const AUTO_RECONNECT_DELAYS = [250, 500, 1000, 2000, 3500, 5000];
 const AUTO_RECONNECT_STEADY_DELAY_MS = 5000;
 const AUTO_RECONNECT_MAX_MS = 120000;
+// After that, only ask the host for its status until it answers again.
+const HOST_WATCH_MS = 15000;
 const ALLOWED_CURSOR_SHAPES = new Set([
   'default', 'none', 'text', 'vertical-text', 'pointer',
   'ew-resize', 'ns-resize', 'nwse-resize', 'nesw-resize',
@@ -58,6 +60,8 @@ export function initSession({
   scheduleHide,
   onFirstFrame,
   onDisplayChange,
+  onDisplayGone,
+  onHostBack,
   onSessionReady,
   getInput,
   getTransfer,
@@ -79,6 +83,8 @@ export function initSession({
   let autoReconnectAttempts = 0;
   let autoReconnectStartedAt = 0;
   let pendingReconnect = false;
+  let hostWatchTimer = null;
+  let displayGoneHandled = false;
   let suppressAutoReconnect = false;
   let startupRecoveryAttempts = 0;
   let hevcAutoFallback = false;
@@ -144,11 +150,41 @@ export function initSession({
     autoReconnectTimer = null;
     clearTimeout(disconnectTimer);
     disconnectTimer = null;
+    clearInterval(hostWatchTimer);
+    hostWatchTimer = null;
     pendingReconnect = false;
     if (resetAttempts) {
       autoReconnectAttempts = 0;
       autoReconnectStartedAt = 0;
     }
+  }
+
+  async function checkHost() {
+    const watch = hostWatchTimer;
+    const waiting = () => watch !== null && watch === hostWatchTimer && document.visibilityState === 'visible'
+      && !ov()?.hostUpdating && $('unlockForm').hidden && $('authForm').hidden;
+    if (!waiting()) return;
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), 5000);
+    try {
+      await api('/api/status', 'GET', undefined, { signal: abort.signal });
+    } catch (error) {
+      if (!error.status || error.status >= 500) return;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!waiting()) return;
+    clearAutoReconnect(true);
+    onHostBack?.();
+  }
+
+  function watchHost() {
+    clearInterval(hostWatchTimer);
+    hostWatchTimer = setInterval(checkHost, HOST_WATCH_MS);
+    const host = getHost();
+    if (!host?.name) return;
+    $('connectionSub').textContent = t('conn.connectingTo', { name: host.name });
+    $('connectionSub').hidden = false;
   }
 
   function scheduleAutoReconnect(fallbackMessage) {
@@ -172,7 +208,8 @@ export function initSession({
         context: 'Web Viewer reconnect',
         error: fallbackMessage || 'Auto-reconnect exhausted',
       });
-      return false;
+      watchHost();
+      return true;
     }
     autoReconnectAttempts++;
     const host = getHost();
@@ -872,6 +909,7 @@ export function initSession({
         lastIceState = pc.iceConnectionState || lastIceState;
         if (pc.connectionState === 'connected') {
           clearAutoReconnect(true);
+          displayGoneHandled = false;
           if (!video.srcObject && stream.getVideoTracks().length > 0) video.srcObject = stream;
           ensureVideoPlaying();
           scheduleFirstFrameWatchdog();
@@ -1007,6 +1045,9 @@ export function initSession({
         ov()?.showConnection(t('conn.reverseControl', { name: host.name }), true);
         $('reconnect').hidden = $('addVirtualButton').hidden = true;
         $('switchDirection').hidden = $('keepDirection').hidden = false;
+      } else if (error.code === 'DISPLAY_NOT_FOUND' && onDisplayGone && !displayGoneHandled) {
+        displayGoneHandled = true;
+        onDisplayGone();
       } else if (error.status && error.status >= 400 && error.status < 500) {
         suppressAutoReconnect = true;
         clearAutoReconnect(true);
@@ -1059,6 +1100,7 @@ export function initSession({
   };
 
   const recoverConnection = (event) => {
+    void checkHost();
     if (event?.type === 'visibilitychange') current?.resetPresentationWatchdog?.();
     if (document.visibilityState !== 'visible' || ov()?.hostUpdating || suppressAutoReconnect || !getDisplay()) return;
     const state = current?.pc?.connectionState;
@@ -1113,6 +1155,7 @@ export function initSession({
 
   let lastFocusRefreshAt = 0;
   const onWindowFocus = (fromOcclusion = false) => {
+    void checkHost();
     if (ov()?.hostUpdating || suppressAutoReconnect || !getDisplay()) return;
     const state = current?.pc?.connectionState;
     if (pendingReconnect || !current || state === 'disconnected' || state === 'failed' || state === 'closed') {
@@ -1148,6 +1191,7 @@ export function initSession({
       if (current?.id) notifyNativeSession(current.id, name);
     },
     stopSession,
+    watchHost,
     connect,
     onWindowFocus,
     retireOnPageHide,
