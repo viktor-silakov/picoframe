@@ -23,11 +23,12 @@ cleanup() { if [[ -n "$STAGE" ]]; then rm -rf "$STAGE"; fi; }
 trap cleanup EXIT
 
 check_system() {
+    # Absolute paths: /usr/sbin can be missing from PATH in ssh or minimal shells.
     [[ "$(uname -s)" == "Darwin" ]] || die "PicoFrame runs on macOS only."
     # uname -m says x86_64 under Rosetta, so ask the kernel.
-    [[ "$(sysctl -n hw.optional.arm64 2>/dev/null || true)" == "1" ]] || die "PicoFrame needs a Mac with Apple Silicon."
+    [[ "$(/usr/sbin/sysctl -n hw.optional.arm64 2>/dev/null || true)" == "1" ]] || die "PicoFrame needs a Mac with Apple Silicon."
     local version
-    version="$(sw_vers -productVersion)"
+    version="$(/usr/bin/sw_vers -productVersion)"
     [[ "${version%%.*}" -ge 14 ]] || die "PicoFrame needs macOS 14 or newer. This Mac has $version."
 }
 

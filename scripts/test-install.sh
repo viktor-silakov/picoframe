@@ -21,6 +21,9 @@ check "signature is valid" 'codesign --verify --deep --strict "$APP"'
 touch "$APP/old-file"
 run; check "update replaces the old app" '[[ ! -e "$APP/old-file" ]] && grep -q "restart it" "$T/out"'
 
+PATH=/usr/bin:/bin run && short=1 || short=0
+check "works when /usr/sbin is not in PATH" '[[ $short == 1 ]] && grep -q "^Installed" "$T/out"'
+
 touch "$APP/keep"
 printf 'x' >> "$T/rel/$ASSET"
 if run; then bad=0; else bad=1; fi
