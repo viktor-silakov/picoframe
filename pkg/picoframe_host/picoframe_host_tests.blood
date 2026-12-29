@@ -1342,6 +1342,31 @@ test "stream forceKeyframe, auto bitrate reset and engineer stats fields" {
         assert t_field_str(stats_val, "codec") == "h264"
         assert t_field_i64(stats_val, "fps") == 60i64
         assert t_field_i64(stats_val, "maxBitrateKbps") == 30000i64
+
+        // The encoder follows the negotiated codec: HEVC when offered, H.264 otherwise.
+        let hevc_sdp: str = t_sample_offer_sdp()
+            .replace("SAVPF 96 102", "SAVPF 96 102 49")
+            .replace("a=rtpmap:102 H264/90000", "a=rtpmap:49 H265/90000\r\na=rtpmap:102 H264/90000")
+        let sdps: [str; 2] = [hevc_sdp, t_sample_offer_sdp()]
+        let codecs: [str; 2] = ["hevc", "h264"]
+        let ci: u64 = 0u64
+        while ci < 2u64 {
+            let cjb = tr_json.JsonBuilder.with_capacity(1024u64)
+            cjb.obj_begin()
+            cjb.kv_str("sdp", sdps[ci])
+            cjb.kv_str("codec", "H265")
+            cjb.obj_end()
+            let c_bytes: Vec<u8> = std.bytes.of_str(cjb.take() ?? "{}")
+            let c_resp = host_handle_request(mut state, t_make_req("POST", "/api/offer", "", ""), c_bytes.view_of(), false)
+            assert c_resp.status == 200i64
+            let c_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(c_resp.body.view_of())?)?
+            assert t_field_str(c_val, "sdp").contains("H265/90000") == (codecs[ci] == "hevc")
+            let c_sid: str = t_field_str(c_val, "sessionID")
+            let c_stats = host_handle_request(mut state, t_make_req("GET", "/api/sessions/$c_sid/stats", "", ""), empty_body, false)
+            let c_stats_val: tr_json.JsonValue = tr_json.parse(std.text.from_utf8_slice(c_stats.body.view_of())?)?
+            assert t_field_str(c_stats_val, "codec") == codecs[ci]
+            ci = ci + 1u64
+        }
     }
 }
 

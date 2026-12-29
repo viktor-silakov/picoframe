@@ -2109,7 +2109,9 @@ priv fn handle_offer_post(
     let _ = tr_macos.tune_udp_socket(rtc.sock)
     let seq_num: u64 = state.next_session_num
     let sid: str = "tr-${seq_num}-${rtc.ice_ufrag}"
-    let ans_res: Result<str, SdpError> = try rtc_session_handle_offer(mut rtc, offer_sdp)
+    let pref_codec: str = json_get_str(parsed, "codec") ?? (json_get_str(parsed, "preferredCodec") ?? "")
+    let prefer_hevc: bool = pref_codec == "hevc" || pref_codec == "h265" || pref_codec == "HEVC" || pref_codec == "H265"
+    let ans_res: Result<str, SdpError> = try rtc_session_handle_offer_ex(mut rtc, offer_sdp, if prefer_hevc { "H265" } else { "" })
     let answer_sdp: str = match ans_res {
         .Ok(s) => s,
         .Err(_) => {
@@ -2120,8 +2122,8 @@ priv fn handle_offer_post(
     state.next_session_num = state.next_session_num + 1u64
     rtc_session_set_bitrate_limits(mut rtc, MIN_ADAPTED_BITRATE_KBPS, bitrate_kbps)
 
-    let pref_codec: str = json_get_str(parsed, "codec") ?? (json_get_str(parsed, "preferredCodec") ?? "")
-    let want_hevc: bool = rtc_session_is_hevc(rtc) || pref_codec == "hevc" || pref_codec == "h265" || pref_codec == "HEVC" || pref_codec == "H265"
+    // Encode exactly what the SDP answer negotiated, not what the viewer asked for.
+    let want_hevc: bool = rtc_session_is_hevc(rtc)
     let show_cursor: bool = json_get_bool(parsed, "showCursor") ?? false
     let cap_w: u32 = disp_w.to_u64().to_u32()
     let cap_h: u32 = disp_h.to_u64().to_u32()
