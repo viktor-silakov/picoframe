@@ -29,7 +29,7 @@ Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, Ope
 curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash
 ```
 
-![The whole PicoFrame download is 579 KiB, smaller than a 1,447 KiB screenshot it took. Then a live remote session at 115–118 fps](assets/picoframe-readme-loop.gif)
+https://github.com/user-attachments/assets/c8d797d8-d5b0-406f-8ee7-09f52c6f7fb9
 
 ---
 
@@ -97,6 +97,8 @@ ln -sf /Applications/PicoFrame.app/Contents/MacOS/picoframe /usr/local/bin/picof
 </details>
 
 > **Note on signing:** releases are ad-hoc signed (not Apple-notarized yet). Downloads made with `curl` are not quarantined. If you downloaded the archive with a browser and macOS blocks launch, run `xattr -dr com.apple.quarantine /Applications/PicoFrame.app`. After an update macOS may ask for Screen Recording and Accessibility again.
+
+> **Note on security:** ciphers, hashes and keys come from Apple's CommonCrypto and Security frameworks. The DTLS, SRTP and AES-GCM code around them is PicoFrame's own and has had **no independent security audit**. Use it on your own network or over a VPN, and do not expose a host to the open internet. Details: [SECURITY.md](SECURITY.md).
 
 ### Start Streaming
 

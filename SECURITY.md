@@ -11,6 +11,12 @@ PicoFrame is designed for private, direct peer-to-peer macOS remote desktop acce
 - **Filesystem hardening**: Static web serving rejects path traversal and symlinks escaping `web_dir`; file transfers validate destination paths strictly.
 - **Crash-proof Privacy Curtain**: Managed through a dedicated helper bound to the host/session lifecycle so the physical screen is never left permanently blacked out if the host or viewer exits unexpectedly.
 
+## Known Limits
+
+- **No independent audit**: AES, HMAC, SHA-256 and P-256 operations use Apple's CommonCrypto and Security frameworks. The DTLS 1.2, SRTP and AES-GCM (GHASH) code around them is PicoFrame's own and has not been audited by a third party.
+- **Plain HTTP on direct URLs**: the media and data channels are encrypted, but the page itself is loaded over `http`. On a network you do not trust, someone could read the access token or replace the page.
+- **Recommended use**: your own LAN or a VPN such as Tailscale or WireGuard. Do not expose a host to the open internet.
+
 ## Supported Versions
 
 | Version | Supported |
