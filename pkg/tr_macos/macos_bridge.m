@@ -2884,7 +2884,6 @@ static BOOL tr_viewer_origin_matches_base(WKSecurityOrigin *origin, NSURL *baseU
     if (!origProto || !origHost) return NO;
     if ([origProto caseInsensitiveCompare:baseScheme] != NSOrderedSame) return NO;
     if ([origHost caseInsensitiveCompare:baseHost] != NSOrderedSame) return NO;
-    if (!tr_viewer_is_loopback_host(origHost)) return NO;
     NSInteger basePort = tr_viewer_effective_port(baseScheme, baseURL.port);
     NSInteger origPort = tr_viewer_effective_port(origProto, @(origin.port));
     return basePort > 0 && origPort == basePort;

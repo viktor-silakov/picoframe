@@ -1228,8 +1228,8 @@ pub fn rtc_session_new(bind_ip: str, advertised_ip: str) -> RtcSession needs { s
     rtc_session_new_ex(bind_ip, host_ips, false, "", 0)?
 }
 
-priv fn apply_sdp_offer(mut sess: RtcSession, offer_sdp: str, is_renegotiation: bool) -> str fails { SdpError } {
-    let offer: SdpOffer = parse_offer(offer_sdp)?
+priv fn apply_sdp_offer(mut sess: RtcSession, offer_sdp: str, preferred_codec: str, is_renegotiation: bool) -> str fails { SdpError } {
+    let offer: SdpOffer = parse_offer_ex(offer_sdp, preferred_codec)?
 
     if offer.remote_fingerprint.len() > 0 && !sess.dtls.established {
         sess.dtls.set_expected_fingerprint(offer.remote_fingerprint.clone())
@@ -1310,11 +1310,19 @@ priv fn apply_sdp_offer(mut sess: RtcSession, offer_sdp: str, is_renegotiation: 
 }
 
 pub fn rtc_session_handle_offer(mut sess: RtcSession, offer_sdp: str) -> str fails { SdpError } {
-    apply_sdp_offer(mut sess, offer_sdp, false)?
+    apply_sdp_offer(mut sess, offer_sdp, "", false)?
+}
+
+/// Like `rtc_session_handle_offer`, but picks `preferred_codec` ("H264" or "H265")
+/// when the offer contains it. Check `rtc_session_is_hevc` for the negotiated codec.
+pub fn rtc_session_handle_offer_ex(mut sess: RtcSession, offer_sdp: str, preferred_codec: str) -> str fails { SdpError } {
+    apply_sdp_offer(mut sess, offer_sdp, preferred_codec, false)?
 }
 
 pub fn rtc_session_renegotiate_offer(mut sess: RtcSession, offer_sdp: str) -> str fails { SdpError } {
-    apply_sdp_offer(mut sess, offer_sdp, true)?
+    // Keep the codec the encoder already produces.
+    let current_codec: str = if rtc_session_is_hevc(sess) { "H265" } else { "H264" }
+    apply_sdp_offer(mut sess, offer_sdp, current_codec, true)?
 }
 
 priv fn dispatch_packet(

@@ -662,6 +662,29 @@ test "rtc_session_new and rtc_session_handle_offer negotiate SDP over bound UDP 
     }
 }
 
+test "rtc_session_handle_offer_ex honors the preferred codec and renegotiation keeps it" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        // The offer lists both codecs: HEVC wins only when it is preferred.
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let ans: str = rtc_session_handle_offer_ex(mut sess, t_chrome_offer_sdp(), "H265")?
+        assert rtc_session_is_hevc(sess)
+        assert sess.video_pt == 49
+        assert ans.contains("a=rtpmap:49 H265/90000\r\n")
+
+        let reneg: str = rtc_session_renegotiate_offer(mut sess, t_chrome_offer_sdp())?
+        assert rtc_session_is_hevc(sess)
+        assert reneg.contains("a=rtpmap:49 H265/90000\r\n")
+
+        // An H.264-only offer falls back to H.264 even when HEVC is preferred.
+        let fallback: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move fallback)
+        let _fb_ans: str = rtc_session_handle_offer_ex(mut fallback, t_chrome_offer_with_audio_sdp(109), "H265")?
+        assert !rtc_session_is_hevc(fallback)
+        assert fallback.video_pt == 104
+    }
+}
+
 test "live loopback UDP STUN Binding Request nominates peer and returns XOR-MAPPED-ADDRESS" {
     provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
         let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
