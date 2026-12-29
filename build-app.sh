@@ -84,8 +84,9 @@ codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 touch "$APP_DIR"
 
-# Do not store the builder's user name in the public archive.
+# Do not store the builder's user name or local file metadata in the public archive.
 tar -C dist --uid 0 --gid 0 --uname root --gname wheel \
+    --no-mac-metadata --no-xattrs --options gzip:compression-level=9 \
     -czf "$ARCHIVE_PATH" PicoFrame.app
 
 bin_bytes=$(stat -f%z "$BIN_PATH")

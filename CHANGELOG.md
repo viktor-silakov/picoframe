@@ -6,6 +6,10 @@ All notable changes to PicoFrame will be documented in this file.
 
 ### Fixed
 - `install.sh` no longer says "PicoFrame needs a Mac with Apple Silicon" on a supported Mac when `/usr/sbin` is not in `PATH`.
+- Native viewer: **Screenshot**, **Record** and files offered by the host are now saved to Downloads. Before, the viewer said "saved" but wrote no file. The message now appears only after the file is written.
+
+### Changed
+- The release archive no longer contains local macOS file metadata, so it is slightly smaller.
 
 ## [0.1.1] - 2026-12-29
 

@@ -20,6 +20,7 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <math.h>
+#include <objc/runtime.h>
 #include <os/lock.h>
 #include <poll.h>
 #include <signal.h>
@@ -3221,7 +3222,7 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 - (instancetype)initWithBaseURL:(NSURL *)baseURL;
 @end
 
-@interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate, TrPasteboardCaptureDelegate>
+@interface TrViewerDelegate : NSObject <NSWindowDelegate, WKNavigationDelegate, WKDownloadDelegate, TrPasteboardCaptureDelegate>
 @property(nonatomic, weak) NSWindow *window;
 @property(nonatomic, weak) WKWebView *webView;
 @property(nonatomic, strong) NSButton *muteButton;
@@ -3407,12 +3408,72 @@ decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
     (void)webView;
     if (!decisionHandler) return;
     NSURL *navURL = navigationAction.request.URL;
+    if (navigationAction.shouldPerformDownload) {
+        // <a download>: a screenshot or recording (blob:) or a file from the host.
+        NSURL *src = [navURL.scheme isEqualToString:@"blob"]
+            ? [NSURL URLWithString:[navURL.absoluteString substringFromIndex:5]] : navURL;
+        BOOL ok = navigationAction.sourceFrame.isMainFrame && tr_viewer_url_matches_base(src, self.baseURL);
+        decisionHandler(ok ? WKNavigationActionPolicyDownload : WKNavigationActionPolicyCancel);
+        return;
+    }
     if (navURL && ([navURL.absoluteString caseInsensitiveCompare:@"about:blank"] == NSOrderedSame
                    || tr_viewer_url_matches_base(navURL, self.baseURL))) {
         decisionHandler(WKNavigationActionPolicyAllow);
         return;
     }
     decisionHandler(WKNavigationActionPolicyCancel);
+}
+
+- (void)webView:(WKWebView *)webView
+navigationAction:(WKNavigationAction *)navigationAction
+didBecomeDownload:(WKDownload *)download {
+    (void)webView;
+    (void)navigationAction;
+    download.delegate = self;
+}
+
+- (void)download:(WKDownload *)download
+decideDestinationUsingResponse:(NSURLResponse *)response
+suggestedFilename:(NSString *)suggestedFilename
+completionHandler:(void (^)(NSURL *))completionHandler {
+    (void)response;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *dir = [fm URLsForDirectory:NSDownloadsDirectory inDomains:NSUserDomainMask].firstObject;
+    NSString *name = suggestedFilename.lastPathComponent;
+    if (name.length == 0 || [name hasPrefix:@"."] || [name isEqualToString:@"/"]) name = @"picoframe-download";
+    NSURL *dest = [dir URLByAppendingPathComponent:name];
+    // WebKit fails on an existing file, so pick a free name.
+    for (int n = 2; dest && [fm fileExistsAtPath:dest.path] && n < 1000; n++) {
+        NSString *next = [NSString stringWithFormat:@"%@ %d", name.stringByDeletingPathExtension, n];
+        if (name.pathExtension.length > 0) next = [next stringByAppendingPathExtension:name.pathExtension];
+        dest = [dir URLByAppendingPathComponent:next];
+    }
+    objc_setAssociatedObject(download, @selector(downloadDidFinish:), dest, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    completionHandler(dest);
+    if (!dest) [self reportDownload:download ok:NO];
+}
+
+- (void)reportDownload:(WKDownload *)download ok:(BOOL)ok {
+    NSURL *dest = objc_getAssociatedObject(download, @selector(downloadDidFinish:));
+    if (ok) {
+        // The bytes come from another Mac: let Gatekeeper check them like any web download.
+        [dest setResourceValue:@{(__bridge NSString *)kLSQuarantineTypeKey: (__bridge NSString *)kLSQuarantineTypeWebDownload}
+                        forKey:NSURLQuarantinePropertiesKey error:nil];
+    }
+    if (self.cleanedUp) return;
+    NSString *js = [NSString stringWithFormat:@"window.__picoframeNativeDownloads?.onDone?.(%@, %@);",
+                    ok ? @"true" : @"false", tr_viewer_json_string_literal(dest.lastPathComponent ?: @"")];
+    [self.webView evaluateJavaScript:js completionHandler:nil];
+}
+
+- (void)downloadDidFinish:(WKDownload *)download {
+    [self reportDownload:download ok:YES];
+}
+
+- (void)download:(WKDownload *)download didFailWithError:(NSError *)error resumeData:(NSData *)resumeData {
+    (void)error;
+    (void)resumeData;
+    [self reportDownload:download ok:NO];
 }
 
 - (void)webView:(WKWebView *)webView
@@ -4161,6 +4222,7 @@ int32_t tr_mac_open_viewer_ex(
             }
         }
         NSString *clipScriptSrc = [NSString stringWithFormat:
+            @"window.__picoframeNativeDownloads = { onDone: null };\n"
             @"window.__picoframeNativeClipboard = {\n"
             @"  available: %@,\n"
             @"  lastText: %@,\n"
