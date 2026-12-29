@@ -2,11 +2,15 @@
 
 All notable changes to PicoFrame will be documented in this file.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-29
+
+### Added
+- `install.sh`: install, update or uninstall with one `curl | bash` command. It verifies the SHA-256 checksum and does not use `sudo`.
 
 ### Fixed
 - HEVC: the SDP answer and the encoder now use the same codec. Before, choosing HEVC could give a black picture.
 - Clipboard, live window title and audio preferences now work in the native viewer when it is opened on a LAN URL, not only on loopback. Only the exact origin that was opened gets access.
+- The release archive no longer stores the builder's user name as the file owner.
 
 ## [0.1.0] - 2026-12-29
 

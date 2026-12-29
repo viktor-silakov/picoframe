@@ -44,9 +44,9 @@ cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>0.1.1</string>
     <key>CFBundleVersion</key>
-    <string>0.1.0</string>
+    <string>0.1.1</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -84,7 +84,9 @@ codesign --force --deep --sign - "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 touch "$APP_DIR"
 
-tar -C dist -czf "$ARCHIVE_PATH" PicoFrame.app
+# Do not store the builder's user name in the public archive.
+tar -C dist --uid 0 --gid 0 --uname root --gname wheel \
+    -czf "$ARCHIVE_PATH" PicoFrame.app
 
 bin_bytes=$(stat -f%z "$BIN_PATH")
 app_bytes=$(find "$APP_DIR" -type f -exec stat -f%z {} + | awk '{s+=$1} END {print s+0}')
