@@ -2,13 +2,14 @@
 
 All notable changes to PicoFrame will be documented in this file.
 
-## [Unreleased]
+## [0.1.4] - 2026-12-30
 
 ### Fixed
 - The viewer window is no longer blank when the other Mac does not answer. It says what is wrong (no answer, or nothing listening at the address), keeps trying, and opens the desktop when the Mac is back.
 - The host no longer freezes when macOS is slow to answer display queries. It waits up to 1.5 seconds, still serves the page, and the page explains the problem and reconnects when macOS recovers.
 
 ### Changed
+- PicoFrame has its own app and web icon. Before, it used the TailRemote logo.
 - The host asks macOS for the display list only for the page itself, not for every script and icon.
 
 ## [0.1.3] - 2026-12-30
