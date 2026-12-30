@@ -2,7 +2,7 @@
 
 All notable changes to PicoFrame will be documented in this file.
 
-## [Unreleased]
+## [0.1.3] - 2026-12-30
 
 ### Fixed
 - The viewer no longer gives up after a long outage. After 2 minutes of fast retries it shows **Connection lost** and checks the host every 15 seconds. When the host answers, it reconnects without a click. The same happens if **Reconnect** was pressed while the host was still away.

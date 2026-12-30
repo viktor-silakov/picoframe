@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/insta
 
 ```sh
 # Install a specific version
-curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | PICOFRAME_VERSION=v0.1.2 bash
+curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | PICOFRAME_VERSION=v0.1.3 bash
 
 # Uninstall
 curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash -s -- --uninstall
