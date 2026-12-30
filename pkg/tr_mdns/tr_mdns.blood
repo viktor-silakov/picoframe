@@ -533,7 +533,7 @@ pub fn write_rr_txt(mut out: std.bytes.Bytes, n: MdnsNames, ttl: u32) fails { Dn
     let rdata_start = out.len()
 
     write_txt_kv(mut out, "name", n.display_name)
-    write_txt_kv(mut out, "os", "Linux")
+    write_txt_kv(mut out, "os", "macOS")
     if n.url.len() > 0u64 {
         write_txt_kv(mut out, "url", n.url)
     } else {

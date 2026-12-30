@@ -566,6 +566,8 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
 
     i18n_dir = os.path.join(web_dir, "i18n")
     if os.path.isdir(i18n_dir):
+        if _check_i18n_packs(web_dir) != 0:
+            return 1
         try:
             _, packs = _compute_i18n_packs(i18n_dir)
         except (ValueError, json.JSONDecodeError) as exc:
@@ -573,7 +575,10 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
             return 1
         if export_i18n_dir:
             _export_i18n_packs(packs, export_i18n_dir)
-        shutil.rmtree(i18n_dir)
+            shutil.rmtree(i18n_dir)
+        else:
+            # Keep minified local i18n packs in the staged bundle for offline-first serving.
+            _export_i18n_packs(packs, i18n_dir)
 
     bundled_js = False
     removed_js: set[str] = set()

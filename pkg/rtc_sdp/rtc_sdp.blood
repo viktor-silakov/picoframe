@@ -1003,11 +1003,32 @@ pub fn parse_offer_ex(sdp: str, preferred_codec: str) -> SdpOffer fails { SdpErr
             }
         } else if str_starts_with_ci(line, "a=fingerprint:sha-256 ") {
             let val = slice_bytes(line, 22, line.len())
-            if val.len() > MAX_SDP_FINGERPRINT_LEN {
+            let f_start: u64 = 0
+            let f_end: u64 = val.len()
+            while f_start < f_end && (val.byte(f_start) == 0x20 || val.byte(f_start) == 0x09 || val.byte(f_start) == 0x0D || val.byte(f_start) == 0x0A) {
+                f_start = f_start + 1
+            }
+            while f_end > f_start && (val.byte(f_end - 1) == 0x20 || val.byte(f_end - 1) == 0x09 || val.byte(f_end - 1) == 0x0D || val.byte(f_end - 1) == 0x0A) {
+                f_end = f_end - 1
+            }
+            let fp_trimmed = slice_bytes(val, f_start, f_end)
+            if fp_trimmed.len() == 0 || fp_trimmed.len() > MAX_SDP_FINGERPRINT_LEN {
                 fail SdpError.InvalidInput
             }
+            let fi: u64 = 0
+            while fi < fp_trimmed.len() {
+                let c: u8 = fp_trimmed.byte(fi)
+                let is_hex_or_colon: bool = (c >= 0x30 && c <= 0x39)
+                    || (c >= 0x41 && c <= 0x46)
+                    || (c >= 0x61 && c <= 0x66)
+                    || c == 0x3A
+                if !is_hex_or_colon {
+                    fail SdpError.InvalidInput
+                }
+                fi = fi + 1
+            }
             if offer.remote_fingerprint.len() == 0 || in_video {
-                offer.remote_fingerprint = to_upper_ascii(val)
+                offer.remote_fingerprint = to_upper_ascii(fp_trimmed)
             }
         } else if line.starts_with("a=setup:") {
             if cur_ms_idx < 0 || in_video {

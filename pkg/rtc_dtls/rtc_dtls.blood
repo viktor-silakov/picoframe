@@ -256,8 +256,10 @@ priv fn ct_eq(a: [u8], b: [u8], n: u64) -> bool {
 }
 
 priv fn zeroize(mut buf: [u8]) {
-    for elem in mut buf {
-        elem = 0
+    let i: u64 = 0
+    while i < buf.len() {
+        buf[i] = 0
+        i = i + 1
     }
 }
 
@@ -336,27 +338,31 @@ priv struct U128 {
     lo: u64,
 }
 
+@overflow(wrap)
 priv fn gf128_mul(x: U128, y: U128) -> U128 {
     let z_hi: u64 = 0
     let z_lo: u64 = 0
     let v_hi: u64 = y.hi
     let v_lo: u64 = y.lo
-    for i in 0u64..128u64 {
-        let bit: u64 = if i < 64 {
-            (x.hi >> (63 - i)) & 1
-        } else {
-            (x.lo >> (127 - i)) & 1
-        }
-        if bit != 0 {
-            z_hi = z_hi ^ v_hi
-            z_lo = z_lo ^ v_lo
-        }
+    for i in 0u64..64u64 {
+        let bit: u64 = (x.hi >> (63 - i)) & 1
+        let bit_mask: u64 = 0u64 - bit
+        z_hi = z_hi ^ (v_hi & bit_mask)
+        z_lo = z_lo ^ (v_lo & bit_mask)
         let lsb: u64 = v_lo & 1
+        let red_mask: u64 = 0u64 - lsb
         v_lo = (v_lo >> 1) | ((v_hi & 1) << 63)
-        v_hi = v_hi >> 1
-        if lsb != 0 {
-            v_hi = v_hi ^ 0xE100_0000_0000_0000
-        }
+        v_hi = (v_hi >> 1) ^ (0xE100_0000_0000_0000u64 & red_mask)
+    }
+    for i in 0u64..64u64 {
+        let bit: u64 = (x.lo >> (63 - i)) & 1
+        let bit_mask: u64 = 0u64 - bit
+        z_hi = z_hi ^ (v_hi & bit_mask)
+        z_lo = z_lo ^ (v_lo & bit_mask)
+        let lsb: u64 = v_lo & 1
+        let red_mask: u64 = 0u64 - lsb
+        v_lo = (v_lo >> 1) | ((v_hi & 1) << 63)
+        v_hi = (v_hi >> 1) ^ (0xE100_0000_0000_0000u64 & red_mask)
     }
     U128 { hi: z_hi, lo: z_lo }
 }
@@ -1572,7 +1578,12 @@ pub fn DtlsServer.new() -> DtlsServer needs { DtlsCryptoSys } fails { DtlsError 
 }
 
 pub fn DtlsServer.set_expected_fingerprint(mut srv: DtlsServer, fp: str) {
-    srv.expected_fingerprint = normalize_fingerprint(fp)
+    if fp.len() == 0 {
+        srv.expected_fingerprint = ""
+        return ()
+    }
+    let norm: str = normalize_fingerprint(fp)
+    srv.expected_fingerprint = if norm.len() > 0 { norm } else { "INVALID" }
 }
 
 pub fn DtlsServer.free(mut srv: DtlsServer) needs { DtlsCryptoSys } {
@@ -1588,6 +1599,9 @@ pub fn DtlsServer.free(mut srv: DtlsServer) needs { DtlsCryptoSys } {
     zeroize(mut srv.master_secret)
     zeroize(mut srv.client_write_key)
     zeroize(mut srv.server_write_key)
+    zeroize(mut srv.client_write_iv)
+    zeroize(mut srv.server_write_iv)
+    srv.srtp_keys = .None
 }
 
 pub fn handle_datagram(mut srv: DtlsServer, pkt: [u8]) -> Vec<Vec<u8>> needs { DtlsCryptoSys } fails { DtlsError } {

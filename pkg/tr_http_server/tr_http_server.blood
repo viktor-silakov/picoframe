@@ -360,7 +360,7 @@ pub fn check_direct_auth(req: Request, expected_token: str) -> bool {
     false
 }
 
-priv fn is_safe_cookie_token(tok: str) -> bool {
+pub fn is_safe_cookie_token(tok: str) -> bool {
     if tok.len() == 0 || tok.len() > TR_TOKEN_MAX_LEN {
         return false
     }
@@ -370,7 +370,7 @@ priv fn is_safe_cookie_token(tok: str) -> bool {
     let i: u64 = 0
     while i < tok.len() {
         let b: u8 = tok.byte(i)
-        if b == 59u8 || b == 44u8 || b == 32u8 {
+        if b <= 32u8 || b >= 127u8 || b == 34u8 || b == 44u8 || b == 59u8 || b == 92u8 {
             return false
         }
         i = i + 1
@@ -1363,18 +1363,43 @@ priv fn noop_precheck(_req: Request, _is_direct: bool) -> Option<HttpResponseDat
 
 priv fn run_dual_loop_impl(
     primary_listener: std.os.Fd,
-    direct_listener: Option<std.os.Fd>,
+    static_direct: Option<std.os.Fd>,
+    mut dyn_direct: Option<std.os.Fd>,
     config: LoopConfig,
     timeout_ns: Option<u64>,
     precheck: (Request, bool) -> Option<HttpResponseData>,
     handler: (Request, [u8], bool) -> HttpResponseData,
     on_tick: () -> bool,
+    has_dynamic_direct: bool,
+    direct_bind_ip: str,
+    desired_direct: () -> Option<u16>,
+    on_direct_state: (bool, u16) -> (),
 ) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     std.sys.Net.set_nonblocking(primary_listener, true)?
-    match direct_listener {
-        .Some(dl) => std.sys.Net.set_nonblocking(dl, true)?,
-        .None => {}
+    let active_direct_port: Option<u16> = if has_dynamic_direct {
+        match dyn_direct {
+            .Some(dl) => {
+                std.sys.Net.set_nonblocking(dl, true)?
+                match (try std.sys.Net.local_port(dl)) {
+                    .Ok(p) => .Some(p),
+                    .Err(_) => .None,
+                }
+            }
+            .None => .None,
+        }
+    } else {
+        match static_direct {
+            .Some(dl) => {
+                std.sys.Net.set_nonblocking(dl, true)?
+                match (try std.sys.Net.local_port(dl)) {
+                    .Ok(p) => .Some(p),
+                    .Err(_) => .None,
+                }
+            }
+            .None => .None,
+        }
     }
+    let last_failed_direct_port: Option<u16> = .None
     let poller: std.sys.Poller = std.sys.Poll.open()?
     let conns: Vec<HttpConn> = Vec.new_linear<HttpConn>()
     let events: Vec<std.sys.PollEvent> = Vec.with_capacity(64)
@@ -1397,31 +1422,41 @@ priv fn run_dual_loop_impl(
         }
     }
 
-    match direct_listener {
-        .Some(dl) => {
-            let reg_direct = try std.sys.Poll.register_fd(
+    let init_dl_reg: Result<(), std.sys.IoError> = if has_dynamic_direct {
+        match dyn_direct {
+            .Some(dl) => try std.sys.Poll.register_fd(
                 mut poller,
                 dl.borrow(),
                 std.sys.Token { raw: DIRECT_LISTENER_TOKEN },
                 std.sys.Interest.of(.Readable),
-            )
-            match reg_direct {
-                .Ok(_) => {}
-                .Err(e) => {
-                    Vec.drain_with(move conns) { move c => close_conn(mut poller, move c) }
-                    match (try std.sys.Poll.deregister_fd(mut poller, primary_listener.borrow())) {
-                        .Ok(_) => {}
-                        .Err(_) => {}
-                    }
-                    match (try std.sys.Poll.close(mut poller)) {
-                        .Ok(_) => {}
-                        .Err(_) => {}
-                    }
-                    fail e
-                }
-            }
+            ),
+            .None => .Ok(()),
         }
-        .None => {}
+    } else {
+        match static_direct {
+            .Some(dl) => try std.sys.Poll.register_fd(
+                mut poller,
+                dl.borrow(),
+                std.sys.Token { raw: DIRECT_LISTENER_TOKEN },
+                std.sys.Interest.of(.Readable),
+            ),
+            .None => .Ok(()),
+        }
+    }
+    match init_dl_reg {
+        .Ok(_) => {}
+        .Err(e) => {
+            Vec.drain_with(move conns) { move c => close_conn(mut poller, move c) }
+            match (try std.sys.Poll.deregister_fd(mut poller, primary_listener.borrow())) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            match (try std.sys.Poll.close(mut poller)) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            fail e
+        }
     }
 
     let next_id: u64 = FIRST_CONN_TOKEN
@@ -1456,24 +1491,43 @@ priv fn run_dual_loop_impl(
                 let (nid, acc_err) = accept_pending(primary_listener, false, mut poller, mut conns, next_id)
                 next_id = nid
                 if acc_err && !listeners_paused {
-                    deregister_listeners(mut poller, primary_listener, direct_listener)
+                    if has_dynamic_direct {
+                        deregister_listeners(mut poller, primary_listener, dyn_direct)
+                    } else {
+                        deregister_listeners(mut poller, primary_listener, static_direct)
+                    }
                     listeners_paused = true
                     resume_listeners_ns = std.perf.now_ns() + ACCEPT_BACKOFF_NS
                 }
                 continue
             }
             if ev.token.raw == DIRECT_LISTENER_TOKEN {
-                match direct_listener {
-                    .Some(dl) => {
-                        let (nid, acc_err) = accept_pending(dl, true, mut poller, mut conns, next_id)
-                        next_id = nid
-                        if acc_err && !listeners_paused {
-                            deregister_listeners(mut poller, primary_listener, direct_listener)
-                            listeners_paused = true
-                            resume_listeners_ns = std.perf.now_ns() + ACCEPT_BACKOFF_NS
+                if has_dynamic_direct {
+                    match dyn_direct {
+                        .Some(dl) => {
+                            let (nid, acc_err) = accept_pending(dl, true, mut poller, mut conns, next_id)
+                            next_id = nid
+                            if acc_err && !listeners_paused {
+                                deregister_listeners(mut poller, primary_listener, dyn_direct)
+                                listeners_paused = true
+                                resume_listeners_ns = std.perf.now_ns() + ACCEPT_BACKOFF_NS
+                            }
                         }
+                        .None => {}
                     }
-                    .None => {}
+                } else {
+                    match static_direct {
+                        .Some(dl) => {
+                            let (nid, acc_err) = accept_pending(dl, true, mut poller, mut conns, next_id)
+                            next_id = nid
+                            if acc_err && !listeners_paused {
+                                deregister_listeners(mut poller, primary_listener, static_direct)
+                                listeners_paused = true
+                                resume_listeners_ns = std.perf.now_ns() + ACCEPT_BACKOFF_NS
+                            }
+                        }
+                        .None => {}
+                    }
                 }
                 continue
             }
@@ -1627,7 +1681,12 @@ priv fn run_dual_loop_impl(
             total_reserved_upload_bytes,
         )
         if listeners_paused && tick_now_ns >= resume_listeners_ns {
-            match (try register_listeners(mut poller, primary_listener, direct_listener)) {
+            let resume_res = if has_dynamic_direct {
+                try register_listeners(mut poller, primary_listener, dyn_direct)
+            } else {
+                try register_listeners(mut poller, primary_listener, static_direct)
+            }
+            match resume_res {
                 .Ok(_) => { listeners_paused = false }
                 .Err(_) => { resume_listeners_ns = tick_now_ns + ACCEPT_BACKOFF_NS }
             }
@@ -1635,11 +1694,96 @@ priv fn run_dual_loop_impl(
         if !on_tick() {
             break
         }
+        if has_dynamic_direct {
+            let want: Option<u16> = desired_direct()
+            let need_change: bool = match (want, active_direct_port) {
+                (.None, .None) => {
+                    last_failed_direct_port = .None
+                    false
+                }
+                (.Some(wp), .Some(ap)) => wp != ap,
+                (.Some(wp), .None) => match last_failed_direct_port {
+                    .Some(fp) => wp != fp,
+                    .None => true,
+                },
+                (.None, .Some(_)) => true,
+            }
+            if need_change {
+                let old_dl: Option<std.os.Fd> = std.mem.replace(mut dyn_direct, .None)
+                match move old_dl {
+                    .Some(old_fd) => {
+                        if !listeners_paused {
+                            match (try std.sys.Poll.deregister_fd(mut poller, old_fd.borrow())) {
+                                .Ok(_) => {}
+                                .Err(_) => {}
+                            }
+                        }
+                        std.sys.Net.close_quiet(move old_fd)
+                    }
+                    .None => {}
+                }
+                active_direct_port = .None
+                match want {
+                    .Some(wp) => {
+                        match (try bind_listener(direct_bind_ip, wp)) {
+                            .Ok(new_fd) => {
+                                let actual_p: u16 = std.sys.Net.local_port(new_fd) ?? wp
+                                let nb_ok: bool = match (try std.sys.Net.set_nonblocking(new_fd, true)) {
+                                    .Ok(_) => true,
+                                    .Err(_) => false,
+                                }
+                                let reg_ok: bool = if !nb_ok {
+                                    false
+                                } else if listeners_paused {
+                                    true
+                                } else {
+                                    match (try std.sys.Poll.register_fd(
+                                        mut poller,
+                                        new_fd.borrow(),
+                                        std.sys.Token { raw: DIRECT_LISTENER_TOKEN },
+                                        std.sys.Interest.of(.Readable),
+                                    )) {
+                                        .Ok(_) => true,
+                                        .Err(_) => false,
+                                    }
+                                }
+                                if reg_ok {
+                                    let prev: Option<std.os.Fd> = std.mem.replace(mut dyn_direct, .Some(move new_fd))
+                                    match move prev {
+                                        .Some(f) => std.sys.Net.close_quiet(move f),
+                                        .None => {}
+                                    }
+                                    active_direct_port = .Some(actual_p)
+                                    last_failed_direct_port = .None
+                                    on_direct_state(true, actual_p)
+                                } else {
+                                    std.sys.Net.close_quiet(move new_fd)
+                                    last_failed_direct_port = .Some(wp)
+                                    on_direct_state(false, wp)
+                                }
+                            }
+                            .Err(_) => {
+                                last_failed_direct_port = .Some(wp)
+                                on_direct_state(false, wp)
+                            }
+                        }
+                    }
+                    .None => {
+                        last_failed_direct_port = .None
+                        on_direct_state(false, 0u16)
+                    }
+                }
+            }
+        }
     }
 
     Vec.drain_with(move conns) { move c => close_conn(mut poller, move c) }
     if !listeners_paused {
-        deregister_listeners(mut poller, primary_listener, direct_listener)
+        if has_dynamic_direct {
+            deregister_listeners(mut poller, primary_listener, dyn_direct)
+        } else {
+            deregister_listeners(mut poller, primary_listener, static_direct)
+        }
     }
     match loop_err {
         .Some(e) => {
@@ -1655,6 +1799,48 @@ priv fn run_dual_loop_impl(
     }
 }
 
+pub fn run_dual_server_loop_dynamic(
+    primary_listener: std.os.Fd,
+    move initial_direct: Option<std.os.Fd>,
+    config: LoopConfig,
+    direct_bind_ip: str,
+    precheck: (Request, bool) -> Option<HttpResponseData>,
+    handler: (Request, [u8], bool) -> HttpResponseData,
+    on_tick: () -> bool,
+    desired_direct: () -> Option<u16>,
+    on_direct_state: (bool, u16) -> (),
+) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let dyn_direct: Option<std.os.Fd> = move initial_direct
+    defer {
+        match move dyn_direct {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => {},
+        }
+    }
+    let no_static: Option<std.os.Fd> = .None
+    defer {
+        match move no_static {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => {},
+        }
+    }
+    let timeout_ns: Option<u64> = .Some(config.tick_ms * 1000000u64)
+    run_dual_loop_impl(
+        primary_listener,
+        no_static,
+        mut dyn_direct,
+        config,
+        timeout_ns,
+        precheck,
+        handler,
+        on_tick,
+        true,
+        direct_bind_ip,
+        desired_direct,
+        on_direct_state,
+    )?
+}
+
 pub fn run_dual_server_loop_with_precheck(
     primary_listener: std.os.Fd,
     direct_listener: Option<std.os.Fd>,
@@ -1663,8 +1849,28 @@ pub fn run_dual_server_loop_with_precheck(
     handler: (Request, [u8], bool) -> HttpResponseData,
     on_tick: () -> bool,
 ) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let no_dyn: Option<std.os.Fd> = .None
+    defer {
+        match move no_dyn {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => {},
+        }
+    }
     let timeout_ns: Option<u64> = .Some(config.tick_ms * 1000000u64)
-    run_dual_loop_impl(primary_listener, direct_listener, config, timeout_ns, precheck, handler, on_tick)?
+    run_dual_loop_impl(
+        primary_listener,
+        direct_listener,
+        mut no_dyn,
+        config,
+        timeout_ns,
+        precheck,
+        handler,
+        on_tick,
+        false,
+        "",
+        { => .None },
+        { _l, _p => {} },
+    )?
 }
 
 pub fn run_dual_server_loop(
@@ -1674,15 +1880,27 @@ pub fn run_dual_server_loop(
     handler: (Request, [u8], bool) -> HttpResponseData,
     on_tick: () -> bool,
 ) needs { std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
+    let no_dyn: Option<std.os.Fd> = .None
+    defer {
+        match move no_dyn {
+            .Some(fd) => std.sys.Net.close_quiet(move fd),
+            .None => {},
+        }
+    }
     let timeout_ns: Option<u64> = .Some(config.tick_ms * 1000000u64)
     run_dual_loop_impl(
         primary_listener,
         direct_listener,
+        mut no_dyn,
         config,
         timeout_ns,
         { req, is_direct => noop_precheck(req, is_direct) },
         handler,
         on_tick,
+        false,
+        "",
+        { => .None },
+        { _l, _p => {} },
     )?
 }
 
@@ -1698,15 +1916,25 @@ pub fn run_server_loop(
         max_body_bytes: def.max_body_bytes,
     }
     let no_direct: Option<std.os.Fd> = .None
+    let no_dyn: Option<std.os.Fd> = .None
     let res = try run_dual_loop_impl(
         listener,
         no_direct,
+        mut no_dyn,
         cfg,
         .None,
         { req, is_direct => noop_precheck(req, is_direct) },
         { req, body, _is_direct => handler(req, body) },
         { => true },
+        false,
+        "",
+        { => .None },
+        { _l, _p => {} },
     )
+    match move no_dyn {
+        .Some(fd) => std.sys.Net.close_quiet(move fd),
+        .None => {},
+    }
     match move no_direct {
         .Some(fd) => std.sys.Net.close_quiet(move fd),
         .None => {},

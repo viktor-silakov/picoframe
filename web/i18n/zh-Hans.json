@@ -69,6 +69,7 @@
   "toolbar.sound": "声音",
   "toolbar.mute": "关闭远程声音",
   "toolbar.unmute": "开启远程声音",
+  "toolbar.volumeAria": "音量",
   "toolbar.mouse": "鼠标",
   "toolbar.mouseAria": "切换鼠标按键条",
   "toolbar.keys": "键盘",

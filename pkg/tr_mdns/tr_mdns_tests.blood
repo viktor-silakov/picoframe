@@ -228,3 +228,17 @@ test "handle query QU bit and unrelated query" {
     let unrelated = build_query(1u16, "_http._tcp.local", DNS_TYPE_PTR, DNS_CLASS_IN)?
     assert handle_query(cfg, unrelated.view_of(), TR_MDNS_PORT) is .None
 }
+
+test "mDNS TXT record advertises os=macOS" {
+    let cfg = sample_config()
+    let pkt = match build_announce(cfg, TR_MDNS_TTL) {
+        .Some(b) => b,
+        .None => {
+            assert false
+            std.bytes.Bytes.new()
+        },
+    }
+    let txt_str: str = std.text.from_utf8_lossy(pkt.view_of())
+    assert txt_str.contains("os=macOS")
+    assert !txt_str.contains("os=Linux")
+}

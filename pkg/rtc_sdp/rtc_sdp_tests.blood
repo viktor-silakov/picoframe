@@ -640,4 +640,22 @@ test "attribute length bounds for mid fingerprint and fmtp" {
         .Err(.NoSupportedCodec) => assert true,
         _ => assert false,
     }
+
+    // Whitespace-only, prefix-only, or non-hex SDP fingerprints must be rejected (prevent DTLS cert bypass)
+    let ws_fp_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256    \r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n"
+    match (try parse_offer(ws_fp_sdp)) {
+        .Err(.MissingFingerprint) => assert true,
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
+    let prefix_only_fp_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 sha-256\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n"
+    match (try parse_offer(prefix_only_fp_sdp)) {
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
+    let bad_hex_fp_sdp = "v=0\r\nm=video 9 UDP/TLS/RTP/SAVPF 104\r\na=ice-ufrag:u\r\na=ice-pwd:p\r\na=fingerprint:sha-256 GG:HH\r\na=rtpmap:104 H264/90000\r\na=fmtp:104 packetization-mode=1\r\n"
+    match (try parse_offer(bad_hex_fp_sdp)) {
+        .Err(.InvalidInput) => assert true,
+        _ => assert false,
+    }
 }

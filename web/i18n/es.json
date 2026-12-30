@@ -69,6 +69,7 @@
   "toolbar.sound": "Sonido",
   "toolbar.mute": "Silenciar sonido remoto",
   "toolbar.unmute": "Activar sonido remoto",
+  "toolbar.volumeAria": "Volumen",
   "toolbar.mouse": "Ratón",
   "toolbar.mouseAria": "Mostrar botones del ratón",
   "toolbar.keys": "Teclas",

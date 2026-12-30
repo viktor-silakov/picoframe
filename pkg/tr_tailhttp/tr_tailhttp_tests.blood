@@ -44,7 +44,7 @@ test "parse valid GET HTTP/1.1 request" {
 }
 
 test "parse POST with Content-Length and HEAD" {
-    let raw_post: str = "POST /upload HTTP/1.1\r\nContent-Length: 42\r\nConnection: close\r\n\r\n"
+    let raw_post: str = "POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 42\r\nConnection: close\r\n\r\n"
     let req: Request = match parse_request_head(raw_post, "192.0.2.2", 9000) {
         .Ok(r) => r,
         .Err(_) => {
@@ -104,8 +104,22 @@ test "reject request smuggling and malformed requests" {
     }
 
     // Invalid header name
-    let bad_hdr: str = "GET / HTTP/1.1\r\nBad Header: v\r\n\r\n"
+    let bad_hdr: str = "GET / HTTP/1.1\r\nHost: localhost\r\nBad Header: v\r\n\r\n"
     match parse_request_head(bad_hdr, "127.0.0.1", 1) {
+        .Err(.BadRequest) => assert true,
+        _ => assert false,
+    }
+
+    // HTTP/1.1 missing Host header rejected (RFC 9112 §3.2)
+    let no_host: str = "GET /api/status HTTP/1.1\r\n\r\n"
+    match parse_request_head(no_host, "127.0.0.1", 1) {
+        .Err(.BadRequest) => assert true,
+        _ => assert false,
+    }
+
+    // Duplicate Host header rejected (RFC 9112 §3.2)
+    let dup_host: str = "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.example\r\n\r\n"
+    match parse_request_head(dup_host, "127.0.0.1", 1) {
         .Err(.BadRequest) => assert true,
         _ => assert false,
     }
@@ -115,6 +129,18 @@ test "security guards: const_time_eq, origin, headers, path traversal" {
     assert const_time_eq("secret-token", "secret-token") == true
     assert const_time_eq("secret-token", "secret-tokeN") == false
     assert const_time_eq("", "") == false
+    assert const_time_eq("secret-token", "") == false
+    assert const_time_eq("", "secret-token") == false
+    let pad256: str = ""
+    let pi: u64 = 0
+    while pi < 256 {
+        pad256.push("a")
+        pi = pi + 1
+    }
+    let long_tok: str = "secret-token"
+    long_tok.push(pad256)
+    assert const_time_eq(long_tok, "secret-token") == false
+    assert const_time_eq("secret-token", long_tok) == false
 
     assert origin_matches("", "https://example.local") == true
     assert origin_matches("https://EXAMPLE.local", "https://example.local") == true

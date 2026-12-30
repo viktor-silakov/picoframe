@@ -69,6 +69,7 @@
   "toolbar.sound": "Son",
   "toolbar.mute": "Couper le son distant",
   "toolbar.unmute": "Activer le son distant",
+  "toolbar.volumeAria": "Volume",
   "toolbar.mouse": "Souris",
   "toolbar.mouseAria": "Afficher les boutons souris",
   "toolbar.keys": "Clavier",
