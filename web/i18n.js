@@ -62,6 +62,7 @@ const EN_DICT = {
   "conn.displayGone": "This display is no longer connected.",
   "conn.needScreenPerm": "Enable Screen Recording on the host to view its desktop.",
   "conn.noDisplay": "No display connected on this device.",
+  "conn.displaysStalled": "macOS on this device is not answering display requests. If this does not pass, restart the device.",
   "conn.activeOtherTab": "This display is active in another tab.",
   "conn.noWebRTC": "This browser cannot show the remote desktop. Try another browser.",
   "conn.directionSwitched": "Control switched to the other desktop.",

@@ -43,6 +43,7 @@
   "conn.displayGone": "此顯示器已中斷連線。",
   "conn.needScreenPerm": "請在主機開啟「螢幕錄製」權限以檢視桌面。",
   "conn.noDisplay": "此裝置未連接任何顯示器。",
+  "conn.displaysStalled": "此裝置上的 macOS 未回應顯示器要求。如果持續如此，請重新啟動該裝置。",
   "conn.noWebRTC": "此瀏覽器無法顯示遠端桌面。請嘗試其他瀏覽器。",
   "conn.activeOtherTab": "此顯示器已在另一個分頁中開啟。",
   "conn.directionSwitched": "控制權已切換至對方桌面。",

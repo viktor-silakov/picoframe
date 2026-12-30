@@ -59,29 +59,23 @@ int32_t tr_mac_tune_udp_socket(int32_t fd) {
 
 // ── Displays ────────────────────────────────────────────────────────────────
 
-int32_t tr_mac_display_count(void) {
-    uint32_t count = 0;
-    CGError err = CGGetActiveDisplayList(0, NULL, &count);
-    if (err != kCGErrorSuccess) return -1;
-    return (int32_t)count;
-}
+#define TR_MAX_DISPLAYS 32
+#define TR_DISPLAY_QUERY_MS 1500
 
-int32_t tr_mac_display_info(
-    int32_t index,
-    uint32_t *id_out,
-    uint32_t *w_out,
-    uint32_t *h_out,
-    uint32_t *scale_x100_out,
-    uint32_t *hz_out,
-    uint32_t *primary_out
-) {
-    if (index < 0) return -1;
-    CGDirectDisplayID displays[32];
-    uint32_t count = 0;
-    CGError err = CGGetActiveDisplayList(32, displays, &count);
-    if (err != kCGErrorSuccess || (uint32_t)index >= count) return -1;
+typedef struct {
+    uint32_t id, w, h, scale_x100, hz, primary;
+} TrDisplayRow;
 
-    CGDirectDisplayID did = displays[index];
+// macOS can take many seconds to answer display queries when its display services are stuck.
+// The host has one main loop, so ask on another thread and wait only briefly.
+static os_unfair_lock g_disp_lock = OS_UNFAIR_LOCK_INIT;
+static TrDisplayRow g_disp_latest[TR_MAX_DISPLAYS]; // guarded by g_disp_lock
+static int32_t g_disp_latest_count = -1;            // guarded by g_disp_lock
+static bool g_disp_busy = false;                    // guarded by g_disp_lock
+static TrDisplayRow g_disp_view[TR_MAX_DISPLAYS];   // what display_info reads, main loop only
+static int32_t g_disp_view_count = -1;
+
+static void tr_read_display(CGDirectDisplayID did, TrDisplayRow *row) {
     CGRect bounds = CGDisplayBounds(did);
     uint32_t w = bounds.size.width > 0.0 ? (uint32_t)llround(bounds.size.width) : 0;
     uint32_t h = bounds.size.height > 0.0 ? (uint32_t)llround(bounds.size.height) : 0;
@@ -103,12 +97,72 @@ int32_t tr_mac_display_info(
         CGDisplayModeRelease(mode);
     }
 
-    if (id_out) *id_out = (uint32_t)did;
-    if (w_out) *w_out = w;
-    if (h_out) *h_out = h;
-    if (scale_x100_out) *scale_x100_out = scale_x100;
-    if (hz_out) *hz_out = hz;
-    if (primary_out) *primary_out = (did == CGMainDisplayID()) ? 1u : 0u;
+    *row = (TrDisplayRow){ (uint32_t)did, w, h, scale_x100, hz, (did == CGMainDisplayID()) ? 1u : 0u };
+}
+
+/// Refreshes the display list. While macOS does not answer, returns the last known list,
+/// or -1 when there is none yet.
+int32_t tr_mac_display_count(void) {
+    dispatch_semaphore_t done = NULL;
+    os_unfair_lock_lock(&g_disp_lock);
+    if (!g_disp_busy) {
+        g_disp_busy = true;
+        done = dispatch_semaphore_create(0);
+    }
+    os_unfair_lock_unlock(&g_disp_lock);
+
+    if (done) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            CGDirectDisplayID ids[TR_MAX_DISPLAYS];
+            TrDisplayRow rows[TR_MAX_DISPLAYS];
+            uint32_t count = 0;
+            bool ok = CGGetActiveDisplayList(TR_MAX_DISPLAYS, ids, &count) == kCGErrorSuccess;
+            if (count > TR_MAX_DISPLAYS) count = TR_MAX_DISPLAYS;
+            for (uint32_t i = 0; ok && i < count; i++) tr_read_display(ids[i], &rows[i]);
+
+            os_unfair_lock_lock(&g_disp_lock);
+            if (ok) memcpy(g_disp_latest, rows, count * sizeof(TrDisplayRow));
+            g_disp_latest_count = ok ? (int32_t)count : -1;
+            g_disp_busy = false;
+            os_unfair_lock_unlock(&g_disp_lock);
+            dispatch_semaphore_signal(done);
+        });
+        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)TR_DISPLAY_QUERY_MS * (int64_t)NSEC_PER_MSEC));
+    }
+
+    os_unfair_lock_lock(&g_disp_lock);
+    g_disp_view_count = g_disp_latest_count;
+    memcpy(g_disp_view, g_disp_latest, sizeof(g_disp_view));
+    os_unfair_lock_unlock(&g_disp_lock);
+    return g_disp_view_count;
+}
+
+/// 1 while macOS has not answered the last display query.
+int32_t tr_mac_displays_stalled(void) {
+    os_unfair_lock_lock(&g_disp_lock);
+    bool busy = g_disp_busy;
+    os_unfair_lock_unlock(&g_disp_lock);
+    return busy ? 1 : 0;
+}
+
+/// Reads one row of the list that the last tr_mac_display_count call returned.
+int32_t tr_mac_display_info(
+    int32_t index,
+    uint32_t *id_out,
+    uint32_t *w_out,
+    uint32_t *h_out,
+    uint32_t *scale_x100_out,
+    uint32_t *hz_out,
+    uint32_t *primary_out
+) {
+    if (index < 0 || index >= g_disp_view_count) return -1;
+    TrDisplayRow row = g_disp_view[index];
+    if (id_out) *id_out = row.id;
+    if (w_out) *w_out = row.w;
+    if (h_out) *h_out = row.h;
+    if (scale_x100_out) *scale_x100_out = row.scale_x100;
+    if (hz_out) *hz_out = row.hz;
+    if (primary_out) *primary_out = row.primary;
     return 0;
 }
 
@@ -3252,6 +3306,11 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 @property(nonatomic, strong) NSURL *baseURL;
 @property(nonatomic, assign) BOOL cleanedUp;
 @property(nonatomic, assign) BOOL wasOccluded;
+@property(nonatomic, strong) NSView *noticeView;
+@property(nonatomic, weak) NSTextField *noticeTitle;
+@property(nonatomic, weak) NSTextField *noticeDetail;
+@property(nonatomic, strong) NSTimer *loadTimer;
+- (void)loadPage;
 - (void)cleanupViewerState;
 - (void)syncWindowTitle;
 - (void)pollLocalPasteboard;
@@ -3401,7 +3460,107 @@ static void tr_viewer_delete_session_sync(NSURL *baseURL, NSString *sessionId) {
     [sess invalidateAndCancel];
 }
 
+/// Covers the page until it has loaded, so a host that does not answer never leaves a blank window.
+static NSView *tr_viewer_make_notice(NSRect frame, NSTextField **titleOut, NSTextField **detailOut) {
+    NSView *view = [[NSView alloc] initWithFrame:frame];
+    view.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    view.wantsLayer = YES;
+    view.layer.backgroundColor = [NSColor colorWithSRGBRed:0x0b / 255.0 green:0x0c / 255.0 blue:0x10 / 255.0 alpha:1.0].CGColor;
+
+    NSTextField *title = [NSTextField labelWithString:@""];
+    title.font = [NSFont systemFontOfSize:20.0 weight:NSFontWeightSemibold];
+    title.textColor = [NSColor colorWithWhite:1.0 alpha:0.92];
+    NSTextField *detail = [NSTextField wrappingLabelWithString:@""];
+    detail.font = [NSFont systemFontOfSize:14.0];
+    detail.textColor = [NSColor colorWithWhite:1.0 alpha:0.6];
+    detail.alignment = NSTextAlignmentCenter;
+    detail.selectable = NO;
+
+    NSStackView *stack = [NSStackView stackViewWithViews:@[title, detail]];
+    stack.orientation = NSUserInterfaceLayoutOrientationVertical;
+    stack.spacing = 10.0;
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    [view addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.centerXAnchor constraintEqualToAnchor:view.centerXAnchor],
+        [stack.centerYAnchor constraintEqualToAnchor:view.centerYAnchor],
+        [detail.widthAnchor constraintLessThanOrEqualToConstant:460.0],
+        [stack.widthAnchor constraintLessThanOrEqualToAnchor:view.widthAnchor constant:-40.0],
+    ]];
+    *titleOut = title;
+    *detailOut = detail;
+    return view;
+}
+
 @implementation TrViewerDelegate
+- (void)showNotice:(NSString *)title detail:(NSString *)detail {
+    WKWebView *webView = self.webView;
+    if (!webView || self.cleanedUp) return;
+    if (!self.noticeView) {
+        NSTextField *titleField = nil, *detailField = nil;
+        self.noticeView = tr_viewer_make_notice(webView.bounds, &titleField, &detailField);
+        self.noticeTitle = titleField;
+        self.noticeDetail = detailField;
+        [webView addSubview:self.noticeView];
+    }
+    self.noticeTitle.stringValue = title;
+    self.noticeDetail.stringValue = detail;
+    fprintf(stderr, "[viewer-diag] notice=\"%s\"\n", title.UTF8String);
+}
+
+- (void)after:(NSTimeInterval)seconds run:(void (^)(TrViewerDelegate *))block {
+    [self.loadTimer invalidate];
+    __weak TrViewerDelegate *weakSelf = self;
+    self.loadTimer = [NSTimer scheduledTimerWithTimeInterval:seconds repeats:NO block:^(NSTimer *timer) {
+        (void)timer;
+        TrViewerDelegate *me = weakSelf;
+        if (me && !me.cleanedUp) block(me);
+    }];
+}
+
+- (void)loadPage {
+    if (!self.noticeView) [self showNotice:@"Connecting…" detail:@""];
+    // A slow Mac still gets time to answer after the notice appears.
+    [self.webView loadRequest:[NSURLRequest requestWithURL:self.baseURL
+                                               cachePolicy:NSURLRequestUseProtocolCachePolicy
+                                           timeoutInterval:30.0]];
+    [self after:8.0 run:^(TrViewerDelegate *me) {
+        [me showNotice:@"The other Mac is not answering"
+                detail:@"PicoFrame on that Mac accepted the connection but has not sent the page. "
+                       @"The Mac may be overloaded or stuck. Still trying…"];
+    }];
+}
+
+- (void)pageFailed:(NSError *)error {
+    fprintf(stderr, "[viewer-diag] nav_error code=%ld\n", (long)(error ? error.code : -1));
+    // Replaced by a newer load, or turned into a download.
+    if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCancelled) return;
+    if ([error.domain isEqualToString:@"WebKitErrorDomain"] && error.code == 102) return;
+    if (!error) {
+        [self showNotice:@"The viewer page stopped" detail:@"Opening it again…"];
+    } else if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorTimedOut) {
+        [self showNotice:@"The other Mac is not answering"
+                  detail:@"It may be asleep, overloaded or stuck. Trying again…"];
+    } else if ([error.domain isEqualToString:NSURLErrorDomain] && error.code == NSURLErrorCannotConnectToHost) {
+        [self showNotice:@"Cannot reach the other Mac"
+                  detail:@"Nothing answers at this address. PicoFrame may be closed there. Trying again…"];
+    } else {
+        [self showNotice:@"Cannot reach the other Mac"
+                  detail:[NSString stringWithFormat:@"%@ Trying again…", error.localizedDescription]];
+    }
+    [self after:3.0 run:^(TrViewerDelegate *me) { [me loadPage]; }];
+}
+
+- (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
+    (void)webView;
+    (void)navigation;
+    [self.loadTimer invalidate];
+    self.loadTimer = nil;
+    [self.noticeView removeFromSuperview];
+    self.noticeView = nil;
+    fprintf(stderr, "[viewer-diag] page_loaded\n");
+}
+
 - (void)webView:(WKWebView *)webView
 decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
 decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler {
@@ -3481,7 +3640,7 @@ didFailNavigation:(WKNavigation *)navigation
       withError:(NSError *)error {
     (void)webView;
     (void)navigation;
-    fprintf(stderr, "[viewer-diag] nav_error code=%ld\n", (long)(error ? error.code : -1));
+    [self pageFailed:error];
 }
 
 - (void)webView:(WKWebView *)webView
@@ -3489,12 +3648,12 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
       withError:(NSError *)error {
     (void)webView;
     (void)navigation;
-    fprintf(stderr, "[viewer-diag] nav_error code=%ld\n", (long)(error ? error.code : -1));
+    [self pageFailed:error];
 }
 
 - (void)webViewWebContentProcessDidTerminate:(WKWebView *)webView {
     (void)webView;
-    fprintf(stderr, "[viewer-diag] nav_error code=%ld\n", (long)-1);
+    [self pageFailed:nil];
 }
 
 - (void)cleanupViewerState {
@@ -3506,6 +3665,8 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
     if (sid && sid.length > 0) {
         tr_viewer_delete_session_sync(self.baseURL, sid);
     }
+    [self.loadTimer invalidate];
+    self.loadTimer = nil;
     if (self.clipboardTimer) {
         [self.clipboardTimer invalidate];
         self.clipboardTimer = nil;
@@ -4651,8 +4812,7 @@ int32_t tr_mac_open_viewer_ex(
             [app activateIgnoringOtherApps:YES];
         }
 
-        NSURLRequest *req = [NSURLRequest requestWithURL:url];
-        [webView loadRequest:req];
+        [delegate loadPage];
 
         signal(SIGTERM, SIG_IGN);
         signal(SIGINT, SIG_IGN);

@@ -205,6 +205,7 @@ python3 scripts/minify-web.py --check web
 python3 scripts/e2e-security.py
 python3 scripts/e2e-reconnect.py
 python3 scripts/e2e-outage.py
+python3 scripts/e2e-stalled-host.py
 python3 scripts/e2e-viewer.py
 
 # 5. Test install.sh offline against the local build

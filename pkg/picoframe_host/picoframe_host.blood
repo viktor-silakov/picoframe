@@ -833,6 +833,7 @@ priv fn build_state_status_json(
     displays: [tr_macos.MacDisplay],
     screen_recording: bool,
     accessibility: bool,
+    displays_stalled: bool,
     is_direct: bool,
 ) -> str {
     let jb = tr_json.JsonBuilder.with_capacity(768u64)
@@ -864,6 +865,7 @@ priv fn build_state_status_json(
     }
     jb.arr_end()
     write_displays_array(mut jb, displays, state.virtual_displays.view_of())
+    jb.kv_bool("displaysStalled", displays_stalled)
     jb.kv_arr_begin("codecs")
     jb.put_str("H264")
     jb.put_str("HEVC")
@@ -2041,6 +2043,9 @@ priv fn handle_offer_post(
     }
     let req_disp: str = json_get_str(parsed, "displayID") ?? (json_get_str(parsed, "displayId") ?? "")
     let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
+    if displays.len() == 0u64 && tr_macos.displays_stalled() {
+        return json_error(503i64, "macOS on this device is not answering display requests.", "DISPLAYS_STALLED", false)
+    }
     let disp_id: u32 = 0u32
     let disp_x: f64 = 0.0
     let disp_y: f64 = 0.0
@@ -3295,7 +3300,8 @@ pub fn host_handle_request(
         let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
         let sr: bool = tr_macos.has_screen_recording()
         let ax: bool = tr_macos.has_accessibility()
-        return json_response(200i64, build_state_status_json(state, displays.view_of(), sr, ax, is_direct), "")
+        let stalled: bool = tr_macos.displays_stalled()
+        return json_response(200i64, build_state_status_json(state, displays.view_of(), sr, ax, stalled, is_direct), "")
     }
 
     if req.method == "GET" && req.path == "/api/device" {
@@ -3459,11 +3465,14 @@ pub fn host_handle_request(
 
     // 5. Static assets
     if req.method == "GET" || req.method == "HEAD" {
-        let initial_status: str = if authed {
+        // Only the page itself carries the status. Do not ask macOS for displays on every script and icon.
+        let is_page: bool = req.path == "/" || req.path == "/index.html" || req.path == "/display" || req.path.starts_with("/display/")
+        let initial_status: str = if authed && is_page {
             let displays: Vec<tr_macos.MacDisplay> = safe_list_displays()
             let sr: bool = tr_macos.has_screen_recording()
             let ax: bool = tr_macos.has_accessibility()
-            build_state_status_json(state, displays.view_of(), sr, ax, is_direct)
+            let stalled: bool = tr_macos.displays_stalled()
+            build_state_status_json(state, displays.view_of(), sr, ax, stalled, is_direct)
         } else {
             ""
         }
