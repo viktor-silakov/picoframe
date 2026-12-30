@@ -2742,3 +2742,77 @@ test "file upload decodes percent-encoded headers and rejects encoded traversal 
         assert host_handle_request(mut state, req_nul, payload.view_of(), false).status == 400i64
     }
 }
+
+test "R-015 host guards: WoL local broadcast, direct primary port collision, active display delete, clear_all_sessions cleanup" {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, CaptureMock, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_r015")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let state: HostState = host_state_new(
+            dir.path(),
+            false,
+            7444u16,
+            "",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            dir.path(),
+            dir.path(),
+        )
+        defer host_state_close(move state)
+        state.primary_port = 18888u16
+
+        // 1. POST /api/wake rejects non-local / external unicast IPv4
+        let ext_wake = host_handle_request(
+            mut state,
+            t_make_req("POST", "/api/wake", "", ""),
+            std.bytes.of_str("{\"mac\":\"aa:bb:cc:dd:ee:ff\",\"broadcast\":\"203.0.113.5\"}").view_of(),
+            false,
+        )
+        assert ext_wake.status == 400i64
+
+        // 2. POST /api/direct rejects colliding with custom primary_port
+        let bad_port = host_handle_request(
+            mut state,
+            t_make_req("POST", "/api/direct", "", ""),
+            std.bytes.of_str("{\"enabled\":true,\"port\":18888}").view_of(),
+            false,
+        )
+        assert bad_port.status == 400i64
+
+        // 3. DELETE /api/displays/:id rejects deleting a display used by an active session (409)
+        let offer_jb = tr_json.JsonBuilder.with_capacity(1024u64)
+        offer_jb.obj_begin()
+        offer_jb.kv_str("sdp", t_sample_offer_sdp())
+        offer_jb.kv_int("fps", 60i64)
+        offer_jb.kv_bool("lockOnDisconnect", true)
+        offer_jb.obj_end()
+        let offer_resp = host_handle_request(
+            mut state,
+            t_make_req("POST", "/api/offer", "", ""),
+            std.bytes.of_str(offer_jb.take() ?? "{}").view_of(),
+            false,
+        )
+        assert offer_resp.status == 200i64
+        let active_did: u32 = state.sessions[0].display_id
+        if active_did > 0u32 {
+            state.virtual_displays.push(active_did)
+            let empty_body: [u8; 0] = []
+            let del_busy = host_handle_request(
+                mut state,
+                t_make_req("DELETE", "/api/displays/$active_did", "", ""),
+                empty_body,
+                false,
+            )
+            assert del_busy.status == 409i64
+            remove_virtual_display_id(mut state.virtual_displays, active_did)
+        }
+
+        // 4. POST /api/control-state (clear_all_sessions) honors lock_on_disconnect and cleans up auto_virtual_display_id
+        let locks_before: i32 = MockSystemActionCtrl.lock_count()
+        let empty_body2: [u8; 0] = []
+        let cs_resp = host_handle_request(mut state, t_make_req("POST", "/api/control-state", "", ""), empty_body2, false)
+        assert cs_resp.status == 200i64
+        assert state.sessions.len_linear() == 0u64
+        assert MockSystemActionCtrl.lock_count() == locks_before + 1
+    }
+}

@@ -998,3 +998,120 @@ test "R3-S2-P1-1 & R3-S2-P1-2: flush_conn_write drops oversized write_buf and re
         std.sys.Net.close_quiet(move close_fd)
     }
 }
+
+test "run_dual_server_loop_dynamic binds and closes direct listener at runtime" {
+    provide { std.tasks.PoolTasks, std.sys.Net.Live, std.sys.Poll.Live } {
+        let primary: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+        defer std.sys.Net.close_quiet(move primary)
+        let primary_port: u16 = std.sys.Net.local_port(primary)?
+        let sleeper: std.sys.Poller = std.sys.Poll.open()?
+        defer {
+            let _ = try std.sys.Poll.close(mut sleeper)
+        }
+        let sleep_ev: Vec<std.sys.PollEvent> = Vec.with_capacity(4)
+
+        // Pick a free ephemeral port for dynamic direct binding, then release it
+        let dyn_port: u16 = {
+            let probe_fd: std.os.Fd = bind_listener("127.0.0.1", 0u16)?
+            defer std.sys.Net.close_quiet(move probe_fd)
+            std.sys.Net.local_port(probe_fd)?
+        }
+
+        let desired_lock: std.sync.Mutex<Option<u16>> = std.sync.Mutex.new(.None)
+        defer { let _ = std.sync.Mutex.into_inner(move desired_lock) }
+        let active_lock: std.sync.Mutex<(bool, u16)> = std.sync.Mutex.new((false, 0u16))
+        defer { let _ = std.sync.Mutex.into_inner(move active_lock) }
+        let stop_lock: std.sync.Mutex<bool> = std.sync.Mutex.new(false)
+        defer { let _ = std.sync.Mutex.into_inner(move stop_lock) }
+        let cfg = LoopConfig { max_requests: 0u64, tick_ms: 5u64, max_body_bytes: 65536u64 }
+
+        scope {
+            let server_task = fork {
+                let init_direct: Option<std.os.Fd> = .None
+                try run_dual_server_loop_dynamic(
+                    primary,
+                    move init_direct,
+                    cfg,
+                    "127.0.0.1",
+                    { req, is_direct => noop_precheck(req, is_direct) },
+                    { req, _body, is_direct =>
+                        let tag: str = if is_direct { "direct" } else { "primary" }
+                        HttpResponseData {
+                            status: 200,
+                            content_type: "text/plain; charset=utf-8",
+                            body: std.bytes.of_str("${req.path}:$tag"),
+                            extra_headers: "",
+                        }
+                    },
+                    { =>
+                        !std.sync.Mutex.with(stop_lock) { s => s }
+                    },
+                    { =>
+                        std.sync.Mutex.with(desired_lock) { d => d }
+                    },
+                    { listening, port =>
+                        std.sync.Mutex.with(active_lock) { mut a =>
+                            a = (listening, port)
+                        }
+                    },
+                )
+            }
+
+            let client_res = try {
+                // 1. Primary works while direct is disabled
+                let p_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: primary_port }
+                let c1: std.os.Fd = std.sys.Net.connect(p_addr, .None)?
+                defer std.sys.Net.close_quiet(move c1)
+                std.sys.Net.send(c1, std.bytes.of_str("GET /one HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").view_of())?
+                let r1: str = recv_http_response(c1)?
+                assert r1.contains("/one:primary")
+
+                // 2. Enable direct dynamically on dyn_port
+                std.sync.Mutex.with(desired_lock) { mut d => d = .Some(dyn_port) }
+                let bound: bool = false
+                let wi: u64 = 0u64
+                while wi < 100u64 {
+                    let (l, p) = std.sync.Mutex.with(active_lock) { a => a }
+                    if l && p == dyn_port {
+                        bound = true
+                        break
+                    }
+                    let _ = try std.sys.Poll.wait(mut sleeper, mut sleep_ev, .Some(5_000_000u64))
+                    wi = wi + 1u64
+                }
+                assert bound
+
+                let d_addr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: dyn_port }
+                let c2: std.os.Fd = std.sys.Net.connect(d_addr, .None)?
+                defer std.sys.Net.close_quiet(move c2)
+                std.sys.Net.send(c2, std.bytes.of_str("GET /two HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").view_of())?
+                let r2: str = recv_http_response(c2)?
+                assert r2.contains("/two:direct")
+
+                // 3. Disable direct dynamically -> active state flips to false
+                std.sync.Mutex.with(desired_lock) { mut d => d = .None }
+                let closed_ok: bool = false
+                wi = 0u64
+                while wi < 100u64 {
+                    let (l, _p) = std.sync.Mutex.with(active_lock) { a => a }
+                    if !l {
+                        closed_ok = true
+                        break
+                    }
+                    let _ = try std.sys.Poll.wait(mut sleeper, mut sleep_ev, .Some(5_000_000u64))
+                    wi = wi + 1u64
+                }
+                assert closed_ok
+            }
+
+            std.sync.Mutex.with(stop_lock) { mut s => s = true }
+            if client_res is .Err(_) {
+                std.tasks.Task.cancel(move server_task)
+                client_res?
+            } else {
+                let srv_res = std.tasks.Task.join_ok(move server_task)
+                assert srv_res is .Ok(_)
+            }
+        }
+    }
+}

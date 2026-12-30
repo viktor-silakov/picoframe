@@ -23,6 +23,7 @@
 #include <objc/runtime.h>
 #include <os/lock.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
 #include <stddef.h>
@@ -809,6 +810,8 @@ static NSString *tr_mac_current_input_source_info(BOOL *outIsAscii) {
     return curID;
 }
 
+static pthread_mutex_t g_tis_lock = PTHREAD_MUTEX_INITIALIZER;
+
 // mode: 0 = toggle ASCII <-> non-ASCII, 1 = ensure ASCII, 2 = ensure non-ASCII
 void tr_mac_switch_input_source(int32_t mode) {
     if (mode < 0 || mode > 2) return;
@@ -818,17 +821,27 @@ void tr_mac_switch_input_source(int32_t mode) {
     static NSString *s_last_ascii_id = nil;
     static NSString *s_last_non_ascii_id = nil;
 
+    pthread_mutex_lock(&g_tis_lock);
     @autoreleasepool {
         BOOL curIsAscii = NO;
         NSString *curID = tr_mac_current_input_source_info(&curIsAscii);
-        if (!curID) return;
+        if (!curID) {
+            pthread_mutex_unlock(&g_tis_lock);
+            return;
+        }
 
         if (curIsAscii) {
             s_last_ascii_id = curID;
-            if (mode == 1) return;
+            if (mode == 1) {
+                pthread_mutex_unlock(&g_tis_lock);
+                return;
+            }
         } else {
             s_last_non_ascii_id = curID;
-            if (mode == 2) return;
+            if (mode == 2) {
+                pthread_mutex_unlock(&g_tis_lock);
+                return;
+            }
         }
 
         BOOL wantAscii = (mode == 1) ? YES : (mode == 2) ? NO : !curIsAscii;
@@ -839,7 +852,10 @@ void tr_mac_switch_input_source(int32_t mode) {
             (__bridge NSString *)api->kIsEnabled: @YES,
         };
         CFArrayRef list = api->create_list((__bridge CFDictionaryRef)filter, false);
-        if (!list) return;
+        if (!list) {
+            pthread_mutex_unlock(&g_tis_lock);
+            return;
+        }
 
         TrTISInputSourceRef target = NULL;
         TrTISInputSourceRef firstAscii = NULL;
@@ -923,7 +939,11 @@ void tr_mac_switch_input_source(int32_t mode) {
             OSStatus st = api->select(target);
             NSString *afterID = tr_mac_current_input_source_info(NULL);
             if (st != noErr || !afterID || ![afterID isEqualToString:targetID]) {
-                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.015, false);
+                if ([NSThread isMainThread]) {
+                    CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.015, false);
+                } else {
+                    usleep(15000);
+                }
                 (void)api->select(target);
                 afterID = tr_mac_current_input_source_info(NULL);
             }
@@ -937,6 +957,7 @@ void tr_mac_switch_input_source(int32_t mode) {
         }
         CFRelease(list);
     }
+    pthread_mutex_unlock(&g_tis_lock);
 }
 
 void tr_mac_key_event(uint16_t keycode, int32_t down, uint64_t flags) {
@@ -1855,14 +1876,15 @@ static void tr_vt_output_cb(
         return 0;
     }
     TrAudioSlot slot = _audio_ring[_audio_head];
-    if (slot.len > cap || slot.len > (size_t)INT32_MAX) {
-        os_unfair_lock_unlock(&_audio_lock);
-        return -1;
-    }
     _audio_ring[_audio_head] = (TrAudioSlot){0};
     _audio_head = (_audio_head + 1) % TR_AUDIO_RING_CAP;
     _audio_count--;
     os_unfair_lock_unlock(&_audio_lock);
+
+    if (slot.len > cap || slot.len > (size_t)INT32_MAX) {
+        free(slot.data);
+        return -1;
+    }
 
     memcpy(buf, slot.data, slot.len);
     free(slot.data);
@@ -1944,7 +1966,7 @@ static void tr_vt_output_cb(
         return;
     }
 
-    uint8_t ablBuf[offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer)];
+    _Alignas(AudioBufferList) uint8_t ablBuf[offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer)];
     AudioBufferList *abl = (AudioBufferList *)ablBuf;
     CMBlockBufferRef blockBuf = NULL;
     OSStatus err = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
@@ -2051,7 +2073,7 @@ static void tr_vt_output_cb(
     _forceKeyframe = YES;
     uint64_t gen = ++_kfReqGen;
     SCStream *stream = _stream;
-    SCStreamConfiguration *cfg = _stream_cfg;
+    SCStreamConfiguration *cfg = _stream_cfg ? [_stream_cfg copy] : nil;
     dispatch_queue_t q = _queue;
     os_unfair_lock_unlock(&_lock);
 
@@ -2123,8 +2145,9 @@ static void tr_vt_output_cb(
         return;
     }
     cfg.showsCursor = showCursor;
+    SCStreamConfiguration *cfgCopy = [cfg copy];
     os_unfair_lock_unlock(&_lock);
-    [stream updateConfiguration:cfg completionHandler:^(NSError *e) { (void)e; }];
+    [stream updateConfiguration:cfgCopy completionHandler:^(NSError *e) { (void)e; }];
 }
 
 - (void)setFps:(uint32_t)fps {
@@ -2142,6 +2165,7 @@ static void tr_vt_output_cb(
         return;
     }
     cfg.minimumFrameInterval = nextInterval;
+    SCStreamConfiguration *cfgCopy = [cfg copy];
     VTCompressionSessionRef vt = _vt;
     if (vt) CFRetain(vt);
     os_unfair_lock_unlock(&_lock);
@@ -2151,7 +2175,7 @@ static void tr_vt_output_cb(
         VTSessionSetProperty(vt, kVTCompressionPropertyKey_MaxKeyFrameInterval, (__bridge CFNumberRef)@(targetFps * 30));
         CFRelease(vt);
     }
-    [stream updateConfiguration:cfg completionHandler:^(NSError *e) { (void)e; }];
+    [stream updateConfiguration:cfgCopy completionHandler:^(NSError *e) { (void)e; }];
 }
 
 - (BOOL)updateExcludedWindowId:(uint32_t)windowId {
@@ -2268,12 +2292,14 @@ static void tr_vt_output_cb(
     }
     _lastPixelBuf = CVBufferRetain(pixelBuf);
     CMTime encPts = pts;
-    if (CMTIME_IS_VALID(_lastInputPts) && CMTIME_IS_VALID(pts) && CMTimeCompare(pts, _lastInputPts) <= 0) {
+    if (!CMTIME_IS_VALID(encPts)) {
+        encPts = CMTIME_IS_VALID(_lastInputPts)
+            ? CMTimeAdd(_lastInputPts, CMTimeMake(1, 1000))
+            : CMTimeMake(0, 1000);
+    } else if (CMTIME_IS_VALID(_lastInputPts) && CMTimeCompare(encPts, _lastInputPts) <= 0) {
         encPts = CMTimeAdd(_lastInputPts, CMTimeMake(1, 1000));
     }
-    if (CMTIME_IS_VALID(encPts)) {
-        _lastInputPts = encPts;
-    }
+    _lastInputPts = encPts;
     os_unfair_lock_unlock(&_lock);
 
     CFDictionaryRef props = NULL;
@@ -2292,6 +2318,12 @@ static void tr_vt_output_cb(
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
     (void)stream; (void)error;
+    os_unfair_lock_lock(&_lock);
+    _stopped = YES;
+    os_unfair_lock_unlock(&_lock);
+    os_unfair_lock_lock(&_audio_lock);
+    _audio_stopped = YES;
+    os_unfair_lock_unlock(&_audio_lock);
 }
 
 - (void)stopSession {
@@ -2429,8 +2461,8 @@ int64_t tr_mac_capture_start_ex(
         uint32_t h = height > 0 ? height : (uint32_t)target.height;
         w = (w / 2) * 2; if (w < 2) w = 2;
         h = (h / 2) * 2; if (h < 2) h = 2;
-        uint32_t targetFps = fps > 0 ? fps : 30;
-        uint32_t kbps = bitrate_kbps > 0 ? bitrate_kbps : 4000;
+        uint32_t targetFps = (fps > 0 && fps <= 240) ? fps : 30u;
+        uint32_t kbps = bitrate_kbps > 0 ? (bitrate_kbps > 500000u ? 500000u : bitrate_kbps) : 4000u;
 
         BOOL wantAudio = (capture_audio != 0);
         TrCaptureSession *sess = [[TrCaptureSession alloc] initWithHevc:(hevc != 0) captureAudio:wantAudio];
@@ -2587,6 +2619,16 @@ int64_t tr_mac_capture_start_ex(
         if (handle == 0) {
             [sess stopSession];
             return 0;
+        }
+
+        // Close TOCTOU window: if the privacy curtain activated while startCapture was in flight,
+        // apply window exclusion to this newly registered capture session immediately.
+        os_unfair_lock_lock(&g_curtain_lock);
+        uint32_t postCurtainWid = g_curtain_wid;
+        uint32_t postCurtainDid = g_curtain_display_id;
+        os_unfair_lock_unlock(&g_curtain_lock);
+        if (postCurtainWid != 0 && postCurtainDid == (uint32_t)target.displayID && postCurtainWid != curtainWid) {
+            [sess updateExcludedWindowId:postCurtainWid];
         }
         return handle;
     }
@@ -5280,42 +5322,51 @@ int32_t tr_mac_curtain_is_active(void) {
     return 0;
 }
 
-int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
-    if (enabled == 0) {
-        os_unfair_lock_lock(&g_curtain_lock);
-        pid_t pid = g_curtain_pid;
-        int fd = g_curtain_stdin_fd;
-        g_curtain_pid = 0;
-        g_curtain_stdin_fd = -1;
-        g_curtain_wid = 0;
-        g_curtain_display_id = 0;
-        os_unfair_lock_unlock(&g_curtain_lock);
+static pthread_mutex_t g_curtain_op_lock = PTHREAD_MUTEX_INITIALIZER;
 
-        if (fd >= 0) {
-            close(fd);
-        }
-        if (pid > 0) {
-            kill(pid, SIGTERM);
-            BOOL reaped = NO;
-            for (int i = 0; i < 30; i++) {
-                int st = 0;
-                pid_t r = waitpid(pid, &st, WNOHANG);
-                if (r == pid || (r < 0 && errno == ECHILD)) {
-                    reaped = YES;
-                    break;
-                }
-                usleep(10000);
+static int32_t tr_mac_curtain_disable_locked(void) {
+    os_unfair_lock_lock(&g_curtain_lock);
+    pid_t pid = g_curtain_pid;
+    int fd = g_curtain_stdin_fd;
+    g_curtain_pid = 0;
+    g_curtain_stdin_fd = -1;
+    g_curtain_wid = 0;
+    g_curtain_display_id = 0;
+    os_unfair_lock_unlock(&g_curtain_lock);
+
+    if (fd >= 0) {
+        close(fd);
+    }
+    if (pid > 0) {
+        kill(pid, SIGTERM);
+        BOOL reaped = NO;
+        for (int i = 0; i < 30; i++) {
+            int st = 0;
+            pid_t r = waitpid(pid, &st, WNOHANG);
+            if (r == pid || (r < 0 && errno == ECHILD)) {
+                reaped = YES;
+                break;
             }
-            if (!reaped) {
-                kill(pid, SIGKILL);
-                int st = 0;
-                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
-            }
+            usleep(10000);
         }
-        for (TrCaptureSession *s in tr_curtain_collect_sessions(0)) {
-            [s updateExcludedWindowId:0];
+        if (!reaped) {
+            kill(pid, SIGKILL);
+            int st = 0;
+            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
         }
-        return 0;
+    }
+    for (TrCaptureSession *s in tr_curtain_collect_sessions(0)) {
+        [s updateExcludedWindowId:0];
+    }
+    return 0;
+}
+
+int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
+    pthread_mutex_lock(&g_curtain_op_lock);
+    if (enabled == 0) {
+        int32_t rc = tr_mac_curtain_disable_locked();
+        pthread_mutex_unlock(&g_curtain_op_lock);
+        return rc;
     }
 
     uint32_t effDisplay = display_id != 0 ? display_id : (uint32_t)CGMainDisplayID();
@@ -5327,30 +5378,35 @@ int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
     os_unfair_lock_unlock(&g_curtain_lock);
 
     if (sameDisplay) {
+        pthread_mutex_unlock(&g_curtain_op_lock);
         return 0;
     }
     if (alreadyActive) {
-        tr_mac_curtain_set(0, 0);
+        (void)tr_mac_curtain_disable_locked();
     }
 
     char rawPath[PATH_MAX];
     uint32_t pathSz = (uint32_t)sizeof(rawPath);
     if (_NSGetExecutablePath(rawPath, &pathSz) != 0) {
+        pthread_mutex_unlock(&g_curtain_op_lock);
         return -1;
     }
     char resolvedPath[PATH_MAX];
     if (!realpath(rawPath, resolvedPath)) {
+        pthread_mutex_unlock(&g_curtain_op_lock);
         return -1;
     }
 
     int inPipe[2] = { -1, -1 };
     int outPipe[2] = { -1, -1 };
     if (pipe(inPipe) != 0) {
+        pthread_mutex_unlock(&g_curtain_op_lock);
         return -1;
     }
     if (pipe(outPipe) != 0) {
         close(inPipe[0]);
         close(inPipe[1]);
+        pthread_mutex_unlock(&g_curtain_op_lock);
         return -1;
     }
     fcntl(inPipe[1], F_SETFD, FD_CLOEXEC);
@@ -5362,6 +5418,7 @@ int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
         close(inPipe[1]);
         close(outPipe[0]);
         close(outPipe[1]);
+        pthread_mutex_unlock(&g_curtain_op_lock);
         return -1;
     }
     posix_spawn_file_actions_adddup2(&fa, inPipe[0], STDIN_FILENO);
@@ -5390,6 +5447,7 @@ int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
     if (spRc != 0 || pid <= 0) {
         close(inPipe[1]);
         close(outPipe[0]);
+        pthread_mutex_unlock(&g_curtain_op_lock);
         return -1;
     }
 
@@ -5449,6 +5507,7 @@ int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
         kill(pid, SIGKILL);
         int st = 0;
         while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+        pthread_mutex_unlock(&g_curtain_op_lock);
         return -1;
     }
 
@@ -5462,9 +5521,11 @@ int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
     NSArray<TrCaptureSession *> *sessions = tr_curtain_collect_sessions(effDisplay);
     for (TrCaptureSession *s in sessions) {
         if (![s updateExcludedWindowId:wid]) {
-            tr_mac_curtain_set(0, 0);
+            (void)tr_mac_curtain_disable_locked();
+            pthread_mutex_unlock(&g_curtain_op_lock);
             return -1;
         }
     }
+    pthread_mutex_unlock(&g_curtain_op_lock);
     return 0;
 }

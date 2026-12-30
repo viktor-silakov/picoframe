@@ -89,6 +89,7 @@ pub linear struct HostState {
     pub next_session_num: u64,
     pub web_dir: str,
     pub bind_ip: str,
+    pub primary_port: u16,
     pub direct_enabled: bool,
     pub direct_port: u16,
     pub direct_token: str,
@@ -458,6 +459,7 @@ pub fn host_state_new(
         next_session_num: 1u64,
         web_dir: web_dir.clone(),
         bind_ip: DEFAULT_BIND_IP,
+        primary_port: DEFAULT_HTTP_PORT,
         direct_enabled: direct_enabled,
         direct_port: if direct_port > 0u16 { direct_port } else { DEFAULT_DIRECT_PORT },
         direct_token: direct_token.clone(),
@@ -523,7 +525,30 @@ pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, tr_macos
 
 priv fn clear_all_sessions(mut state: HostState) needs { tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
     let old: Vec<ActiveSession> = std.mem.replace(mut state.sessions, Vec.new_linear<ActiveSession>())
+    let auto_vds: Vec<u32> = Vec.new()
+    let want_lock: bool = false
+    while old.len_linear() > 0u64 {
+        match (try Vec.pop_linear(mut old)) {
+            .Ok(s) => {
+                if s.auto_virtual_display_id > 0u32 {
+                    auto_vds.push(s.auto_virtual_display_id)
+                }
+                if s.lock_on_disconnect {
+                    want_lock = true
+                }
+                close_active_session(move s)
+            }
+            .Err(_) => break,
+        }
+    }
     Vec.drain_with(move old) { move s => close_active_session(move s) }
+    let vi: u64 = 0u64
+    while vi < auto_vds.len() {
+        let vid: u32 = auto_vds[vi]
+        let _ = try tr_macos.virtual_display_destroy(vid)
+        remove_virtual_display_id(mut state.virtual_displays, vid)
+        vi = vi + 1u64
+    }
     if state.host_curtain_active {
         let _ = tr_macos.curtain_set(0u32, false)
         state.host_curtain_active = false
@@ -536,6 +561,9 @@ priv fn clear_all_sessions(mut state: HostState) needs { tr_macos.MacSys, tr_mac
     if state.power_asserted {
         let _ = try tr_macos.power_prevent_sleep(false)
         state.power_asserted = false
+    }
+    if want_lock {
+        let _ = try tr_macos.lock_screen()
     }
 }
 
@@ -1698,7 +1726,7 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
         }
     }
 
-    if do_mdns && state.direct_enabled && state.advertised_ip.len() > 0u64 {
+    if do_mdns && state.direct_enabled && state.direct_listening && state.advertised_ip.len() > 0u64 {
         let _ = tr_tailscale.announce_mdns_once("PicoFrame Mac", state.direct_port, state.advertised_ip)
     }
 
@@ -1721,6 +1749,37 @@ pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, std.sys.Stdi
 }
 
 // ---------- Wake-on-LAN UDP helper ----------
+
+priv fn build_local_wol_ifaces() -> Vec<tr_wol.LanIface> needs { std.sys.Net } {
+    let out: Vec<tr_wol.LanIface> = Vec.new()
+    let addrs: Vec<std.sys.Ipv4Addr> = match (try std.sys.Net.local_addrs()) {
+        .Ok(list) => list,
+        .Err(_) => return out,
+    }
+    for addr in addrs {
+        let octs: [u8; 4] = addr.octets()
+        let a: u8 = octs[0]
+        let b: u8 = octs[1]
+        let is_rfc1918: bool = (a == 192u8 && b == 168u8) || a == 10u8 || (a == 172u8 && b >= 16u8 && b <= 31u8)
+        if !is_rfc1918 {
+            continue
+        }
+        let ip_s: str = addr.text()
+        match tr_wol.parse_cidr("$ip_s/24") {
+            .Some(sub) => {
+                out.push(tr_wol.LanIface {
+                    name: "lan",
+                    mac: "",
+                    ip: ip_s,
+                    broadcast: tr_wol.format_ipv4(sub.broadcast),
+                    subnet: tr_wol.format_subnet_cidr(sub),
+                })
+            }
+            .None => {}
+        }
+    }
+    out
+}
 
 priv fn send_wol_packet(mac_str: str, broadcast_ip: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
     let target_ip: str = if broadcast_ip.len() > 0u64 { broadcast_ip } else { DEFAULT_BROADCAST_IP }
@@ -2040,9 +2099,12 @@ priv fn handle_offer_post(
             .Some(evict_idx) => {
                 match (try Vec.swap_remove(mut state.sessions, evict_idx)) {
                     .Ok(evicted) => {
+                        let ev_auto_vd: u32 = evicted.auto_virtual_display_id
+                        let ev_lock: bool = evicted.lock_on_disconnect
                         close_active_session(move evicted)
                         sync_host_audio_mute(mut state)
                         let _ = sync_host_curtain(mut state)
+                        cleanup_closed_session_actions(mut state, ev_auto_vd, ev_lock)
                     }
                     .Err(_) => {}
                 }
@@ -2533,14 +2595,20 @@ priv fn handle_session_request(
             .Ok(s) => s,
             .Err(_) => return json_error(404i64, "Session closed.", "NOT_FOUND", false),
         }
+        let (new_x, new_y): (f64, f64) = match (try tr_macos.display_origin(new_id)) {
+            .Ok(o) => o,
+            .Err(_) => (0.0, 0.0),
+        }
         sess.display_id = new_id
+        sess.disp_x = new_x
+        sess.disp_y = new_y
         sess.disp_w = new_w
         sess.disp_h = new_h
         match json_get_bool(parsed, "showCursor") {
             .Some(sc) => apply_session_show_cursor(mut sess, sc, false)
             .None => {}
         }
-        if sess.capture_handle > 0i64 {
+        if sess.capture_handle > 0i64 || new_id > 0u32 {
             restart_session_capture(mut sess)
         }
         state.sessions.push_linear(move sess)
@@ -2682,6 +2750,9 @@ priv fn handle_displays_request(
             .None => return json_error(404i64, "Display not found.", "NOT_FOUND", false),
         }
         if req.method == "DELETE" && parts.len() == 1u64 {
+            if any_session_uses_display(state.sessions, did) {
+                return json_error(409i64, "Display is in use by an active session.", "DISPLAY_IN_USE", false)
+            }
             match (try tr_macos.virtual_display_destroy(did)) {
                 .Ok(_) => {
                     remove_virtual_display_id(mut state.virtual_displays, did)
@@ -3058,8 +3129,8 @@ priv fn handle_direct_post(
     }
     match json_get_i64(parsed, "port") {
         .Some(p) => {
-            if !is_valid_direct_port(p, 0i64) {
-                return json_error(400i64, "Direct port must be between 1024 and 65535 (excluding 7443 and 17581).", "BAD_PORT", false)
+            if !is_valid_direct_port(p, state.primary_port.to_i64()) {
+                return json_error(400i64, "Direct port must be between 1024 and 65535 (excluding reserved and primary ports).", "BAD_PORT", false)
             }
             state.direct_port = p.to_u16()
         }
@@ -3474,8 +3545,9 @@ pub fn host_handle_request(
         }
         let bcast: str = json_get_str(parsed, "broadcast") ?? DEFAULT_BROADCAST_IP
         let bcast_eff: str = if bcast.len() > 0u64 { bcast } else { DEFAULT_BROADCAST_IP }
-        if !tr_wol.is_valid_broadcast_ipv4(bcast_eff) {
-            return json_error(400i64, "Invalid broadcast IPv4 address.", "BAD_BROADCAST", false)
+        let local_wol_lans: Vec<tr_wol.LanIface> = build_local_wol_ifaces()
+        if !tr_wol.is_allowed_local_broadcast(bcast_eff, local_wol_lans.view_of()) {
+            return json_error(400i64, "Broadcast IPv4 must be 255.255.255.255 or a local LAN subnet broadcast.", "BAD_BROADCAST", false)
         }
         match (try send_wol_packet(raw_mac, bcast_eff)) {
             .Ok(norm_mac) => {
@@ -4064,6 +4136,14 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             tailscale_url = ts_status.https_url
         }
 
+        let (tcp_media_listener, tcp_media_port): (Option<std.os.Fd>, u16) = if cli.tcp_media_enabled {
+            let tl: std.os.Fd = tr_http_server.bind_listener("127.0.0.1", cli.tcp_media_port)?
+            let tp: u16 = std.sys.Net.local_port(tl) ?? cli.tcp_media_port
+            (.Some(move tl), tp)
+        } else {
+            (.None, 0u16)
+        }
+
         let (direct_listener, direct_listening, actual_direct_port): (Option<std.os.Fd>, bool, u16) = if direct_en {
             match (try tr_http_server.bind_listener("0.0.0.0", direct_port)) {
                 .Ok(dl) => {
@@ -4078,20 +4158,6 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         } else {
             (.None, false, direct_port)
         }
-        defer {
-            match move direct_listener {
-                .Some(fd) => std.sys.Net.close_quiet(move fd),
-                .None => {},
-            }
-        }
-
-        let (tcp_media_listener, tcp_media_port): (Option<std.os.Fd>, u16) = if cli.tcp_media_enabled {
-            let tl: std.os.Fd = tr_http_server.bind_listener("127.0.0.1", cli.tcp_media_port)?
-            let tp: u16 = std.sys.Net.local_port(tl) ?? cli.tcp_media_port
-            (.Some(move tl), tp)
-        } else {
-            (.None, 0u16)
-        }
 
         let init_state: HostState = host_state_new(
             web_dir,
@@ -4105,6 +4171,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             default_desktop_dir(),
         )
         init_state.bind_ip = cli.bind_ip.clone()
+        init_state.primary_port = actual_port
         init_state.require_primary_auth = require_primary_auth
         init_state.tailscale_ip = ts_status.self_ip.clone()
         if ts_status.dns_name.len() > 0u64 {
@@ -4136,6 +4203,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             match (try write_link_file(cli.link_file, link_json)) {
                 .Ok(_) => {}
                 .Err(e) => {
+                    match move direct_listener {
+                        .Some(fd) => std.sys.Net.close_quiet(move fd),
+                        .None => {},
+                    }
                     host_state_close(move init_state)
                     fail e
                 }
@@ -4150,6 +4221,10 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         match (try print_startup_banner(cli.bind_ip, actual_port, init_state)) {
             .Ok(_) => {}
             .Err(e) => {
+                match move direct_listener {
+                    .Some(fd) => std.sys.Net.close_quiet(move fd),
+                    .None => {},
+                }
                 host_state_close(move init_state)
                 fail e
             }
@@ -4163,10 +4238,11 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             max_body_bytes: def_cfg.max_body_bytes,
         }
 
-        let loop_res = try tr_http_server.run_dual_server_loop_with_precheck(
+        let loop_res = try tr_http_server.run_dual_server_loop_dynamic(
             primary_listener,
-            direct_listener,
+            move direct_listener,
             loop_cfg,
+            "0.0.0.0",
             { req, is_direct =>
                 std.sync.Mutex.with(state_lock) { mut st =>
                     host_precheck_request(st, req, is_direct)
@@ -4180,6 +4256,23 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             { =>
                 std.sync.Mutex.with(state_lock) { mut st =>
                     host_tick(mut st)
+                }
+            },
+            { =>
+                std.sync.Mutex.with(state_lock) { st =>
+                    if st.direct_enabled {
+                        .Some(st.direct_port)
+                    } else {
+                        .None
+                    }
+                }
+            },
+            { listening, port =>
+                std.sync.Mutex.with(state_lock) { mut st =>
+                    st.direct_listening = listening
+                    if listening && port > 0u16 {
+                        st.direct_port = port
+                    }
                 }
             },
         )
