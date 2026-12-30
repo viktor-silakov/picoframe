@@ -30,7 +30,7 @@ test "permission queries return booleans without crashing" {
 }
 
 test "invalid capture and audio handles fail safely without crashing" {
-    provide { MacSys } {
+    provide { MacSys, CaptureSys.Live } {
         let r0 = try { capture_poll_frame(0)? }
         assert r0.is_err()
         let r_neg = try { capture_poll_frame(-42)? }
@@ -85,7 +85,7 @@ test "AudioToolbox Opus encodes 440 Hz stereo sine frame" {
 }
 
 test "cursor_shape returns valid CSS cursor and capture_set_show_cursor handles invalid handle" {
-    provide { MacSys } {
+    provide { MacSys, CaptureSys.Live } {
         let shape = cursor_shape()
         assert shape == "default"
             || shape == "text"

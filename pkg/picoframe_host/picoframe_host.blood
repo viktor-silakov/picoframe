@@ -495,7 +495,7 @@ pub fn host_state_new(
     }
 }
 
-pub fn close_active_session(move sess: ActiveSession) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
+pub fn close_active_session(move sess: ActiveSession) needs { tr_macos.MacSys, tr_macos.CaptureSys, std.sys.Net, DtlsCryptoSys } {
     let ActiveSession { rtc, capture_handle, .. } = move sess
     if capture_handle > 0i64 {
         tr_macos.capture_stop(capture_handle)
@@ -503,7 +503,7 @@ pub fn close_active_session(move sess: ActiveSession) needs { tr_macos.MacSys, s
     rtc_session_close(move rtc)
 }
 
-pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
+pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
     let HostState { sessions, power_asserted, host_audio_muted, host_curtain_active, tcp_media_listener, .. } = move state
     Vec.drain_with(move sessions) { move s => close_active_session(move s) }
     match move tcp_media_listener {
@@ -521,7 +521,7 @@ pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, tr_macos
     }
 }
 
-priv fn clear_all_sessions(mut state: HostState) needs { tr_macos.MacSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
+priv fn clear_all_sessions(mut state: HostState) needs { tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
     let old: Vec<ActiveSession> = std.mem.replace(mut state.sessions, Vec.new_linear<ActiveSession>())
     Vec.drain_with(move old) { move s => close_active_session(move s) }
     if state.host_curtain_active {
@@ -555,7 +555,7 @@ priv fn sync_host_audio_mute(mut state: HostState) needs { tr_macos.MacSys } {
     }
 }
 
-priv fn clear_sessions_curtain_flag(mut state: HostState) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
+priv fn clear_sessions_curtain_flag(mut state: HostState) needs { tr_macos.MacSys, tr_macos.CaptureSys, std.sys.Net, DtlsCryptoSys } {
     let tmp: Vec<ActiveSession> = Vec.new_linear<ActiveSession>()
     while state.sessions.len_linear() > 0u64 {
         match (try Vec.pop_linear(mut state.sessions)) {
@@ -575,7 +575,7 @@ priv fn clear_sessions_curtain_flag(mut state: HostState) needs { tr_macos.MacSy
     Vec.drain_with(move tmp) { move s => close_active_session(move s) }
 }
 
-priv fn sync_host_curtain(mut state: HostState) -> bool needs { tr_macos.MacSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
+priv fn sync_host_curtain(mut state: HostState) -> bool needs { tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
     let want_curtain: bool = false
     let want_did: u32 = 0u32
     let i: u64 = 0u64
@@ -1376,7 +1376,7 @@ priv fn tick_one_session(
     send_sr: bool,
     poll_cursor: bool,
     adapt_bwe: bool,
-) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys, CryptoSys } {
+) needs { std.sys.Net, tr_macos.MacSys, tr_macos.CaptureSys, DtlsCryptoSys, CryptoSys } {
     let payloads: Vec<Vec<u8>> = rtc_session_poll_udp(mut sess.rtc, 64u64)
     if sess.rtc.stats.packets_recv > sess.last_recv_packets {
         sess.last_recv_packets = sess.rtc.stats.packets_recv
@@ -1557,7 +1557,7 @@ priv fn poll_tcp_media_accept(mut state: HostState) needs { std.sys.Net } {
     }
 }
 
-pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
+pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     state.tick_count = state.tick_count + 1u64
     let send_sr: bool = now_ns >= state.next_sr_ns
     if send_sr {
@@ -1716,7 +1716,7 @@ pub fn host_tick_at(mut state: HostState, now_ns: u64) -> bool needs { std.sys.N
     true
 }
 
-pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
+pub fn host_tick(mut state: HostState) -> bool needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     host_tick_at(mut state, std.perf.now_ns())
 }
 
@@ -1903,7 +1903,7 @@ priv fn start_session_capture(
     hevc: bool,
     audio_enabled: bool,
     show_cursor: bool,
-) -> i64 needs { tr_macos.MacSys } {
+) -> i64 needs { tr_macos.MacSys, tr_macos.CaptureSys } {
     if !tr_macos.has_screen_recording() || display_id == 0u32 || width == 0u32 || height == 0u32 {
         return 0i64
     }
@@ -1923,7 +1923,7 @@ priv fn start_session_capture(
     }
 }
 
-priv fn restart_session_capture(mut sess: ActiveSession) needs { tr_macos.MacSys } {
+priv fn restart_session_capture(mut sess: ActiveSession) needs { tr_macos.MacSys, tr_macos.CaptureSys } {
     if sess.capture_handle > 0i64 {
         tr_macos.capture_stop(sess.capture_handle)
         sess.capture_handle = 0i64
@@ -1997,7 +1997,7 @@ priv fn find_oldest_unestablished_session_index(sessions: Vec<ActiveSession>) ->
 priv fn handle_offer_post(
     mut state: HostState,
     body: [u8],
-) -> tr_http_server.HttpResponseData needs { std.sys.Net, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Net, tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     let parsed: tr_json.JsonValue = match parse_json_body(body) {
         .Ok(v) => v,
         .Err(resp) => return resp,
@@ -2206,7 +2206,7 @@ priv fn apply_session_show_cursor(
     mut sess: ActiveSession,
     show_cursor: bool,
     update_capture: bool,
-) needs { std.sys.Net, tr_macos.MacSys, DtlsCryptoSys } {
+) needs { std.sys.Net, tr_macos.MacSys, tr_macos.CaptureSys, DtlsCryptoSys } {
     sess.show_cursor = show_cursor
     sess.last_cursor_shape = ""
     if update_capture {
@@ -2224,7 +2224,7 @@ priv fn handle_session_request(
     mut state: HostState,
     req: Request,
     body: [u8],
-) -> tr_http_server.HttpResponseData needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Net, std.sys.Stdio, tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     let rest: str = str_slice_range(req.path, 14u64, req.path.len())
     let parts: Vec<str> = rest.split("/")
     if parts.len() == 0u64 || parts[0].len() == 0u64 {
@@ -2557,7 +2557,7 @@ pub fn refresh_sessions_for_display(
     displays: [tr_macos.MacDisplay],
     fallback_w: f64,
     fallback_h: f64,
-) needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
+) needs { tr_macos.MacSys, tr_macos.CaptureSys, std.sys.Net, DtlsCryptoSys } {
     let found: bool = false
     let new_w: f64 = fallback_w
     let new_h: f64 = fallback_h
@@ -2618,7 +2618,7 @@ priv fn handle_displays_request(
     mut state: HostState,
     req: Request,
     body: [u8],
-) -> tr_http_server.HttpResponseData needs { tr_macos.MacSys, std.sys.Net, DtlsCryptoSys } {
+) -> tr_http_server.HttpResponseData needs { tr_macos.MacSys, tr_macos.CaptureSys, std.sys.Net, DtlsCryptoSys } {
     if req.method == "POST" && req.path == "/api/displays" {
         let parsed: tr_json.JsonValue = match parse_json_body(body) {
             .Ok(v) => v,
@@ -2774,8 +2774,20 @@ priv fn handle_files_upload(
     req: Request,
     body: [u8],
 ) -> tr_http_server.HttpResponseData needs { std.sys.Fs, CryptoSys } {
-    let raw_filename: str = header(req, "x-filename") ?? "upload"
-    let raw_rel_path: str = header(req, "x-relative-path") ?? ""
+    let raw_filename_hdr: str = header(req, "x-filename") ?? "upload"
+    let raw_filename: str = match percent_decode(raw_filename_hdr) {
+        .Some(s) => s,
+        .None => return json_error(400i64, "Invalid upload filename.", "BAD_PATH", false),
+    }
+    let raw_rel_hdr: str = header(req, "x-relative-path") ?? ""
+    let raw_rel_path: str = if raw_rel_hdr.len() > 0u64 {
+        match percent_decode(raw_rel_hdr) {
+            .Some(s) => s,
+            .None => return json_error(400i64, "Invalid relative upload path.", "BAD_PATH", false),
+        }
+    } else {
+        ""
+    }
     let dest_hdr: str = header(req, "x-destination") ?? "downloads"
     let dest_root: str = if dest_hdr == "desktop" || dest_hdr == "Desktop" {
         state.desktop_dir.clone()
@@ -3128,7 +3140,7 @@ pub fn host_precheck_request(
     req: Request,
     is_direct: bool,
 ) -> Option<tr_http_server.HttpResponseData> {
-    // 0. Host header validation (DNS rebinding guard)
+    // 0. Host header validation (DNS rebinding guard — reject missing or forbidden Host)
     let has_host: bool = false
     let host_val: str = ""
     match header(req, "host") {
@@ -3139,7 +3151,9 @@ pub fn host_precheck_request(
             has_host = true
             host_val = h.clone()
         }
-        .None => {}
+        .None => {
+            return .Some(json_error(403i64, "Missing Host header.", "FORBIDDEN_HOST", false))
+        }
     }
 
     // 0b. CSRF / Sec-Fetch-Site / Origin / Content-Type validation and auth gate for /api/*
@@ -3257,7 +3271,7 @@ pub fn host_handle_request(
     req: Request,
     body: [u8],
     is_direct: bool,
-) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     state.last_active_ns = std.perf.now_ns()
 
     // 0. Pre-body header, CSRF, and /api/* auth gate (also enforced here for direct callers)
@@ -3291,6 +3305,9 @@ pub fn host_handle_request(
         }
         if !const_time_eq(tok, state.direct_token) {
             return json_error(401i64, "Incorrect passcode.", "UNAUTHORIZED", true)
+        }
+        if !tr_http_server.is_safe_cookie_token(state.direct_token) {
+            return json_error(500i64, "Invalid server token configuration.", "INVALID_TOKEN", true)
         }
         let cookie_hdr: str = "Set-Cookie: tr_direct=${state.direct_token}; Path=/; HttpOnly; SameSite=Lax\r\n"
         return json_response(200i64, "{\"ok\":true}", cookie_hdr)
@@ -3492,7 +3509,7 @@ pub fn host_handle_request(
                 if enforce_auth {
                     match query_param(req, "token") {
                         .Some(qt) => {
-                            if const_time_eq(qt, state.direct_token) {
+                            if const_time_eq(qt, state.direct_token) && tr_http_server.is_safe_cookie_token(state.direct_token) {
                                 let cookie_hdr: str = "Set-Cookie: tr_direct=${state.direct_token}; Path=/; HttpOnly; SameSite=Lax\r\nCache-Control: no-store\r\n${resp.extra_headers}"
                                 return tr_http_server.HttpResponseData {
                                     status: resp.status,
@@ -3521,7 +3538,7 @@ pub fn handle_http_request(
     web_dir: str,
     direct_token: str,
     advertised_ip: str,
-) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
+) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
     let st: HostState = host_state_new(
         web_dir,
         direct_token.len() > 0u64,
@@ -3934,7 +3951,7 @@ priv fn print_startup_banner(
 }
 
 pub fn main() fails { std.sys.IoError, std.Malformed } {
-    provide { std.sys.Host, tr_macos.MacSys, tr_macos.SystemActionSys.Live, DtlsCryptoSys, CryptoSys } {
+    provide { std.sys.Host, tr_macos.MacSys, tr_macos.CaptureSys.Live, tr_macos.SystemActionSys.Live, DtlsCryptoSys, CryptoSys } {
         let args: Vec<str> = std.os.args()
         let cli: CliArgs = parse_cli_args(args)
 
@@ -4013,9 +4030,13 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
         } else {
             DEFAULT_DIRECT_PORT
         }
+        if cli.token.len() > 0u64 && !tr_http_server.is_safe_cookie_token(cli.token) {
+            std.sys.Stdio.eprintln("Invalid --token: must be 1..64 printable cookie-safe ASCII characters (no spaces, quotes, commas, semicolons, or backslashes).")
+            fail std.sys.io(std.sys.IoKind.Invalid, "invalid --token")
+        }
         let direct_tok: str = if cli.token.len() > 0u64 {
             cli.token.clone()
-        } else if saved.direct.token.len() > 0u64 {
+        } else if saved.direct.token.len() > 0u64 && tr_http_server.is_safe_cookie_token(saved.direct.token) {
             saved.direct.token.clone()
         } else if direct_en || non_loopback_bind {
             tr_tailscale.generate_short_token(12u64)

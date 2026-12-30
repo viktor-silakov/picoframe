@@ -360,7 +360,7 @@ pub fn check_direct_auth(req: Request, expected_token: str) -> bool {
     false
 }
 
-priv fn is_safe_cookie_token(tok: str) -> bool {
+pub fn is_safe_cookie_token(tok: str) -> bool {
     if tok.len() == 0 || tok.len() > TR_TOKEN_MAX_LEN {
         return false
     }
@@ -370,7 +370,7 @@ priv fn is_safe_cookie_token(tok: str) -> bool {
     let i: u64 = 0
     while i < tok.len() {
         let b: u8 = tok.byte(i)
-        if b == 59u8 || b == 44u8 || b == 32u8 {
+        if b <= 32u8 || b >= 127u8 || b == 34u8 || b == 44u8 || b == 59u8 || b == 92u8 {
             return false
         }
         i = i + 1

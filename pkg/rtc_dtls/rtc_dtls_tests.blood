@@ -1069,5 +1069,20 @@ test "R2-S3-P1-1 out-of-order CKE before fragmented Certificate preserves reasse
         assert srv_no_fp.transcript.len() == tr2_len_after_cke
         assert !srv_no_fp.cert_received
         assert !hs_seq_seen(srv_no_fp, 3)
+
+        // Whitespace-only or prefix-only expected fingerprint must fail closed (never disable verification)
+        let srv_ws: DtlsServer = DtlsServer.new()?
+        defer srv_ws.free()
+        srv_ws.set_expected_fingerprint("   ")
+        assert srv_ws.expected_fingerprint.len() > 0
+        srv_ws.set_expected_fingerprint("sha-256   ")
+        assert srv_ws.expected_fingerprint.len() > 0
+        let (_sr3, _se3, _tr3, _ch2_3) = t_advance_to_server_flight(mut srv_ws, cli_random, true)?
+        let empty_cert_body: [u8; 3] = [0, 0, 0]
+        let r_ws_empty: Result<Vec<Vec<u8>>, DtlsError> = try handle_datagram(
+            mut srv_ws,
+            t_wrap_rec(DTLS_CT_HANDSHAKE, 0, 2, t_wrap_hs(DTLS_HS_CERTIFICATE, 2, empty_cert_body)),
+        )
+        assert r_ws_empty == .Err(.AuthFailed)
     }
 }

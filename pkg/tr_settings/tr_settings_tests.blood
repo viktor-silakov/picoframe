@@ -132,4 +132,25 @@ test "sanitize replaces invalid port" {
     let clean = sanitize_settings(bad)
     assert clean.direct.port == TR_DIRECT_DEFAULT_PORT
     assert clean.direct.token == "abc"
+
+    assert is_valid_token("tok_abc=123-XYZ") == true
+    assert is_valid_token("") == true
+    assert is_valid_token("bad;Secure") == false
+    assert is_valid_token("bad token") == false
+    assert is_valid_token("bad\r\nX-Inject: 1") == false
+    assert is_valid_token("bad,comma") == false
+    assert is_valid_token("bad\"quote") == false
+    assert is_valid_token("bad\\slash") == false
+
+    let bad_tok = Settings {
+        direct: DirectSettings {
+            enabled: true,
+            has_enabled: true,
+            port: 7444,
+            token: "evil;Path=/",
+        },
+        share_tab_is_direct: false,
+    }
+    let clean_tok = sanitize_settings(bad_tok)
+    assert clean_tok.direct.token == ""
 }

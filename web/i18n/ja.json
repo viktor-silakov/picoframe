@@ -69,6 +69,7 @@
   "toolbar.sound": "音声",
   "toolbar.mute": "リモート音声をミュート",
   "toolbar.unmute": "リモート音声のミュートを解除",
+  "toolbar.volumeAria": "音量",
   "toolbar.mouse": "マウス",
   "toolbar.mouseAria": "マウスボタンを表示/非表示",
   "toolbar.keys": "キー",

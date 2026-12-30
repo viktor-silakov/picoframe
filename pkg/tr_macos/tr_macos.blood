@@ -479,17 +479,52 @@ pub fn capture_start(
     handle
 }
 
-pub fn capture_start_ex(config: MacCaptureConfig) -> i64 needs { MacSys } fails { MacError } {
-    let handle = MacSys.capture_start_ex(
-        config.display_id,
-        config.width,
-        config.height,
-        config.fps,
-        config.bitrate_kbps,
-        if config.hevc { 1 } else { 0 },
-        if config.capture_audio { 1 } else { 0 },
-        if config.show_cursor { 1 } else { 0 },
-    )
+pub service CaptureSys default CaptureSys.Live {
+    fn capture_start_ex(config: MacCaptureConfig) -> i64;
+    fn capture_stop(handle: i64);
+    fn capture_request_keyframe(handle: i64);
+    fn capture_set_bitrate(handle: i64, bitrate_kbps: u32);
+    fn capture_set_show_cursor(handle: i64, show_cursor: bool);
+    fn capture_set_fps(handle: i64, fps: u32);
+}
+
+pub layer CaptureSys.Live: CaptureSys needs { MacSys } {
+    fn capture_start_ex(config: MacCaptureConfig) -> i64 {
+        MacSys.capture_start_ex(
+            config.display_id,
+            config.width,
+            config.height,
+            config.fps,
+            config.bitrate_kbps,
+            if config.hevc { 1 } else { 0 },
+            if config.capture_audio { 1 } else { 0 },
+            if config.show_cursor { 1 } else { 0 },
+        )
+    }
+
+    fn capture_stop(handle: i64) {
+        MacSys.capture_stop(handle)
+    }
+
+    fn capture_request_keyframe(handle: i64) {
+        MacSys.capture_request_keyframe(handle)
+    }
+
+    fn capture_set_bitrate(handle: i64, bitrate_kbps: u32) {
+        MacSys.capture_set_bitrate(handle, bitrate_kbps)
+    }
+
+    fn capture_set_show_cursor(handle: i64, show_cursor: bool) {
+        MacSys.capture_set_show_cursor(handle, if show_cursor { 1 } else { 0 })
+    }
+
+    fn capture_set_fps(handle: i64, fps: u32) {
+        MacSys.capture_set_fps(handle, fps)
+    }
+}
+
+pub fn capture_start_ex(config: MacCaptureConfig) -> i64 needs { CaptureSys } fails { MacError } {
+    let handle = CaptureSys.capture_start_ex(config)
     if handle <= 0 {
         fail MacError.CaptureStartFailed
     }
@@ -678,24 +713,24 @@ pub fn audio_poll_packet_into(handle: i64, mut buf: Vec<u8>) -> Option<MacPolled
     })
 }
 
-pub fn capture_request_keyframe(handle: i64) needs { MacSys } {
-    MacSys.capture_request_keyframe(handle)
+pub fn capture_request_keyframe(handle: i64) needs { CaptureSys } {
+    CaptureSys.capture_request_keyframe(handle)
 }
 
-pub fn capture_set_bitrate(handle: i64, bitrate_kbps: u32) needs { MacSys } {
-    MacSys.capture_set_bitrate(handle, bitrate_kbps)
+pub fn capture_set_bitrate(handle: i64, bitrate_kbps: u32) needs { CaptureSys } {
+    CaptureSys.capture_set_bitrate(handle, bitrate_kbps)
 }
 
-pub fn capture_set_show_cursor(handle: i64, show_cursor: bool) needs { MacSys } {
-    MacSys.capture_set_show_cursor(handle, if show_cursor { 1 } else { 0 })
+pub fn capture_set_show_cursor(handle: i64, show_cursor: bool) needs { CaptureSys } {
+    CaptureSys.capture_set_show_cursor(handle, show_cursor)
 }
 
-pub fn capture_set_fps(handle: i64, fps: u32) needs { MacSys } {
-    MacSys.capture_set_fps(handle, fps)
+pub fn capture_set_fps(handle: i64, fps: u32) needs { CaptureSys } {
+    CaptureSys.capture_set_fps(handle, fps)
 }
 
-pub fn capture_stop(handle: i64) needs { MacSys } {
-    MacSys.capture_stop(handle)
+pub fn capture_stop(handle: i64) needs { CaptureSys } {
+    CaptureSys.capture_stop(handle)
 }
 
 pub fn cursor_shape() -> str needs { MacSys } {

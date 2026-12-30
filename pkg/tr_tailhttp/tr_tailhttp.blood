@@ -235,13 +235,16 @@ pub fn percent_decode(src: str) -> Option<str> {
 pub fn const_time_eq(a: str, b: str) -> bool {
     let la: u64 = a.len()
     let lb: u64 = b.len()
-    let maxl: u64 = if la > lb { la } else { lb }
-    let diff: u8 = (la ^ lb).to_u8()
+    if lb == 0 {
+        return false
+    }
+    // Always iterate over expected (b) length and preserve full 64-bit length XOR.
+    let diff: u64 = la ^ lb
     let i: u64 = 0
-    while i < maxl {
+    while i < lb {
         let ca: u8 = if i < la { a.byte(i) } else { 0 }
-        let cb: u8 = if i < lb { b.byte(i) } else { 0 }
-        diff = diff | (ca ^ cb)
+        let cb: u8 = b.byte(i)
+        diff = diff | (ca ^ cb).to_u64()
         i = i + 1
     }
     diff == 0 && la > 0
@@ -701,10 +704,16 @@ pub fn parse_request_head(raw: str, peer_ip: str, peer_port: u16) -> Result<Requ
     let seen_cl: bool = false
     let chunked: bool = false
     let seen_te: bool = false
+    let seen_host: bool = false
     let hi: u64 = 0
     while hi < headers.len() {
         let h: Header = headers[hi]
-        if eq_ignore_case(h.name, "Content-Length") {
+        if eq_ignore_case(h.name, "Host") {
+            if seen_host {
+                return .Err(.BadRequest)
+            }
+            seen_host = true
+        } else if eq_ignore_case(h.name, "Content-Length") {
             let v: i64 = match parse_non_neg_i64(h.value) {
                 .Some(n) => n,
                 .None => return .Err(.BadRequest),
@@ -722,6 +731,9 @@ pub fn parse_request_head(raw: str, peer_ip: str, peer_port: u16) -> Result<Requ
             seen_te = true
         }
         hi = hi + 1
+    }
+    if is_http11 && !seen_host {
+        return .Err(.BadRequest)
     }
     if chunked && seen_cl {
         return .Err(.BadRequest)

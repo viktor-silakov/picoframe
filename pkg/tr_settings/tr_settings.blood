@@ -62,7 +62,19 @@ pub fn resolve_direct_enabled(config: DirectSettings, tailscale_installed: bool)
 }
 
 pub fn is_valid_token(token: str) -> bool {
-    token.len() <= TR_TOKEN_MAX_LEN
+    if token.len() > TR_TOKEN_MAX_LEN {
+        return false
+    }
+    let i: u64 = 0
+    while i < token.len() {
+        let b: u8 = token.byte(i)
+        // RFC 6265 cookie-octet safe printable ASCII (reject CTLs, space, '"', ',', ';', '\', >=0x7F)
+        if b <= 32 || b >= 127 || b == 34 || b == 44 || b == 59 || b == 92 {
+            return false
+        }
+        i = i + 1
+    }
+    true
 }
 
 // Validate a 64-character lowercase hex local authentication key
@@ -179,11 +191,16 @@ pub fn sanitize_settings(config: Settings) -> Settings {
     if !is_valid_direct_port(port, 0) {
         port = TR_DIRECT_DEFAULT_PORT
     }
+    let tok = if is_valid_token(config.direct.token) {
+        config.direct.token.clone()
+    } else {
+        ""
+    }
     let direct = DirectSettings {
         enabled: config.direct.enabled,
         has_enabled: config.direct.has_enabled,
         port: port,
-        token: config.direct.token.clone(),
+        token: tok,
     }
     Settings {
         direct: direct,

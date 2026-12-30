@@ -72,8 +72,16 @@ static os_unfair_lock g_disp_lock = OS_UNFAIR_LOCK_INIT;
 static TrDisplayRow g_disp_latest[TR_MAX_DISPLAYS]; // guarded by g_disp_lock
 static int32_t g_disp_latest_count = -1;            // guarded by g_disp_lock
 static bool g_disp_busy = false;                    // guarded by g_disp_lock
-static TrDisplayRow g_disp_view[TR_MAX_DISPLAYS];   // what display_info reads, main loop only
-static int32_t g_disp_view_count = -1;
+static dispatch_group_t g_disp_group = nil;         // guarded by g_disp_lock
+static int64_t g_disp_start_ms = 0;                 // guarded by g_disp_lock
+static TrDisplayRow g_disp_view[TR_MAX_DISPLAYS];   // guarded by g_disp_lock
+static int32_t g_disp_view_count = -1;              // guarded by g_disp_lock
+
+static int64_t tr_disp_mono_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return ((int64_t)ts.tv_sec * 1000LL) + ((int64_t)ts.tv_nsec / 1000000LL);
+}
 
 static void tr_read_display(CGDirectDisplayID did, TrDisplayRow *row) {
     CGRect bounds = CGDisplayBounds(did);
@@ -101,17 +109,34 @@ static void tr_read_display(CGDirectDisplayID did, TrDisplayRow *row) {
 }
 
 /// Refreshes the display list. While macOS does not answer, returns the last known list,
-/// or -1 when there is none yet.
+/// or -1 when there is none yet. Concurrent callers share the in-flight query's remaining budget.
 int32_t tr_mac_display_count(void) {
-    dispatch_semaphore_t done = NULL;
+    int64_t now_ms = tr_disp_mono_ms();
+    dispatch_group_t wait_group = nil;
+    bool should_dispatch = false;
+    int64_t wait_ms = 0;
+
     os_unfair_lock_lock(&g_disp_lock);
     if (!g_disp_busy) {
         g_disp_busy = true;
-        done = dispatch_semaphore_create(0);
+        g_disp_start_ms = now_ms;
+        dispatch_group_t grp = dispatch_group_create();
+        dispatch_group_enter(grp);
+        g_disp_group = grp;
+        wait_group = grp;
+        should_dispatch = true;
+        wait_ms = (int64_t)TR_DISPLAY_QUERY_MS;
+    } else if (g_disp_group != nil) {
+        int64_t elapsed = now_ms - g_disp_start_ms;
+        if (elapsed < (int64_t)TR_DISPLAY_QUERY_MS) {
+            wait_group = g_disp_group;
+            wait_ms = (int64_t)TR_DISPLAY_QUERY_MS - elapsed;
+        }
     }
     os_unfair_lock_unlock(&g_disp_lock);
 
-    if (done) {
+    if (should_dispatch) {
+        dispatch_group_t active_group = wait_group;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             CGDirectDisplayID ids[TR_MAX_DISPLAYS];
             TrDisplayRow rows[TR_MAX_DISPLAYS];
@@ -124,17 +149,25 @@ int32_t tr_mac_display_count(void) {
             if (ok) memcpy(g_disp_latest, rows, count * sizeof(TrDisplayRow));
             g_disp_latest_count = ok ? (int32_t)count : -1;
             g_disp_busy = false;
+            dispatch_group_t old_group = g_disp_group;
+            g_disp_group = nil;
             os_unfair_lock_unlock(&g_disp_lock);
-            dispatch_semaphore_signal(done);
+
+            dispatch_group_leave(active_group);
+            (void)old_group;
         });
-        dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)TR_DISPLAY_QUERY_MS * (int64_t)NSEC_PER_MSEC));
+    }
+
+    if (wait_group != nil && wait_ms > 0) {
+        dispatch_group_wait(wait_group, dispatch_time(DISPATCH_TIME_NOW, wait_ms * (int64_t)NSEC_PER_MSEC));
     }
 
     os_unfair_lock_lock(&g_disp_lock);
     g_disp_view_count = g_disp_latest_count;
     memcpy(g_disp_view, g_disp_latest, sizeof(g_disp_view));
+    int32_t ret = g_disp_view_count;
     os_unfair_lock_unlock(&g_disp_lock);
-    return g_disp_view_count;
+    return ret;
 }
 
 /// 1 while macOS has not answered the last display query.
@@ -155,8 +188,13 @@ int32_t tr_mac_display_info(
     uint32_t *hz_out,
     uint32_t *primary_out
 ) {
-    if (index < 0 || index >= g_disp_view_count) return -1;
+    os_unfair_lock_lock(&g_disp_lock);
+    if (index < 0 || index >= g_disp_view_count) {
+        os_unfair_lock_unlock(&g_disp_lock);
+        return -1;
+    }
     TrDisplayRow row = g_disp_view[index];
+    os_unfair_lock_unlock(&g_disp_lock);
     if (id_out) *id_out = row.id;
     if (w_out) *w_out = row.w;
     if (h_out) *h_out = row.h;
@@ -2361,6 +2399,9 @@ int64_t tr_mac_capture_start_ex(
     int32_t show_cursor
 ) {
     @autoreleasepool {
+        if (!CGPreflightScreenCaptureAccess()) {
+            return 0;
+        }
         __block SCShareableContent *content = nil;
         __block NSError *scErr = nil;
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);

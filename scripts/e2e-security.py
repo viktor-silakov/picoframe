@@ -88,6 +88,15 @@ def test_unauth_host() -> None:
             st, body = http_req(port, "GET", "/api/status", {"Host": "evil.example.com"})
             assert st == 403, f"DNS rebinding should be 403, got {st}: {body}"
 
+            raw = raw_http(port, b"GET /api/status HTTP/1.1\r\n\r\n")
+            assert b"400" in raw[:64], f"HTTP/1.1 missing Host should be 400, got {raw[:120]!r}"
+
+            raw = raw_http(port, f"GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: evil.example\r\n\r\n".encode())
+            assert b"400" in raw[:64], f"duplicate Host should be 400, got {raw[:120]!r}"
+
+            raw = raw_http(port, b"GET /api/status HTTP/1.0\r\n\r\n")
+            assert b"403" in raw[:64], f"HTTP/1.0 missing Host should be 403, got {raw[:120]!r}"
+
             st, body = http_req(
                 port, "POST", "/api/clipboard",
                 {"Host": f"127.0.0.1:{port}", "Origin": "https://evil.example.com", "Content-Type": "application/json"},
@@ -160,6 +169,31 @@ def test_unauth_host() -> None:
             assert st == 200, f"valid upload failed: {st}: {body}"
             assert open(os.path.join(downloads, "ok", "hello.txt"), "rb").read() == b"hello-world"
 
+            st, body = http_req(
+                port, "POST", "/api/files/upload",
+                {
+                    "Host": f"127.0.0.1:{port}",
+                    "X-Destination": "downloads",
+                    "X-Relative-Path": "sub%20dir%2Fmy%20file.txt",
+                    "X-Filename": "my%20file.txt",
+                },
+                b"encoded-hello",
+            )
+            assert st == 200, f"percent-encoded upload failed: {st}: {body}"
+            assert open(os.path.join(downloads, "sub dir", "my file.txt"), "rb").read() == b"encoded-hello"
+
+            st, body = http_req(
+                port, "POST", "/api/files/upload",
+                {
+                    "Host": f"127.0.0.1:{port}",
+                    "X-Destination": "downloads",
+                    "X-Relative-Path": "a%2F..%2F..%2Fescape.txt",
+                    "X-Filename": "escape.txt",
+                },
+                b"nope",
+            )
+            assert st == 400, f"percent-encoded traversal should be 400, got {st}: {body}"
+
             prebody_csrf = (
                 f"POST /api/files/upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                 f"Origin: https://evil.example.com\r\nContent-Type: text/plain\r\n"
@@ -168,7 +202,7 @@ def test_unauth_host() -> None:
             raw = raw_http(port, prebody_csrf)
             assert b"403" in raw[:64], f"expected instant pre-body 403, got {raw[:120]!r}"
 
-            print("PASS: unauth host security checks (12/12)")
+            print("PASS: unauth host security checks (17/17)")
         finally:
             proc.terminate()
             try:
@@ -229,7 +263,16 @@ def main() -> int:
         return 2
     test_unauth_host()
     test_token_primary_host()
-    print("PASS: headless security E2E suite (16/16)")
+    bad_tok = subprocess.run(
+        [BIN, "start", "--bind", "127.0.0.1", "--port", str(pick_free_port()), "--token", "bad;Secure", "--web-dir", WEB],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        timeout=5,
+    )
+    assert bad_tok.returncode != 0, "unsafe cookie token should be rejected at startup"
+    print("PASS: unsafe --token rejected at startup")
+    print("PASS: headless security E2E suite (22/22)")
     return 0
 
 
