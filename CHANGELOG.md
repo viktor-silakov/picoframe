@@ -2,6 +2,12 @@
 
 All notable changes to PicoFrame will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- The viewer no longer gives up after a long outage. After 2 minutes of fast retries it shows **Connection lost** and checks the host every 15 seconds. When the host answers, it reconnects without a click. The same happens if **Reconnect** was pressed while the host was still away.
+- If the streamed display is gone when the host is back, the viewer opens the main display instead of stopping with an error. With Auto-Fit on, it creates a new Auto-Fit display.
+
 ## [0.1.2] - 2026-12-29
 
 ### Fixed

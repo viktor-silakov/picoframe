@@ -209,9 +209,10 @@ python3 scripts/minify-web.py --check web
 # 3. Build, strip, minify web assets, ad-hoc sign PicoFrame.app, and create .tar.gz
 ./build-app.sh
 
-# 4. Run headless local security (16 checks), auto-reconnect / SIGTERM, and native viewer (6 checks) E2E suites
+# 4. Run headless local security (16 checks), auto-reconnect / SIGTERM, long outage (4 checks), and native viewer (6 checks) E2E suites
 python3 scripts/e2e-security.py
 python3 scripts/e2e-reconnect.py
+python3 scripts/e2e-outage.py
 python3 scripts/e2e-viewer.py
 
 # 5. Test install.sh offline against the local build

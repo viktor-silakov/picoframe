@@ -1361,7 +1361,15 @@ function startViewer() {
       if (fellBackFromRoute) {
         history.replaceState(null, '', '/display/' + encodeURIComponent(next.id));
       }
+      // The host removes an Auto-Fit display together with its session.
+      const refit = autoFitEnabled && !host.displays.some((d) => d.id === autoFitBoundId);
+      if (refit) {
+        disconnectAutoFitObserver();
+        autoFitEnabled = false;
+        autoFitBoundId = autoFitDisplayId = autoFitLastTarget = null;
+      }
       await selectDisplay(next, false, generation);
+      if (refit && isSelectionCurrent(generation)) await enableAutoFit();
     } catch (error) {
       if (!isSelectionCurrent(generation)) return;
       if (error.status === 401 || error.authRequired) {
@@ -1371,6 +1379,7 @@ function startViewer() {
       const isPrereq = error.message === t('conn.needScreenPerm') || error.message === t('conn.displayGone');
       if (isPrereq) overlay.showConnection(error.message, true);
       else overlay.showConnection(t('conn.failed'), true, { context: 'Web Viewer status', error: error.detail || error.message || String(error) });
+      if (!isPrereq && (!error.status || error.status >= 500)) session.watchHost();
     }
   }
 
@@ -1627,6 +1636,8 @@ function startViewer() {
       }
     },
     onDisplayChange: createDisplayConfigHandler,
+    onDisplayGone: load,
+    onHostBack: load,
     onSessionReady: () => {
       applyViewerFps();
       const cur = getCurrent();

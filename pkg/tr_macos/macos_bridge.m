@@ -4432,6 +4432,10 @@ int32_t tr_mac_open_viewer_ex(
         [cfg.userContentController addUserScript:diagScript];
 
         if (isHeadless) {
+            // WebKit suspends a page nobody can see once its video stops. Behave like a visible window.
+            if (@available(macOS 14.0, *)) {
+                cfg.preferences.inactiveSchedulingPolicy = WKInactiveSchedulingPolicyNone;
+            }
             NSString *visScriptSrc =
                 @"(function(){\n"
                 @"  try {\n"
