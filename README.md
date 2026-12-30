@@ -1,18 +1,18 @@
 <div align="center">
 
-![PicoFrame — 610 KiB native macOS remote desktop](assets/hero-banner.png)
+![PicoFrame — 462 KiB native macOS remote desktop](assets/hero-banner.png)
 
 # PicoFrame
 
-**A 610 KiB native macOS remote desktop — host and viewer in one binary.**
+**A 462 KiB native macOS remote desktop — host and viewer in one binary.**
 
 120 fps hardware HEVC/H.264 + hardware Opus over P2P WebRTC.
 **Zero third-party libraries.** No Electron. No `libwebrtc`. No MbedTLS. No cloud account.
 
 [![macOS 14+](https://img.shields.io/badge/macOS-14.0%2B%20Apple%20Silicon-000000?logo=apple&logoColor=white)](#install)
-[![Bundle Size](https://img.shields.io/badge/bundle-610%20KiB%20.tar.gz-10b981)](#performance--resource-benchmarks)
+[![Bundle Size](https://img.shields.io/badge/bundle-462%20KiB%20.tar.xz-10b981)](#performance--resource-benchmarks)
 [![Dependencies](https://img.shields.io/badge/third--party%20libs-0-2563eb)](#architecture)
-[![Tests](https://img.shields.io/badge/tests-267%20unit%20%2B%2043%20E2E-8b5cf6)](#build-from-source)
+[![Tests](https://img.shields.io/badge/tests-267%20unit%20%2B%2049%20E2E-8b5cf6)](#build-from-source)
 [![License: AGPL-3.0](https://img.shields.io/badge/license-AGPL--3.0-f59e0b)](LICENSE)
 
 [Features](#what-makes-picoframe-different) · [Install](#install) · [Benchmarks](#performance--resource-benchmarks) · [Comparison](#how-picoframe-compares) · [Architecture](#architecture) · [Security](SECURITY.md)
@@ -21,9 +21,9 @@
 
 ---
 
-**PicoFrame** is a remote desktop for the Mac. The whole download is **610 KiB** and holds **both the WebRTC host and a native macOS viewer** in one **842.4 KiB** `arm64` binary. It is written in [Blood](https://blood-lang.org) (`0.0.23`) with an Objective-C bridge to Apple system frameworks, and it needs no account and no relay. Connect from any browser or from the built-in native window over LAN, Tailscale, WireGuard, ZeroTier, NetBird, or SSH/tunnel forwards.
+**PicoFrame** is a remote desktop for the Mac. The whole download is **462 KiB** and holds **both the WebRTC host and a native macOS viewer** in one **855.0 KiB** `arm64` binary. It is written in [Blood](https://blood-lang.org) (`0.0.23`) with an Objective-C bridge to Apple system frameworks, and it needs no account and no relay. Connect from any browser or from the built-in native window over LAN, Tailscale, WireGuard, ZeroTier, NetBird, or SSH/tunnel forwards.
 
-It fits on a 3.5-inch floppy disk twice, in case one copy goes bad.
+It fits on a 3.5-inch floppy disk three times, in case two copies go bad.
 
 PicoFrame started as a port of [TailRemote](https://github.com/LewisOrton/tailremote). See [what comes from it](#license--attribution).
 
@@ -39,7 +39,7 @@ https://github.com/user-attachments/assets/c8d797d8-d5b0-406f-8ee7-09f52c6f7fb9
 
 ![PicoFrame native macOS viewer and live WebRTC telemetry panel](assets/ui-showcase.png)
 
-- **One 610 KiB Bundle = Host + Native Viewer**
+- **One 462 KiB Bundle = Host + Native Viewer**
   Connect from Chrome/Safari/Firefox or launch `picoframe view <url>` for a dedicated native macOS window with titlebar quick controls, Dock badge, live session subtitle/tooltip, and a `--headless` mode for automated testing.
 - **Crash-Proof macOS Privacy Curtain**
   Black out the host Mac's physical screen while you work remotely (`ScreenCaptureKit` `excludingWindows` keeps the remote stream crystal clear). If the viewer disconnects, the host crashes, or someone presses the local escape shortcut, the curtain exits automatically.
@@ -80,7 +80,7 @@ curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/insta
 
 ```sh
 # Install a specific version
-curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | PICOFRAME_VERSION=v0.1.6 bash
+curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | PICOFRAME_VERSION=v0.1.7 bash
 
 # Uninstall
 curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash -s -- --uninstall
@@ -90,10 +90,10 @@ curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/insta
 <summary>Manual install</summary>
 
 ```sh
-curl -fLO https://github.com/viktor-silakov/picoframe/releases/latest/download/PicoFrame-macos-arm64.tar.gz
+curl -fLO https://github.com/viktor-silakov/picoframe/releases/latest/download/PicoFrame-macos-arm64.tar.xz
 curl -fLO https://github.com/viktor-silakov/picoframe/releases/latest/download/SHA256SUMS.txt
 shasum -a 256 -c SHA256SUMS.txt
-tar -xzf PicoFrame-macos-arm64.tar.gz -C /Applications
+tar -xf PicoFrame-macos-arm64.tar.xz -C /Applications
 ln -sf /Applications/PicoFrame.app/Contents/MacOS/picoframe /usr/local/bin/picoframe
 ```
 
@@ -136,9 +136,9 @@ picoframe wake <mac>      # Send a Wake-on-LAN magic packet
 
 Mac versions only, checked on 30 December 2026 against official downloads and documentation. "—" means we did not find it there.
 
-| | **PicoFrame** 0.1.6 | [TailRemote](https://github.com/LewisOrton/tailremote) 2.5.1 | Moonlight 6.2.0 + Sunshine 2026.914 | RustDesk 1.5.5 | Parsec | TeamViewer 15 | Apple Screen Sharing |
+| | **PicoFrame** 0.1.7 | [TailRemote](https://github.com/LewisOrton/tailremote) 2.5.1 | Moonlight 6.2.0 + Sunshine 2026.914 | RustDesk 1.5.5 | Parsec | TeamViewer 15 | Apple Screen Sharing |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Mac download** | 610 KiB (host + viewer) | 519 KiB (host) | [74.7 MiB](https://github.com/moonlight-stream/moonlight-qt/releases) (viewer) + [38.5 MiB](https://github.com/LizardByte/Sunshine/releases) (host) | [30.0 MiB](https://github.com/rustdesk/rustdesk/releases) | [3.3 MiB](https://parsec.app/downloads) | [133 MiB](https://www.teamviewer.com/en-us/download/macos/) | Part of macOS |
+| **Mac download** | 462 KiB (host + viewer) | 519 KiB (host) | [74.7 MiB](https://github.com/moonlight-stream/moonlight-qt/releases) (viewer) + [38.5 MiB](https://github.com/LizardByte/Sunshine/releases) (host) | [30.0 MiB](https://github.com/rustdesk/rustdesk/releases) | [3.3 MiB](https://parsec.app/downloads) | [133 MiB](https://www.teamviewer.com/en-us/download/macos/) | Part of macOS |
 | **How you view a Mac** | Browser or built-in native window | Browser, or separate native apps | Moonlight app | App; [web client](https://rustdesk.com/web/) in preview | App; the web app [cannot join Macs](https://support.parsec.app/hc/en-us/articles/32381650129300-Use-the-Web-App-browser) | App or web client | Built-in app |
 | **Hide the remote Mac's screen** | Yes | — | — | [Yes](https://github.com/rustdesk/rustdesk/pull/14102) | [Warp or Teams plan](https://support.parsec.app/hc/en-us/articles/32361381211284-Privacy-Mode) | [Paid plans](https://www.teamviewer.com/en-us/global/support/knowledge-base/teamviewer-remote/security/teamviewer-black-screen/) | [Yes](https://support.apple.com/guide/mac-help/screen-sharing-type-options-on-mac-mchl1883115d/mac), in High Performance mode |
 | **Virtual display on the Mac** | Yes, can follow the window size | Yes, can match the viewer | — | — | [Warp or Teams plan](https://support.parsec.app/hc/en-us/articles/32381394408596-Parsec-App-for-macOS), beta | — | [Yes](https://support.apple.com/guide/mac-help/share-the-screen-of-another-mac-mh14066/mac), can follow the window size |
@@ -194,7 +194,7 @@ Measured against `PicoFrame.app` (`--release --opt z --lto full`) on calm Apple 
 ### Build, Test & Package
 
 ```sh
-# 1. Type-check and run all 259 Blood workspace unit & integration tests
+# 1. Type-check and run all 267 Blood workspace unit & integration tests
 blood check && blood test
 
 # 2. Verify C/Obj-C bridge syntax and web minifier

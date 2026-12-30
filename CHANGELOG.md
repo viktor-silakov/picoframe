@@ -2,10 +2,14 @@
 
 All notable changes to PicoFrame will be documented in this file.
 
-## [Unreleased]
+## [0.1.7] - 2026-12-30
+
+### Added
+- **One-click privacy curtain:** a button in the browser toolbar and in the title bar of the native viewer. It follows the real state, also when someone exits the curtain on the host.
+- **Glass curtain (optional):** a heavily blurred live picture instead of black. The curtain window stays opaque, and any capture failure leaves it black. Black is still the default.
 
 ### Changed
-- **Smaller download:** the release archive is now `.tar.xz`, the web files are always bundled with the pinned `esbuild` and `terser`, and leftover symbol names are stripped. The same app shrinks from 610 KiB to about 458 KiB. `install.sh` still installs older `.tar.gz` releases.
+- **Smaller download:** the release archive is now `.tar.xz`, the web files are always bundled with the pinned `esbuild` and `terser`, and leftover symbol names are stripped. The download shrinks from 610 KiB to 462 KiB, with the new curtain included. `install.sh` still installs older `.tar.gz` releases.
 - `build-app.sh` stops with an error when `esbuild` or `terser` is missing instead of quietly making a bigger archive.
 
 ## [0.1.6] - 2026-12-30
