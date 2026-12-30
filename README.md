@@ -1,6 +1,6 @@
 <div align="center">
 
-![PicoFrame — 579 KiB native macOS remote desktop](assets/hero-banner.png)
+![PicoFrame — 610 KiB native macOS remote desktop](assets/hero-banner.png)
 
 # PicoFrame
 
@@ -22,6 +22,8 @@
 ---
 
 **PicoFrame** is a remote desktop for the Mac. The whole download is **610 KiB** and holds **both the WebRTC host and a native macOS viewer** in one **842.4 KiB** `arm64` binary. It is written in [Blood](https://blood-lang.org) (`0.0.23`) with an Objective-C bridge to Apple system frameworks, and it needs no account and no relay. Connect from any browser or from the built-in native window over LAN, Tailscale, WireGuard, ZeroTier, NetBird, or SSH/tunnel forwards.
+
+It fits on a 3.5-inch floppy disk twice, in case one copy goes bad.
 
 PicoFrame started as a port of [TailRemote](https://github.com/LewisOrton/tailremote). See [what comes from it](#license--attribution).
 
