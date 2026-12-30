@@ -7,6 +7,7 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <CoreAudio/CoreAudio.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <CoreImage/CoreImage.h>
 #import <CoreMedia/CoreMedia.h>
 #import <CoreVideo/CoreVideo.h>
 #import <Foundation/Foundation.h>
@@ -2431,6 +2432,7 @@ static pid_t g_curtain_pid = 0;
 static int g_curtain_stdin_fd = -1;
 static uint32_t g_curtain_wid = 0;
 static uint32_t g_curtain_display_id = 0;
+static BOOL g_curtain_glass = NO;
 
 static TrCaptureSession *tr_lookup_session(int64_t handle) {
     if (handle <= 0) return nil;
@@ -3468,6 +3470,7 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 @property(nonatomic, strong) NSTextField *volumeLabel;
 @property(nonatomic, strong) NSButton *muteHostButton;
 @property(nonatomic, strong) NSButton *hudButton;
+@property(nonatomic, strong) NSButton *curtainButton;
 @property(nonatomic, strong) NSButton *displayButton;
 @property(nonatomic, strong) NSButton *controlsButton;
 @property(nonatomic, assign) BOOL controlsVisible;
@@ -3509,6 +3512,8 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 - (void)volumeSliderChanged:(id)sender;
 - (void)toggleMuteHost:(id)sender;
 - (void)toggleHud:(id)sender;
+- (void)toggleCurtain:(id)sender;
+- (void)syncCurtainAvailable:(BOOL)available on:(BOOL)on;
 - (void)toggleDisplays:(id)sender;
 - (void)syncControlsButton:(BOOL)visible;
 - (void)syncQuickStateAudio:(BOOL)audio
@@ -3583,8 +3588,11 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
         BOOL muteHost = [dict[@"muteHost"] isKindOfClass:[NSNumber class]] && [(NSNumber *)dict[@"muteHost"] boolValue];
         BOOL hudOn = [dict[@"hud"] isKindOfClass:[NSNumber class]] && [(NSNumber *)dict[@"hud"] boolValue];
         NSString *panelKind = [dict[@"panel"] isKindOfClass:[NSString class]] ? [(NSString *)dict[@"panel"] copy] : @"";
+        BOOL curtainOn = [dict[@"curtain"] isKindOfClass:[NSNumber class]] && [(NSNumber *)dict[@"curtain"] boolValue];
+        BOOL curtainAvailable = [dict[@"curtainAvailable"] isKindOfClass:[NSNumber class]] && [(NSNumber *)dict[@"curtainAvailable"] boolValue];
         dispatch_async(dispatch_get_main_queue(), ^{
             [del syncQuickStateAudio:audioOn volume:vol muteHost:muteHost hud:hudOn panel:panelKind];
+            [del syncCurtainAvailable:curtainAvailable on:curtainOn];
         });
         return;
     }
@@ -4138,7 +4146,7 @@ static void tr_viewer_update_volume_ui(NSButton *muteBtn, NSTextField *volLbl, B
         } else if (disp > 0) {
             volLbl.textColor = [NSColor colorWithWhite:0.90 alpha:0.90];
         } else {
-            volLbl.textColor = [NSColor colorWithWhite:0.65 alpha:0.70];
+            volLbl.textColor = [NSColor colorWithWhite:0.3 alpha:0.70];
         }
     }
 }
@@ -4190,6 +4198,19 @@ static void tr_viewer_update_volume_ui(NSButton *muteBtn, NSTextField *volLbl, B
     if (!wv) return;
     [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.toggleHud();"
          completionHandler:nil];
+}
+
+- (void)toggleCurtain:(id)sender {
+    (void)sender;
+    WKWebView *wv = self.webView;
+    if (!wv) return;
+    [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.toggleCurtain && window.__picoframeNativeActions.toggleCurtain();"
+         completionHandler:nil];
+}
+
+- (void)syncCurtainAvailable:(BOOL)available on:(BOOL)on {
+    self.curtainButton.enabled = available;
+    self.curtainButton.state = on ? NSControlStateValueOn : NSControlStateValueOff;
 }
 
 - (void)toggleDisplays:(id)sender {
@@ -4586,6 +4607,8 @@ int32_t tr_mac_open_viewer_ex(
             @"          volume: Math.max(0, Math.min(150, Math.round(Number(st.volume) || 0))),\n"
             @"          muteHost: !!st.muteHost,\n"
             @"          hud: !!st.hud,\n"
+            @"          curtain: !!st.curtain,\n"
+            @"          curtainAvailable: !!st.curtainAvailable,\n"
             @"          panel: String(st.panel || '')\n"
             @"        });\n"
             @"      }\n"
@@ -4904,7 +4927,7 @@ int32_t tr_mac_open_viewer_ex(
             }
             NSTitlebarAccessoryViewController *acc = [[NSTitlebarAccessoryViewController alloc] init];
             acc.layoutAttribute = NSLayoutAttributeRight;
-            NSView *accView = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 278.0, 24.0)];
+            NSView *accView = [[NSView alloc] initWithFrame:NSMakeRect(0.0, 0.0, 308.0, 24.0)];
             delegate.titlebarAccessoryView = accView;
 
             NSButton * (^makeIconBtn)(CGFloat, CGFloat, NSButtonType, NSString *, NSString *, NSString *, NSString *, SEL) =
@@ -4984,8 +5007,17 @@ int32_t tr_mac_open_viewer_ex(
             [accView addSubview:hudBtn];
             delegate.hudButton = hudBtn;
 
-            NSButton *dispBtn = makeIconBtn(
+            NSButton *curtainBtn = makeIconBtn(
                 218.0, 26.0, NSButtonTypePushOnPushOff,
+                @"curtains.closed", @"eye.slash",
+                @"C", @"Privacy curtain: hide the remote Mac's own screen", @selector(toggleCurtain:)
+            );
+            curtainBtn.enabled = NO;
+            [accView addSubview:curtainBtn];
+            delegate.curtainButton = curtainBtn;
+
+            NSButton *dispBtn = makeIconBtn(
+                248.0, 26.0, NSButtonTypePushOnPushOff,
                 @"display", @"rectangle.on.rectangle",
                 @"D", @"Displays", @selector(toggleDisplays:)
             );
@@ -4993,7 +5025,7 @@ int32_t tr_mac_open_viewer_ex(
             delegate.displayButton = dispBtn;
 
             NSButton *ctrlBtn = makeIconBtn(
-                248.0, 26.0, NSButtonTypePushOnPushOff,
+                278.0, 26.0, NSButtonTypePushOnPushOff,
                 @"slider.horizontal.3", @"gearshape",
                 @"≡", @"Stream & Telemetry (⌥⌘M)", @selector(toggleControls:)
             );
@@ -5154,7 +5186,150 @@ static NSArray<TrCaptureSession *> *tr_curtain_collect_sessions(uint32_t filterD
     return list;
 }
 
-int32_t tr_mac_run_curtain_window(uint32_t display_id) {
+// Glass style: the curtain window stays opaque and shows a tiny, heavily blurred copy of the display.
+// Nothing sharp is behind it, so any capture failure simply leaves the curtain black.
+static const size_t TR_CURTAIN_GLASS_CAPTURE_WIDTH = 288;
+static const size_t TR_CURTAIN_GLASS_IMAGE_WIDTH = 96;
+
+// Returns a +1 image no wider than TR_CURTAIN_GLASS_IMAGE_WIDTH.
+static CGImageRef tr_curtain_glass_create_image(CIContext *ctx, CIImage *source) {
+    CGRect extent = source.extent;
+    if (CGRectIsEmpty(extent) || CGRectIsInfinite(extent)) return NULL;
+    double scale = (double)TR_CURTAIN_GLASS_IMAGE_WIDTH / extent.size.width;
+    CIImage *blurred = [[source imageByClampingToExtent]
+        imageByApplyingGaussianBlurWithSigma:extent.size.width * 0.028];
+    // Core Image works in linear light: 0.3 turns white into a mid grey, so the white label stays readable.
+    CIImage *dimmed = [blurred imageByApplyingFilter:@"CIColorMatrix" withInputParameters:@{
+        @"inputRVector": [CIVector vectorWithX:0.3 Y:0 Z:0 W:0],
+        @"inputGVector": [CIVector vectorWithX:0 Y:0.3 Z:0 W:0],
+        @"inputBVector": [CIVector vectorWithX:0 Y:0 Z:0.3 W:0],
+    }];
+    CIImage *small = [dimmed imageByApplyingTransform:CGAffineTransformMakeScale(scale, scale)];
+    CGRect out = CGRectMake(0, 0, TR_CURTAIN_GLASS_IMAGE_WIDTH, MAX(1.0, floor(extent.size.height * scale)));
+    return [ctx createCGImage:small fromRect:out];
+}
+
+@interface TrCurtainGlass : NSObject <SCStreamOutput, SCStreamDelegate>
+@property(nonatomic, strong) CALayer *layer;
+@property(nonatomic, copy) void (^onVisible)(BOOL visible);
+@property(nonatomic, assign) CGWindowID windowId;
+@property(nonatomic, assign) uint32_t displayId;
+@property(nonatomic, strong) SCStream *stream;
+@property(nonatomic, strong) CIContext *context;
+@property(nonatomic, strong) dispatch_queue_t queue;
+@property(nonatomic, assign) BOOL enabled;
+@property(nonatomic, assign) NSUInteger generation;
+@end
+
+// All state is touched on the main queue. Only frame conversion runs on self.queue.
+@implementation TrCurtainGlass
+- (void)setGlassEnabled:(BOOL)on {
+    if (self.enabled == on) return;
+    self.enabled = on;
+    if (on) {
+        [self start];
+    } else {
+        [self stopAndShowBlack];
+    }
+}
+
+- (void)stopAndShowBlack {
+    self.generation += 1;
+    SCStream *old = self.stream;
+    self.stream = nil;
+    self.layer.contents = nil;
+    if (self.onVisible) self.onVisible(NO);
+    [old stopCaptureWithCompletionHandler:^(NSError *e) { (void)e; }];
+}
+
+- (void)failGeneration:(NSUInteger)gen {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (gen != self.generation) return;
+        [self stopAndShowBlack];
+        NSUInteger next = self.generation;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (self.enabled && next == self.generation) [self start];
+        });
+    });
+}
+
+- (void)start {
+    self.generation += 1;
+    NSUInteger gen = self.generation;
+    [SCShareableContent getShareableContentExcludingDesktopWindows:NO
+                                              onScreenWindowsOnly:NO
+                                                completionHandler:^(SCShareableContent *content, NSError *err) {
+        SCDisplay *display = nil;
+        SCWindow *own = nil;
+        for (SCDisplay *d in content.displays) {
+            if ((uint32_t)d.displayID == self.displayId) { display = d; break; }
+        }
+        for (SCWindow *w in content.windows) {
+            if (w.windowID == self.windowId) { own = w; break; }
+        }
+        // Without our own window in the filter the curtain would film itself.
+        if (err || !display || !own) {
+            [self failGeneration:gen];
+            return;
+        }
+        SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:display excludingWindows:@[own]];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (gen != self.generation) return;
+            [self startWithFilter:filter width:(size_t)display.width height:(size_t)display.height];
+        });
+    }];
+}
+
+- (void)startWithFilter:(SCContentFilter *)filter width:(size_t)width height:(size_t)height {
+    NSUInteger gen = self.generation;
+    if (!self.queue) self.queue = dispatch_queue_create("com.picoframe.curtain.glass", DISPATCH_QUEUE_SERIAL);
+    if (!self.context) self.context = [CIContext contextWithOptions:@{ kCIContextCacheIntermediates: @NO }];
+    SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+    cfg.width = TR_CURTAIN_GLASS_CAPTURE_WIDTH;
+    cfg.height = MAX((size_t)2, TR_CURTAIN_GLASS_CAPTURE_WIDTH * height / MAX((size_t)1, width));
+    cfg.pixelFormat = kCVPixelFormatType_32BGRA;
+    cfg.minimumFrameInterval = CMTimeMake(1, 10);
+    cfg.queueDepth = 3;
+    cfg.showsCursor = NO;
+    SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
+    NSError *addErr = nil;
+    if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self.queue error:&addErr]) {
+        [self failGeneration:gen];
+        return;
+    }
+    self.stream = stream;
+    [stream startCaptureWithCompletionHandler:^(NSError *e) {
+        if (e) [self failGeneration:gen];
+    }];
+}
+
+- (void)stream:(SCStream *)stream
+    didOutputSampleBuffer:(CMSampleBufferRef)sample
+                   ofType:(SCStreamOutputType)type {
+    if (type != SCStreamOutputTypeScreen || !CMSampleBufferIsValid(sample)) return;
+    CVPixelBufferRef pixels = CMSampleBufferGetImageBuffer(sample);
+    if (!pixels) return;
+    CGImageRef image = tr_curtain_glass_create_image(self.context, [CIImage imageWithCVPixelBuffer:pixels]);
+    if (!image) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.enabled && stream == self.stream) {
+            BOOL first = (self.layer.contents == nil);
+            self.layer.contents = (__bridge id)image;
+            if (first && self.onVisible) self.onVisible(YES);
+        }
+        CGImageRelease(image);
+    });
+}
+
+- (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    (void)error;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (stream == self.stream) [self failGeneration:self.generation];
+    });
+}
+@end
+
+int32_t tr_mac_run_curtain_window(uint32_t display_id, int32_t glass_style) {
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyAccessory];
@@ -5200,6 +5375,14 @@ int32_t tr_mac_run_curtain_window(uint32_t display_id) {
             lh
         );
         label.autoresizingMask = NSViewMinXMargin | NSViewMaxXMargin | NSViewMinYMargin | NSViewMaxYMargin;
+
+        NSView *glassView = [[NSView alloc] initWithFrame:bounds];
+        glassView.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+        glassView.layer = [CALayer layer];
+        glassView.wantsLayer = YES;
+        glassView.layer.contentsGravity = kCAGravityResize;
+        glassView.layer.magnificationFilter = kCAFilterLinear;
+        [win.contentView addSubview:glassView];
         [win.contentView addSubview:label];
 
         [app finishLaunching];
@@ -5209,6 +5392,15 @@ int32_t tr_mac_run_curtain_window(uint32_t display_id) {
         uint32_t wid = win.windowNumber > 0 ? (uint32_t)win.windowNumber : 0u;
         printf("CURTAIN_WID=%u\n", wid);
         fflush(stdout);
+
+        TrCurtainGlass *glass = [[TrCurtainGlass alloc] init];
+        glass.layer = glassView.layer;
+        glass.windowId = (CGWindowID)wid;
+        glass.displayId = [(NSNumber *)targetScreen.deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+        glass.onVisible = ^(BOOL visible) {
+            label.textColor = [NSColor colorWithWhite:(visible ? 1.0 : 0.28) alpha:(visible ? 0.95 : 1.0)];
+        };
+        [glass setGlassEnabled:(glass_style != 0)];
 
         dispatch_source_t stdinSource = dispatch_source_create(
             DISPATCH_SOURCE_TYPE_READ,
@@ -5227,6 +5419,14 @@ int32_t tr_mac_run_curtain_window(uint32_t display_id) {
                     dispatch_source_cancel(stdinSource);
                     dispatch_async(dispatch_get_main_queue(), ^{
                         [NSApp terminate:nil];
+                    });
+                    return;
+                }
+                // The host switches the style in place, so the display is never uncovered.
+                uint8_t cmd = buf[n - 1];
+                if (cmd == 'g' || cmd == 'b') {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [glass setGlassEnabled:(cmd == 'g')];
                     });
                 }
             });
@@ -5398,7 +5598,9 @@ static int32_t tr_mac_curtain_disable_locked(void) {
     return 0;
 }
 
+// enabled: 0 = off, 1 = black, 2 = glass.
 int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
+    BOOL glass = (enabled == 2);
     pthread_mutex_lock(&g_curtain_op_lock);
     if (enabled == 0) {
         int32_t rc = tr_mac_curtain_disable_locked();
@@ -5412,11 +5614,27 @@ int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
     os_unfair_lock_lock(&g_curtain_lock);
     BOOL alreadyActive = (g_curtain_pid > 0 && g_curtain_wid != 0);
     BOOL sameDisplay = (alreadyActive && g_curtain_display_id == effDisplay);
+    BOOL sameStyle = (g_curtain_glass == glass);
+    int styleFd = g_curtain_stdin_fd;
     os_unfair_lock_unlock(&g_curtain_lock);
 
     if (sameDisplay) {
+        BOOL ok = YES;
+        if (!sameStyle) {
+            const char cmd = glass ? 'g' : 'b';
+            ssize_t wn;
+            do {
+                wn = write(styleFd, &cmd, 1);
+            } while (wn < 0 && errno == EINTR);
+            ok = (wn == 1);
+            if (ok) {
+                os_unfair_lock_lock(&g_curtain_lock);
+                g_curtain_glass = glass;
+                os_unfair_lock_unlock(&g_curtain_lock);
+            }
+        }
         pthread_mutex_unlock(&g_curtain_op_lock);
-        return 0;
+        return ok ? 0 : -1;
     }
     if (alreadyActive) {
         (void)tr_mac_curtain_disable_locked();
@@ -5447,6 +5665,7 @@ int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
         return -1;
     }
     fcntl(inPipe[1], F_SETFD, FD_CLOEXEC);
+    fcntl(inPipe[1], F_SETNOSIGPIPE, 1);
     fcntl(outPipe[0], F_SETFD, FD_CLOEXEC);
 
     posix_spawn_file_actions_t fa;
@@ -5472,6 +5691,7 @@ int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
         (char *)"curtain",
         (char *)"--display",
         dispStr,
+        glass ? (char *)"--glass" : NULL,
         NULL
     };
     extern char **environ;
@@ -5553,6 +5773,7 @@ int32_t tr_mac_curtain_set(uint32_t display_id, int32_t enabled) {
     g_curtain_stdin_fd = inPipe[1];
     g_curtain_wid = wid;
     g_curtain_display_id = effDisplay;
+    g_curtain_glass = glass;
     os_unfair_lock_unlock(&g_curtain_lock);
 
     NSArray<TrCaptureSession *> *sessions = tr_curtain_collect_sessions(effDisplay);

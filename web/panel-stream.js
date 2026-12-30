@@ -79,6 +79,8 @@ export function renderStreamPanel({
   setViewOnly,
   getCurtain,
   setCurtain,
+  getCurtainGlass,
+  setCurtainGlass,
   onBgPowerSaveChange,
   onTakeScreenshot,
   onToggleRecording,
@@ -291,6 +293,16 @@ export function renderStreamPanel({
       'Black out the remote Mac physical display (Ctrl+Opt+Esc on host to exit)',
       () => {
         setCurtain?.(curtainCheck.checked);
+      },
+    );
+    checkField(
+      toggleGrid,
+      'curtainGlassToggle',
+      'Glass curtain',
+      getCurtainGlass?.(),
+      'Show a heavily blurred live picture on the remote Mac instead of black. Black hides more.',
+      (checked) => {
+        void setCurtainGlass?.(checked);
       },
     );
   }

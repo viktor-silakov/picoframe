@@ -77,6 +77,8 @@
   "toolbar.exitFullscreen": "Sair da tela cheia",
   "toolbar.fullscreenAria": "Alternar tela cheia",
   "toolbar.showControls": "Mostrar controles",
+  "toolbar.curtainOn": "Ocultar a tela do Mac remoto",
+  "toolbar.curtainOff": "Mostrar a tela do Mac remoto",
   "toolbar.remoteInput": "Entrada de texto remota",
   "panel.displays": "Telas",
   "panel.scale": "Escala",

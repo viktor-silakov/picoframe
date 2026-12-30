@@ -77,6 +77,8 @@
   "toolbar.exitFullscreen": "Quitter le plein écran",
   "toolbar.fullscreenAria": "Basculer en plein écran",
   "toolbar.showControls": "Afficher les contrôles",
+  "toolbar.curtainOn": "Masquer l’écran du Mac distant",
+  "toolbar.curtainOff": "Afficher l’écran du Mac distant",
   "toolbar.remoteInput": "Saisie de texte à distance",
   "panel.displays": "Écrans",
   "panel.scale": "Échelle",

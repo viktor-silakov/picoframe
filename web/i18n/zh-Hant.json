@@ -77,6 +77,8 @@
   "toolbar.exitFullscreen": "結束全螢幕",
   "toolbar.fullscreenAria": "切換全螢幕",
   "toolbar.showControls": "顯示控制列",
+  "toolbar.curtainOn": "隱藏遠端 Mac 的螢幕",
+  "toolbar.curtainOff": "顯示遠端 Mac 的螢幕",
   "toolbar.remoteInput": "遠端文字輸入",
   "panel.displays": "顯示器",
   "panel.scale": "縮放",

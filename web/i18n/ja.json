@@ -77,6 +77,8 @@
   "toolbar.exitFullscreen": "全画面を終了",
   "toolbar.fullscreenAria": "全画面を切り替え",
   "toolbar.showControls": "コントロールを表示",
+  "toolbar.curtainOn": "リモートMacの画面を隠す",
+  "toolbar.curtainOff": "リモートMacの画面を表示",
   "toolbar.remoteInput": "リモートテキスト入力",
   "panel.displays": "ディスプレイ",
   "panel.scale": "拡大縮小",

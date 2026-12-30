@@ -1,4 +1,4 @@
-export const I18N_VERSION = '3c8bc21146be';
+export const I18N_VERSION = '79804d5e25b0';
 
 export const SUPPORTED_LOCALES = [
   'en',
@@ -96,6 +96,8 @@ const EN_DICT = {
   "toolbar.exitFullscreen": "Exit full screen",
   "toolbar.fullscreenAria": "Toggle full screen",
   "toolbar.showControls": "Show controls",
+  "toolbar.curtainOn": "Hide the remote Mac screen",
+  "toolbar.curtainOff": "Show the remote Mac screen",
   "toolbar.remoteInput": "Remote text input",
   "panel.displays": "Displays",
   "panel.scale": "Scale",

@@ -77,6 +77,8 @@
   "toolbar.exitFullscreen": "Vollbild beenden",
   "toolbar.fullscreenAria": "Vollbild umschalten",
   "toolbar.showControls": "Steuerung anzeigen",
+  "toolbar.curtainOn": "Bildschirm des entfernten Mac verbergen",
+  "toolbar.curtainOff": "Bildschirm des entfernten Mac anzeigen",
   "toolbar.remoteInput": "Remote-Texteingabe",
   "panel.displays": "Bildschirme",
   "panel.scale": "Skalierung",
