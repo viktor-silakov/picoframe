@@ -21,9 +21,9 @@
 
 ---
 
-Most remote desktop apps ship **50–200 MB** of Electron, Chromium, FFmpeg, OpenSSL, or `libwebrtc`, and still require a cloud account or relay.
+**PicoFrame** is a remote desktop for the Mac. The whole download is **579 KiB** and holds **both the WebRTC host and a native macOS viewer** in one **809.3 KiB** `arm64` binary. It is written in [Blood](https://blood-lang.org) (`0.0.23`) with an Objective-C bridge to Apple system frameworks, and it needs no account and no relay. Connect from any browser or from the built-in native window over LAN, Tailscale, WireGuard, ZeroTier, NetBird, or SSH/tunnel forwards.
 
-**PicoFrame** takes the opposite path. Written in [Blood](https://blood-lang.org) (`0.0.23`) with a lean Objective-C bridge to Apple system frameworks, the entire release `.app` archive is **579 KiB** — and packs **both the WebRTC host and a native macOS `WKWebView` viewer** inside one **809.3 KiB** stripped `arm64` binary. Connect from any browser or launch the built-in native window over LAN, Tailscale, WireGuard, ZeroTier, NetBird, or SSH/tunnel forwards.
+PicoFrame started as a port of [TailRemote](https://github.com/LewisOrton/tailremote). See [what comes from it](#license--attribution).
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash
@@ -131,19 +131,22 @@ picoframe wake <mac>      # Send a Wake-on-LAN magic packet
 
 ## How PicoFrame Compares
 
-![PicoFrame 579 KiB package footprint vs typical macOS remote desktop apps](assets/size-comparison.png)
+Mac versions only, checked on 30 December 2026 against official downloads and documentation. "—" means we did not find it there.
 
-| Feature | **PicoFrame** | Moonlight + Sunshine | RustDesk | Parsec | TeamViewer | Apple Screen Sharing |
-| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Package / binary size** | **579 KiB** `.tar.gz` / **809.3 KiB** binary (host + viewer) | 10–43 MB | 26–89 MB | 50–120 MB | 65–200 MB | Built-in |
-| **Third-party runtime / crypto / WebRTC libs** | **0 — Apple Frameworks only** | FFmpeg + Boost + OpenSSL | Rust + third-party libs | Proprietary | Electron / Qt + proprietary | Built-in (VNC) |
-| **Browser viewer + native viewer** | **Both included** | Native client only | Limited web client | Native client only | Paid web client | VNC client only |
-| **120 fps hardware HEVC / H.264** | **Yes** (`ScreenCaptureKit` + `VideoToolbox`) | Yes | Partial | Yes | No | No |
-| **Hardware Opus + Host Mute + 150% boost** | **Yes** (`AudioToolbox` + CoreAudio mute) | Audio only | Software Opus | Audio only | Proprietary | No |
-| **Crash-proof macOS Privacy Curtain** | **Yes** (`ScreenCaptureKit excludingWindows`) | No | Partial | Paid | Yes | Curtain mode |
-| **Virtual HiDPI display + Auto-Fit** | **Yes** (`CGVirtualDisplay`) | External driver | No | Paid | No | High Performance |
-| **Bidirectional text + PNG clipboard** | **Yes** (2 MiB text + 4 MiB PNG + voice dictation) | No | Yes | Text only | Yes | Yes |
-| **Cloud account / relay required** | **No** (LAN + mDNS + any overlay/tunnel) | No | Optional | Yes | Yes | Optional |
+| | **PicoFrame** 0.1.3 | [TailRemote](https://github.com/LewisOrton/tailremote) 2.5.1 | Moonlight 6.2.0 + Sunshine 2026.914 | RustDesk 1.5.5 | Parsec | TeamViewer 15 | Apple Screen Sharing |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| **Mac download** | 579 KiB (host + viewer) | 519 KiB (host) | [74.7 MiB](https://github.com/moonlight-stream/moonlight-qt/releases) (viewer) + [38.5 MiB](https://github.com/LizardByte/Sunshine/releases) (host) | [30.0 MiB](https://github.com/rustdesk/rustdesk/releases) | [3.3 MiB](https://parsec.app/downloads) | [133 MiB](https://www.teamviewer.com/en-us/download/macos/) | Part of macOS |
+| **How you view a Mac** | Browser or built-in native window | Browser, or separate native apps | Moonlight app | App; [web client](https://rustdesk.com/web/) in preview | App; the web app [cannot join Macs](https://support.parsec.app/hc/en-us/articles/32381650129300-Use-the-Web-App-browser) | App or web client | Built-in app |
+| **Hide the remote Mac's screen** | Yes | — | — | [Yes](https://github.com/rustdesk/rustdesk/pull/14102) | [Warp or Teams plan](https://support.parsec.app/hc/en-us/articles/32361381211284-Privacy-Mode) | [Paid plans](https://www.teamviewer.com/en-us/global/support/knowledge-base/teamviewer-remote/security/teamviewer-black-screen/) | [Yes](https://support.apple.com/guide/mac-help/screen-sharing-type-options-on-mac-mchl1883115d/mac), in High Performance mode |
+| **Virtual display on the Mac** | Yes, can follow the window size | Yes, can match the viewer | — | — | [Warp or Teams plan](https://support.parsec.app/hc/en-us/articles/32381394408596-Parsec-App-for-macOS), beta | — | [Yes](https://support.apple.com/guide/mac-help/share-the-screen-of-another-mac-mh14066/mac), can follow the window size |
+| **Shared clipboard** | Yes | Yes | — | Yes | Yes | [Yes](https://www.teamviewer.com/en-au/global/support/knowledge-base/teamviewer-remote/remote-control/control-clipboard-sync-during-remote-support-sessions/) | Yes |
+| **Vendor account** | No | No | No | No | Required | Required to connect out | No |
+| **Hosts other than macOS** | No | Windows, Linux | Windows, Linux, FreeBSD | Windows, Linux | Windows | Windows, Linux | No |
+| **Open source** | AGPL-3.0 | AGPL-3.0 | GPL-3.0 | AGPL-3.0 | No | No | No |
+
+If both Macs have Apple silicon and a fast network, try Apple's High Performance screen sharing first: it is already installed. PicoFrame is for viewing from any browser, for up to 120 fps (Apple documents 30 or 60), and for keeping the host small.
+
+Something wrong or out of date? Please [open an issue](https://github.com/viktor-silakov/picoframe/issues).
 
 ---
 
@@ -173,17 +176,6 @@ Measured against `PicoFrame.app` (`--release --opt z --lto full`) on calm Apple 
 | **Graceful Session Cleanup (`SIGTERM`)** | — | — | **0.01–0.10 s** | Synchronous `DELETE /api/sessions/<id>`, 0 zombies |
 | **HTTP/1.1 Keep-Alive API** | — | **14,014 req/s (`0.07 ms/req`)** | — | Pure Blood `std.sys.Poll` (`kqueue`) |
 | **Impaired Network E2E (5% loss, 180 ms RTT)** | — | **100% NACK recovery, 0% audio ROC error** | — | BWE → VideoToolbox 10% hysteresis throttling |
-
-### Reference WebRTC Engine Baselines
-
-For context against larger WebRTC engines (reference figures from the [`LewisOrton/tailremote`](https://github.com/LewisOrton/tailremote) M3 Pro benchmark vs PicoFrame live calm-host runs):
-
-| Workload / Metric | Google `libwebrtc M158` | `TailRTC` (Swift/C11 + MbedTLS) | **PicoFrame (Blood, zero-MbedTLS)** |
-| :--- | ---: | ---: | ---: |
-| **Stripped Binary Footprint (`arm64`)** | 12.1 MiB (`WebRTC.framework`) | 1.47 MiB | **809.3 KiB** (host + native viewer, **-46%**) |
-| **60 fps Clean LAN** | 59.6 fps (11 drops), CPU 52.2% | 60.0 fps (0 drops), CPU 45.3% | **60.1 fps** (`0` drops, `0` freezes), **7.8–11.5% host CPU** |
-| **120 fps Clean LAN** | 117.5 fps (20 drops) | 120.3 fps (0 drops) | **119.7 fps** LAN / **119.9 fps** loopback (`0` drops), **10.2–19.5% host CPU** |
-| **DTLS / Crypto Library** | BoringSSL | Bundled MbedTLS | **Pure Blood AES-128-GCM + Apple `SecKey` P-256** |
 
 ---
 
@@ -258,4 +250,9 @@ PicoFrame is structured into **22 Blood packages** in `workspace.blood` plus a z
 
 PicoFrame is free software licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0`)** — see [`LICENSE`](LICENSE).
 
-PicoFrame is a ground-up macOS implementation written in **Blood**, building upon the `AGPL-3.0` web viewer foundation and wire protocol concepts originally introduced by [TailRemote](https://github.com/LewisOrton/tailremote).
+PicoFrame started as a port of [TailRemote](https://github.com/LewisOrton/tailremote) by LewisOrton, which is also `AGPL-3.0`:
+
+- The web viewer in `web/` is based on TailRemote's viewer. Several files are unchanged or nearly unchanged.
+- 16 of the 22 Blood packages are ported from TailRemote's C code: most of the WebRTC stack, the HTTP parser, mDNS, file transfer, settings and small utilities. The header of each file names the original.
+
+PicoFrame adds the native macOS viewer, the Privacy Curtain and Auto-Fit virtual displays. It is a separate project and is not affiliated with TailRemote.
