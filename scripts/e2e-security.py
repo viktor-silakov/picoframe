@@ -194,6 +194,23 @@ def test_unauth_host() -> None:
             )
             assert st == 400, f"percent-encoded traversal should be 400, got {st}: {body}"
 
+            st, body = http_req(
+                port, "POST", "/api/files/upload",
+                {
+                    "Host": f"127.0.0.1:{port}",
+                    "X-Destination": "downloads",
+                    "X-Entry-Type": "directory",
+                    "X-Relative-Path": "dirs%2Fempty%20sub",
+                    "X-Filename": "empty%20sub",
+                },
+                b"",
+            )
+            assert st == 200, f"directory upload failed: {st}: {body}"
+            assert os.path.isdir(os.path.join(downloads, "dirs", "empty sub")), "directory upload did not create dir"
+
+            raw_index = raw_http(port, f"GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n".encode())
+            assert b"Content-Security-Policy:" in raw_index, f"missing CSP header on /: {raw_index[:400]!r}"
+
             prebody_csrf = (
                 f"POST /api/files/upload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n"
                 f"Origin: https://evil.example.com\r\nContent-Type: text/plain\r\n"
@@ -202,7 +219,7 @@ def test_unauth_host() -> None:
             raw = raw_http(port, prebody_csrf)
             assert b"403" in raw[:64], f"expected instant pre-body 403, got {raw[:120]!r}"
 
-            print("PASS: unauth host security checks (17/17)")
+            print("PASS: unauth host security checks (19/19)")
         finally:
             proc.terminate()
             try:
@@ -241,10 +258,25 @@ def test_token_primary_host() -> None:
             )
             assert st == 200, f"POST /api/auth should be 200, got {st}: {body}"
 
+            # 5 consecutive bad passcode attempts -> 6th returns 429 RATE_LIMITED
+            for attempt in range(5):
+                st, body = http_req(
+                    port, "POST", "/api/auth",
+                    {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+                    json.dumps({"token": f"wrong-{attempt}"}).encode(),
+                )
+                assert st == 401, f"bad auth #{attempt + 1} expected 401, got {st}: {body}"
+            st, body = http_req(
+                port, "POST", "/api/auth",
+                {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"},
+                json.dumps({"token": tok}).encode(),
+            )
+            assert st == 429 and b"RATE_LIMITED" in body, f"6th auth attempt expected 429 RATE_LIMITED, got {st}: {body}"
+
             mode = os.stat(link_file).st_mode & 0o777
             assert mode == 0o600, f"link_file mode expected 0600, got {oct(mode)}"
 
-            print("PASS: primary --token auth + 0600 link-file checks (4/4)")
+            print("PASS: primary --token auth + rate-limit + 0600 link-file checks (5/5)")
         finally:
             proc.terminate()
             try:
@@ -272,7 +304,7 @@ def main() -> int:
     )
     assert bad_tok.returncode != 0, "unsafe cookie token should be rejected at startup"
     print("PASS: unsafe --token rejected at startup")
-    print("PASS: headless security E2E suite (22/22)")
+    print("PASS: headless security E2E suite (25/25)")
     return 0
 
 

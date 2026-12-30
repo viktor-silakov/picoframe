@@ -804,7 +804,7 @@ function startViewer() {
   let boostTrackId = null;
   let boostActive = false;
 
-  function teardownBoostSource() {
+  function teardownBoostSource(closeCtx = false) {
     if (mediaSource) {
       try { mediaSource.disconnect(); } catch {}
       mediaSource = null;
@@ -814,18 +814,25 @@ function startViewer() {
     if (gainNode) {
       try { gainNode.gain.value = 0; } catch {}
     }
+    if (closeCtx && audioCtx) {
+      const ctx = audioCtx;
+      audioCtx = null;
+      gainNode = null;
+      compressorNode = null;
+      try { void ctx.close(); } catch {}
+    }
   }
 
   function syncAudioOutput({ forceMute = false, teardown = false, resumeOnly = false } = {}) {
     if (teardown) {
-      teardownBoostSource();
+      teardownBoostSource(true);
       return;
     }
     const vol = normalizeVolume(prefs?.volume, DEFAULTS.volume);
     const enabled = !forceMute && effectiveAudio(prefs);
     if (resumeOnly && (boostActive || !enabled || vol <= 100)) return;
     if (!enabled || vol <= 100) {
-      teardownBoostSource();
+      teardownBoostSource(true);
       video.volume = Math.min(1, vol / 100);
       video.muted = !enabled;
       return;

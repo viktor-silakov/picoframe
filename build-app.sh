@@ -71,10 +71,8 @@ if [[ -d "./web" ]]; then
     rsync -a --delete "./web/" "$WEB_STAGE/"
     if [[ -f "./scripts/minify-web.py" ]]; then
         if ! python3 ./scripts/minify-web.py "$WEB_STAGE"; then
-            echo "Warning: minify-web.py failed; falling back to raw web assets" >&2
-            rm -rf "$WEB_STAGE"
-            mkdir -p "$WEB_STAGE"
-            rsync -a --delete "./web/" "$WEB_STAGE/"
+            echo "Error: minify-web.py failed; refusing to package unminified/invalid web assets" >&2
+            exit 1
         fi
     fi
 fi

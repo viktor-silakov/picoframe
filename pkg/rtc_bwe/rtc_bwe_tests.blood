@@ -344,3 +344,46 @@ test "bwe_on_delay_feedback avoids bitrate cliff on transient clean LAN Wi-Fi bl
     assert b.delay_target_bps == 30000000
     assert b.target_bps == 30000000
 }
+
+test "R-016 BWE trendline deceleration clears overuse, ALR jitter guard, and episode tracking" {
+    // 1. Trendline clears BW_OVERUSE when modified_trend decelerates (even while still > threshold_ms)
+    let b = bwe_new(300000, 25000000)
+    loop (i: u64 = 0) {
+        if i >= 65 { break }
+        trendline_update(mut b, i.to_f64() * 20.0, 8.0)
+        continue(i + 1)
+    }
+    assert b.bw_state == BW_OVERUSE
+    // Feed negative deltas so smoothed slope decelerates while modified_trend is still > threshold_ms
+    let prev_trend: f64 = b.prev_modified_trend
+    trendline_update(mut b, 1300.0, -40.0)
+    trendline_update(mut b, 1320.0, -40.0)
+    assert b.prev_modified_trend > b.threshold_ms && b.prev_modified_trend < prev_trend
+    assert b.bw_state == BW_NORMAL
+
+    // 2. Idle ALR jitter spike (low qdelay < 40ms, sent_bps < 500kbps) steps down gently by 15%
+    // instead of collapsing straight to 0.85 * idle_acked_bps (300 kbps min_bps).
+    let b_alr = bwe_new(300000, 30000000)
+    b_alr.delay_target_bps = 15000000
+    b_alr.target_bps = 15000000
+    b_alr.sent_bps = 150000.0
+    b_alr.acked_bps = 150000.0
+    b_alr.qdelay_ms = 10.0
+    b_alr.bw_state = BW_OVERUSE
+    assert bwe_is_idle_alr(b_alr)
+    bwe_on_delay_feedback(mut b_alr, 1000000)
+    assert b_alr.delay_target_bps == 12750000
+    assert b_alr.target_bps == 12750000
+
+    // 3. Active overuse sets overuse_ep_start_us so episode baseline recovery is armed
+    let b_ep = bwe_new(300000, 30000000)
+    b_ep.delay_target_bps = 15000000
+    b_ep.target_bps = 15000000
+    b_ep.sent_bps = 12000000.0
+    b_ep.acked_bps = 8000000.0
+    b_ep.qdelay_ms = 60.0
+    b_ep.bw_state = BW_OVERUSE
+    bwe_on_delay_feedback(mut b_ep, 2000000)
+    assert b_ep.overuse_ep_start_us == 2000000
+    assert b_ep.overuse_ep_sent_bps == 12000000.0
+}

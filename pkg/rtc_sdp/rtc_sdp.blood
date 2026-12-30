@@ -1548,6 +1548,7 @@ pub fn generate_answer_with_tcp(params: SdpAnswerParams, tcp_ip: str, tcp_port: 
     out.push("o=- 4219847261 $sdp_ver IN IP4 127.0.0.1\r\n")
     out.push("s=-\r\n")
     out.push("t=0 0\r\n")
+    out.push("a=ice-lite\r\n")
     out.push("a=group:BUNDLE $bundle_line\r\n")
     out.push("a=extmap-allow-mixed\r\n")
     out.push("a=msid-semantic: WMS desktop-video\r\n")

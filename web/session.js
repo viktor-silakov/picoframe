@@ -306,6 +306,10 @@ export function initSession({
     retire(current, { pageExit: true });
     current = null;
     resetRemoteCursor();
+    onAudioOutputSync?.({ teardown: true });
+    if (tabChannel) {
+      try { tabChannel.close(); } catch {}
+    }
   };
 
   const tabId = Math.random().toString(36).slice(2);
@@ -1119,15 +1123,7 @@ export function initSession({
       const playVideo = () => session.resumeVideo?.();
       if (event?.type === 'visibilitychange') {
         session.sendRaw('request-keyframe');
-        if (touchViewer) {
-          const activeStream = video.srcObject;
-          video.srcObject = null;
-          requestAnimationFrame(() => {
-            if (current !== session || document.visibilityState !== 'visible') return;
-            if (!video.srcObject) video.srcObject = activeStream;
-            playVideo();
-          });
-        } else if (video.paused) {
+        if (touchViewer || video.paused) {
           playVideo();
         }
         clearTimeout(foregroundWatchdog);

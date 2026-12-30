@@ -31,7 +31,7 @@ _REGEX_PREV_KEYWORDS = {
     "new", "else", "do", "yield", "await", "default",
 }
 _CONTROL_PAREN_KEYWORDS = {"if", "while", "for", "with"}
-_REGEX_PREV_PUNCT = set("(=,[!&|?:;{}~+-*%^<>")
+_REGEX_PREV_PUNCT = set("(=,[!&|?:;{}~+-*%^<>/")
 
 
 def _is_ident(ch: str) -> bool:
@@ -321,9 +321,12 @@ def _self_test() -> int:
     # JS ASI newline preservation (including multiline block comments)
     j5 = minify_js("function f() {\n  return\n  42\n}\nconst a = 1/*\n*/const b = 2\n")
     assert "return\n42" in j5 and "const a=1\nconst b=2" in j5, f"JS ASI newline fail: {j5!r}"
-    # HTML comment stripping + raw block preservation (matched closing tag & whitespace before '>')
-    h1 = minify_html('<div><!-- comment -->\n  <TEXTAREA>  keep  \n  indent</TEXTAREA >\n  <script>const a = "</style>"; const b = "<!-- keep -->";</script>\n</div>\n')
-    assert "<!-- comment -->" not in h1 and "<TEXTAREA>  keep  \n  indent</TEXTAREA >" in h1 and 'const a="</style>";const b="<!-- keep -->";' in h1, f"HTML fail: {h1!r}"
+    # JS regex after division operator, and division after regex literal (never merge into //)
+    j6 = minify_js("const a = x / /b + c/.source.length;\nconst b = /x/ / 2;\n")
+    assert "x/ /b + c/" in j6 and "/x/ /2" in j6, f"JS regex-after-slash fail: {j6!r}"
+    # HTML comment stripping + raw block preservation (matched closing tag, whitespace before '>', and </script> inside JS string)
+    h1 = minify_html('<div><!-- comment -->\n  <TEXTAREA>  keep  \n  indent</TEXTAREA >\n  <script>const a = "</style>"; const b = "<!-- keep -->"; const c = "</script>"; // </script>\n</script>\n</div>\n')
+    assert "<!-- comment -->" not in h1 and "<TEXTAREA>  keep  \n  indent</TEXTAREA >" in h1 and 'const a="</style>";const b="<!-- keep -->";const c="</script>";' in h1, f"HTML fail: {h1!r}"
     print("minify-web.py self-test: PASS")
     return 0
 
@@ -478,18 +481,15 @@ def _esbuild_bundle_app(esbuild: str, app_js: str) -> bytes | None:
     return res.stdout
 
 
-def _terser_minify(source: bytes) -> bytes:
-    version = "5.44.1"
+def _terser_minify(source: bytes) -> bytes | None:
+    """Run locally installed terser if available; never fetch packages over the network."""
     terser = os.environ.get("TERSER_PATH") or shutil.which("terser")
-    cmd = [terser] if terser else [shutil.which("npx") or "npx", "--yes", f"terser@{version}"]
-    result = subprocess.run(cmd + ["--version"], capture_output=True, text=True,
-                            shell=os.name == "nt")
-    if result.returncode or result.stdout.strip() != f"terser {version}":
-        raise RuntimeError(f"terser {version} required: {result.stdout} {result.stderr}")
-    result = subprocess.run(cmd + ["--module", "-c", "passes=1", "-m"],
+    if not terser:
+        return None
+    result = subprocess.run([terser, "--module", "-c", "passes=1", "-m"],
                             input=source, capture_output=True, shell=os.name == "nt")
     if result.returncode or not result.stdout:
-        raise RuntimeError(f"terser failed: {result.stderr.decode()}")
+        return None
     return result.stdout
 
 
@@ -586,8 +586,9 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
     if esbuild and os.path.isfile(app_js):
         bundle_bytes = _esbuild_bundle_app(esbuild, app_js)
         if bundle_bytes is not None:
+            terser_bytes = _terser_minify(bundle_bytes)
             with open(app_js, "wb") as f:
-                f.write(_terser_minify(bundle_bytes))
+                f.write(terser_bytes if terser_bytes is not None else bundle_bytes)
             if node:
                 res = subprocess.run([node, "--check", app_js], capture_output=True, text=True)
                 if res.returncode != 0:
@@ -614,7 +615,9 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
             if esbuild and ext in (".js", ".css"):
                 mini_bytes = _esbuild_minify(esbuild, path, ext)
                 if mini_bytes is not None and ext == ".js":
-                    mini_bytes = _terser_minify(mini_bytes)
+                    terser_bytes = _terser_minify(mini_bytes)
+                    if terser_bytes is not None:
+                        mini_bytes = terser_bytes
 
             if mini_bytes is None:
                 orig = orig_bytes.decode("utf-8")
