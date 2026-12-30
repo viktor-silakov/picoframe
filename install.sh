@@ -14,7 +14,6 @@
 set -euo pipefail
 
 REPO_URL="https://github.com/viktor-silakov/picoframe"
-ASSET="PicoFrame-macos-arm64.tar.gz"
 STAGE=""
 
 say() { printf '%s\n' "$*"; }
@@ -61,7 +60,7 @@ fetch() { curl -fsSL --retry 3 --connect-timeout 15 -o "$2" "$1" || die "Could n
 
 install_app() {
     check_system
-    local app_dir bin_dir app link base expected actual updated=0
+    local app_dir bin_dir app link base asset="" name expected actual updated=0
     app_dir="$(find_app_dir)"
     bin_dir="$(find_bin_dir)"
     app="$app_dir/PicoFrame.app"
@@ -81,15 +80,21 @@ install_app() {
 
     say "Downloading PicoFrame..."
     fetch "$base/SHA256SUMS.txt" "$STAGE/SHA256SUMS.txt"
-    fetch "$base/$ASSET" "$STAGE/$ASSET"
-
-    expected="$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1; exit }' "$STAGE/SHA256SUMS.txt")"
-    actual="$(shasum -a 256 "$STAGE/$ASSET" | awk '{ print $1 }')"
-    [[ -n "$expected" ]] || die "SHA256SUMS.txt has no entry for $ASSET."
+    # Releases up to v0.1.6 have a .tar.gz archive, newer ones a smaller .tar.xz.
+    for name in PicoFrame-macos-arm64.tar.xz PicoFrame-macos-arm64.tar.gz; do
+        expected="$(awk -v f="$name" '$2 == f || $2 == "*" f { print $1; exit }' "$STAGE/SHA256SUMS.txt")"
+        if [[ -n "$expected" ]]; then
+            asset="$name"
+            break
+        fi
+    done
+    [[ -n "$asset" ]] || die "SHA256SUMS.txt has no entry for PicoFrame-macos-arm64."
+    fetch "$base/$asset" "$STAGE/$asset"
+    actual="$(shasum -a 256 "$STAGE/$asset" | awk '{ print $1 }')"
     [[ "$expected" == "$actual" ]] || die "Checksum does not match. Nothing was installed."
 
     mkdir "$STAGE/new"
-    tar -xzf "$STAGE/$ASSET" -C "$STAGE/new"
+    tar -xf "$STAGE/$asset" -C "$STAGE/new"
     [[ -x "$STAGE/new/PicoFrame.app/Contents/MacOS/picoframe" ]] || die "The archive has no PicoFrame.app."
     codesign --verify --deep --strict "$STAGE/new/PicoFrame.app" 2>/dev/null || die "The app signature is damaged. Nothing was installed."
 

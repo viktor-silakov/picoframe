@@ -1,0 +1,9 @@
+{
+  "name": "picoframe-web-tools",
+  "private": true,
+  "description": "Pinned minifiers used by build-app.sh",
+  "dependencies": {
+    "esbuild": "0.28.2",
+    "terser": "5.51.4"
+  }
+}

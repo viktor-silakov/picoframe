@@ -188,6 +188,7 @@ Measured against `PicoFrame.app` (`--release --opt z --lto full`) on calm Apple 
 - macOS 14.0+ with Xcode Command Line Tools (`clang`, `strip`, `codesign`)
 - [Blood](https://blood-lang.org) compiler (`0.0.23`)
 - Python 3 (used by `scripts/minify-web.py` and headless E2E scripts)
+- Node.js with npm (installs the pinned `esbuild` and `terser` used by `build-app.sh`)
 
 ### Build, Test & Package
 
@@ -200,7 +201,8 @@ clang -Wall -Wextra -Werror -fsyntax-only pkg/rtc_dtls/dtls_p256.c
 clang -Wall -Wextra -Werror -fobjc-arc -Oz -fsyntax-only pkg/tr_macos/macos_bridge.m
 python3 scripts/minify-web.py --check web
 
-# 3. Build, strip, minify web assets, ad-hoc sign PicoFrame.app, and create .tar.gz
+# 3. Build, strip, minify web assets, ad-hoc sign PicoFrame.app, and create .tar.xz
+npm ci --prefix scripts/web-tools   # once
 ./build-app.sh
 
 # 4. Run headless local security (16 checks), auto-reconnect / SIGTERM, long outage (4 checks), and native viewer (6 checks) E2E suites
