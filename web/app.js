@@ -166,9 +166,20 @@ function startViewer() {
   let curtainRequestSeq = 0;
   let curtainPollTimer = null;
   let curtainPollInFlight = false;
+  // Only the look is remembered. Whether the curtain is on never is.
+  let curtainGlass = readStorage('localStorage', 'picoframe.curtainGlass') === '1';
   const syncCurtainUi = () => {
     const badge = $('curtainBadge');
     if (badge) badge.hidden = !curtainEnabled;
+    const button = $('curtainButton');
+    if (button) {
+      const label = curtainEnabled ? t('toolbar.curtainOff') : t('toolbar.curtainOn');
+      button.hidden = host?.platform !== 'macos';
+      button.setAttribute('aria-pressed', String(curtainEnabled));
+      button.setAttribute('aria-label', label);
+      button.title = label;
+    }
+    syncNativeQuickState();
     const toggle = $('privacyCurtainToggle');
     if (toggle) toggle.checked = curtainEnabled;
   };
@@ -213,7 +224,7 @@ function startViewer() {
     const cur = getCurrent();
     if (!syncHost || !cur?.id) return;
     try {
-      await api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', { curtain: next });
+      await api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', { curtain: next, curtainGlass });
       if (reqSeq !== curtainRequestSeq || getCurrent() !== cur) return;
       cur.curtain = next;
       if (curtainEnabled && next) startCurtainPoll();
@@ -229,6 +240,26 @@ function startViewer() {
       }
       transfer?.showToast?.(err?.detail || err?.message || 'Failed to update privacy curtain', 3000);
     }
+  };
+  const toggleCurtain = () => {
+    if (getCurrent()?.id && host?.platform === 'macos') void setCurtain(!curtainEnabled);
+    else syncCurtainUi();
+  };
+  const getCurtainGlass = () => curtainGlass;
+  const setCurtainGlass = async (glass) => {
+    curtainGlass = Boolean(glass);
+    writeStorage('localStorage', 'picoframe.curtainGlass', curtainGlass ? '1' : '0');
+    const cur = getCurrent();
+    if (!cur?.id || !curtainEnabled) return;
+    try {
+      await api('/api/sessions/' + encodeURIComponent(cur.id) + '/stream', 'POST', { curtainGlass });
+    } catch (err) {
+      transfer?.showToast?.(err?.detail || err?.message || 'Failed to update privacy curtain', 3000);
+    }
+  };
+  $('curtainButton').onclick = () => {
+    toggleCurtain();
+    restoreStageFocus($('curtainButton'));
   };
   const curtainBadge = $('curtainBadge');
   if (curtainBadge) {
@@ -1016,6 +1047,8 @@ function startViewer() {
       volume: displayedVolume,
       muteHost: Boolean(prefs.muteHostAudio),
       hud: Boolean(prefs.hud),
+      curtain: curtainEnabled,
+      curtainAvailable: host?.platform === 'macos',
       panel: activePanel,
     });
   }
@@ -1299,6 +1332,7 @@ function startViewer() {
         overlay?.refreshHud?.();
         syncNativeQuickState();
       },
+      toggleCurtain,
       toggleDisplays: () => {
         panels?.openDisplayPanel?.($('displayButton'));
       },
@@ -1502,6 +1536,7 @@ function startViewer() {
     if (!touchViewer) zoom.setViewMode(prefs.view);
     setLabel('displayButton', display.name);
     $('displayButton').title = t('toolbar.displayTitle');
+    syncCurtainUi();
     displaySwitcher?.refresh();
     refreshBadges();
     refreshTouchMode();
@@ -1846,6 +1881,8 @@ function startViewer() {
     setViewOnly,
     getCurtain,
     setCurtain,
+    getCurtainGlass,
+    setCurtainGlass,
     onBgPowerSaveChange: () => evaluateBgPowerSave(true),
     onTakeScreenshot: takeScreenshot,
     onToggleRecording: toggleRecording,
@@ -1897,6 +1934,7 @@ function startViewer() {
     displaySwitcher?.refresh();
     refreshBadges();
     if (prefs) refreshSound();
+    syncCurtainUi();
     refreshPin();
     const activeFS = Boolean(document.fullscreenElement);
     setLabel('full', activeFS ? t('toolbar.exitFullscreen') : t('toolbar.fullscreen'));

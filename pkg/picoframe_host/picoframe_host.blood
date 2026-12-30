@@ -42,6 +42,7 @@ pub struct CliArgs {
     pub tcp_media_enabled: bool,
     pub tcp_media_port: u16,
     pub curtain_display_id: u32,
+    pub curtain_glass: bool,
 }
 
 pub struct DownloadEntry {
@@ -69,6 +70,7 @@ pub linear struct ActiveSession {
     pub clipboard_sync: bool,
     pub lock_on_disconnect: bool,
     pub curtain_enabled: bool,
+    pub curtain_glass: bool,
     pub auto_virtual_display_id: u32,
     pub hevc: bool,
     pub show_cursor: bool,
@@ -115,6 +117,7 @@ pub linear struct HostState {
     pub host_audio_muted: bool,
     pub host_curtain_active: bool,
     pub host_curtain_display_id: u32,
+    pub host_curtain_glass: bool,
     pub download_tokens: Map<str, DownloadEntry>,
     pub download_token_order: std.VecDeque<str>,
     pub virtual_displays: Vec<u32>,
@@ -151,6 +154,7 @@ priv fn default_cli_args() -> CliArgs {
         tcp_media_enabled: false,
         tcp_media_port: 0u16,
         curtain_display_id: 0u32,
+        curtain_glass: false,
     }
 }
 
@@ -250,6 +254,8 @@ pub fn parse_cli_args(args: Vec<str>) -> CliArgs {
                 }
                 ci = ci + 1u64
                 continue
+            } else if carg == "--glass" {
+                out.curtain_glass = true
             }
             ci = ci + 1u64
         }
@@ -488,6 +494,7 @@ pub fn host_state_new(
         host_audio_muted: false,
         host_curtain_active: false,
         host_curtain_display_id: 0u32,
+        host_curtain_glass: false,
         download_tokens: Map.new<str, DownloadEntry>(),
         download_token_order: std.VecDeque.new<str>(),
         virtual_displays: Vec.new<u32>(),
@@ -519,7 +526,7 @@ pub fn host_state_close(move state: HostState) needs { tr_macos.MacSys, tr_macos
         .None => {}
     }
     if host_curtain_active {
-        let _ = tr_macos.curtain_set(0u32, false)
+        let _ = tr_macos.curtain_set(0u32, false, false)
     }
     if host_audio_muted {
         let _ = tr_macos.set_host_audio_muted(false)
@@ -556,7 +563,7 @@ priv fn clear_all_sessions(mut state: HostState) needs { tr_macos.MacSys, tr_mac
         vi = vi + 1u64
     }
     if state.host_curtain_active {
-        let _ = tr_macos.curtain_set(0u32, false)
+        let _ = tr_macos.curtain_set(0u32, false, false)
         state.host_curtain_active = false
         state.host_curtain_display_id = 0u32
     }
@@ -612,18 +619,24 @@ priv fn clear_sessions_curtain_flag(mut state: HostState) needs { tr_macos.MacSy
 priv fn sync_host_curtain(mut state: HostState) -> bool needs { tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, std.sys.Net, DtlsCryptoSys } {
     let want_curtain: bool = false
     let want_did: u32 = 0u32
+    // Black hides more, so one session that asks for black wins over any number of glass ones.
+    let want_glass: bool = true
     let i: u64 = 0u64
     while i < state.sessions.len_linear() {
         if state.sessions[i].curtain_enabled {
-            want_curtain = true
-            want_did = state.sessions[i].display_id
-            break
+            if !want_curtain {
+                want_curtain = true
+                want_did = state.sessions[i].display_id
+            }
+            if !state.sessions[i].curtain_glass {
+                want_glass = false
+            }
         }
         i = i + 1u64
     }
     if want_curtain {
-        if !state.host_curtain_active || state.host_curtain_display_id != want_did || !tr_macos.curtain_is_active() {
-            let rc: i32 = tr_macos.curtain_set(want_did, true)
+        if !state.host_curtain_active || state.host_curtain_display_id != want_did || state.host_curtain_glass != want_glass || !tr_macos.curtain_is_active() {
+            let rc: i32 = tr_macos.curtain_set(want_did, true, want_glass)
             if rc != 0 {
                 clear_sessions_curtain_flag(mut state)
                 state.host_curtain_active = false
@@ -632,9 +645,10 @@ priv fn sync_host_curtain(mut state: HostState) -> bool needs { tr_macos.MacSys,
             }
             state.host_curtain_active = true
             state.host_curtain_display_id = want_did
+            state.host_curtain_glass = want_glass
         }
     } else if state.host_curtain_active {
-        let _ = tr_macos.curtain_set(0u32, false)
+        let _ = tr_macos.curtain_set(0u32, false, false)
         state.host_curtain_active = false
         state.host_curtain_display_id = 0u32
     }
@@ -2074,6 +2088,7 @@ priv fn handle_offer_post(
     let clipboard_sync: bool = json_get_bool(parsed, "clipboardSync") ?? true
     let lock_on_disconnect: bool = json_get_bool(parsed, "lockOnDisconnect") ?? false
     let want_curtain: bool = json_get_bool(parsed, "curtain") ?? false
+    let want_curtain_glass: bool = json_get_bool(parsed, "curtainGlass") ?? false
     let max_mbps: i64 = json_get_i64(parsed, "maxBitrateMbps") ?? 0i64
     let bitrate_kbps: u32 = if max_mbps > 0i64 {
         let clamped_mbps: i64 = if max_mbps > 200i64 { 200i64 } else { max_mbps }
@@ -2215,6 +2230,7 @@ priv fn handle_offer_post(
         clipboard_sync: clipboard_sync,
         lock_on_disconnect: lock_on_disconnect,
         curtain_enabled: want_curtain,
+        curtain_glass: want_curtain_glass,
         auto_virtual_display_id: 0u32,
         hevc: want_hevc,
         show_cursor: show_cursor,
@@ -2335,6 +2351,7 @@ priv fn handle_session_request(
         let sess_clip_sync: bool = state.sessions[idx].clipboard_sync
         let sess_lock_on_disc: bool = state.sessions[idx].lock_on_disconnect
         let sess_curtain: bool = state.sessions[idx].curtain_enabled
+        let sess_curtain_glass: bool = state.sessions[idx].curtain_glass
         let host_curtain: bool = state.host_curtain_active
         let jb = tr_json.JsonBuilder.with_capacity(448u64)
         jb.obj_begin()
@@ -2359,6 +2376,7 @@ priv fn handle_session_request(
         jb.kv_bool("clipboardSync", sess_clip_sync)
         jb.kv_bool("lockOnDisconnect", sess_lock_on_disc)
         jb.kv_bool("curtain", sess_curtain)
+        jb.kv_bool("curtainGlass", sess_curtain_glass)
         jb.kv_bool("hostCurtainActive", host_curtain)
         jb.obj_end()
         return json_response(200i64, take_json_or_empty(move jb), "")
@@ -2491,6 +2509,13 @@ priv fn handle_session_request(
             }
             .None => {}
         }
+        let curtain_glass_opt: Option<bool> = json_get_bool(parsed, "curtainGlass")
+        match curtain_glass_opt {
+            .Some(want_glass) => {
+                sess.curtain_glass = want_glass
+            }
+            .None => {}
+        }
         match json_get_i64(parsed, "autoVirtualDisplayId") {
             .Some(vid_i64) => {
                 if vid_i64 >= 0i64 && vid_i64 <= 4294967295i64 {
@@ -2534,7 +2559,7 @@ priv fn handle_session_request(
             .Some(v) => v,
             .None => false,
         }
-        if curtain_opt is .Some(_) {
+        if (curtain_opt is .Some(_)) || (curtain_glass_opt is .Some(_)) {
             let curtain_ok: bool = sync_host_curtain(mut state)
             if want_curtain_on && !curtain_ok {
                 return json_error(500i64, "Failed to enable privacy curtain.", "CURTAIN_FAILED", false)
@@ -4082,7 +4107,7 @@ priv fn print_help() needs { std.sys.Stdio } fails { std.sys.IoError } {
     msg.push("  picoframe qr <text>\n")
     msg.push("  picoframe wake <mac> [broadcast_ip]\n")
     msg.push("  picoframe view <url> [--title TITLE]\n")
-    msg.push("  picoframe curtain [--display ID]\n")
+    msg.push("  picoframe curtain [--display ID] [--glass]\n")
     msg.push("  picoframe install-service | uninstall-service\n")
     msg.push("  picoframe [start] [--bind IP] [--port PORT] [--direct] [--direct-port PORT]\n")
     msg.push("                    [--tailscale] [--web-dir DIR] [--token TOK] [--max-requests N]\n")
@@ -4181,7 +4206,7 @@ pub fn main() fails { std.sys.IoError, std.Malformed } {
             return ()
         }
         if cli.cmd == "curtain" {
-            let _ = tr_macos.run_curtain_window(cli.curtain_display_id)
+            let _ = tr_macos.run_curtain_window(cli.curtain_display_id, cli.curtain_glass)
             return ()
         }
 

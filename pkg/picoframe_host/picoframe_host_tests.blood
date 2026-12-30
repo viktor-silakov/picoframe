@@ -10,6 +10,7 @@ priv service MockSystemActionCtrl {
     fn curtain_set_count() -> i32;
     fn curtain_active() -> bool;
     fn curtain_display_id() -> u32;
+    fn curtain_is_glass() -> bool;
     fn set_curtain_fail(fail: bool);
     fn simulate_curtain_exit();
 }
@@ -23,6 +24,7 @@ priv layer SystemActionMock: tr_macos.SystemActionSys, MockSystemActionCtrl {
     let curtain_calls: std.cell.Cell<i32> = std.cell.Cell.new(0i32)
     let curtain_on: std.cell.Cell<bool> = std.cell.Cell.new(false)
     let curtain_did: std.cell.Cell<u32> = std.cell.Cell.new(0u32)
+    let curtain_glass: std.cell.Cell<bool> = std.cell.Cell.new(false)
     let curtain_should_fail: std.cell.Cell<bool> = std.cell.Cell.new(false)
 
     fn lock_screen() -> i32 {
@@ -43,7 +45,7 @@ priv layer SystemActionMock: tr_macos.SystemActionSys, MockSystemActionCtrl {
         }
     }
 
-    fn curtain_set(display_id: u32, enabled: bool) -> i32 {
+    fn curtain_set(display_id: u32, enabled: bool, glass: bool) -> i32 {
         std.cell.Cell.set(curtain_calls, std.cell.Cell.get(curtain_calls) + 1)
         if enabled {
             if std.cell.Cell.get(curtain_should_fail) {
@@ -51,6 +53,7 @@ priv layer SystemActionMock: tr_macos.SystemActionSys, MockSystemActionCtrl {
             }
             std.cell.Cell.set(curtain_on, true)
             std.cell.Cell.set(curtain_did, display_id)
+            std.cell.Cell.set(curtain_glass, glass)
             0
         } else {
             std.cell.Cell.set(curtain_on, false)
@@ -71,6 +74,7 @@ priv layer SystemActionMock: tr_macos.SystemActionSys, MockSystemActionCtrl {
     fn curtain_set_count() -> i32 { std.cell.Cell.get(curtain_calls) }
     fn curtain_active() -> bool { std.cell.Cell.get(curtain_on) }
     fn curtain_display_id() -> u32 { std.cell.Cell.get(curtain_did) }
+    fn curtain_is_glass() -> bool { std.cell.Cell.get(curtain_glass) }
     fn set_curtain_fail(fail: bool) { std.cell.Cell.set(curtain_should_fail, fail) }
     fn simulate_curtain_exit() {
         std.cell.Cell.set(curtain_on, false)
@@ -2469,6 +2473,16 @@ test "parse_cli_args supports curtain and --display flag" {
     let c3 = parse_cli_args(c3_args)
     assert c3.cmd == "curtain"
     assert c3.curtain_display_id == 0u32
+    assert !c3.curtain_glass
+
+    let c4_args: Vec<str> = Vec.new()
+    c4_args.push("curtain")
+    c4_args.push("--display")
+    c4_args.push("7")
+    c4_args.push("--glass")
+    let c4 = parse_cli_args(c4_args)
+    assert c4.curtain_display_id == 7u32
+    assert c4.curtain_glass
 }
 
 test "privacy curtain lifecycle: offer, stream toggle, failure rollback, local exit sync, display switch, delete, reap, and shutdown" {
@@ -2562,6 +2576,20 @@ test "privacy curtain lifecycle: offer, stream toggle, failure rollback, local e
         assert !state.host_curtain_active
         assert !MockSystemActionCtrl.curtain_active()
 
+        // 5b. Glass is opt-in, switches in place, and never survives as the default
+        assert host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtain\":true}").view_of(), false).status == 200i64
+        assert !MockSystemActionCtrl.curtain_is_glass()
+        assert host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtainGlass\":true}").view_of(), false).status == 200i64
+        assert state.host_curtain_active
+        assert MockSystemActionCtrl.curtain_is_glass()
+        let calls_before: i32 = MockSystemActionCtrl.curtain_set_count()
+        assert sync_host_curtain(mut state)
+        assert MockSystemActionCtrl.curtain_set_count() == calls_before
+        assert host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtainGlass\":false}").view_of(), false).status == 200i64
+        assert !MockSystemActionCtrl.curtain_is_glass()
+        assert host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtain\":false}").view_of(), false).status == 200i64
+        assert !MockSystemActionCtrl.curtain_active()
+
         // 6. Failure on stream and offer returns 500 and leaves curtain_enabled=false
         MockSystemActionCtrl.set_curtain_fail(true)
         let r_stream_fail = host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtain\":true}").view_of(), false)
@@ -2590,10 +2618,17 @@ test "privacy curtain lifecycle: offer, stream toggle, failure rollback, local e
         assert state.host_curtain_active
         assert MockSystemActionCtrl.curtain_active()
 
-        // Delete s1 (no curtain); s2 still wants curtain -> stays active
+        // s2 wants glass, s1 wants black: black wins until s1 leaves
+        assert host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s2/stream", "", ""), std.bytes.of_str("{\"curtainGlass\":true}").view_of(), false).status == 200i64
+        assert MockSystemActionCtrl.curtain_is_glass()
+        assert host_handle_request(mut state, t_make_req("POST", "/api/sessions/$s1/stream", "", ""), std.bytes.of_str("{\"curtain\":true}").view_of(), false).status == 200i64
+        assert !MockSystemActionCtrl.curtain_is_glass()
+
+        // Delete s1; s2 still wants curtain -> stays active, and goes back to glass
         assert host_handle_request(mut state, t_make_req("DELETE", "/api/sessions/$s1", "", ""), empty_body, false).status == 200i64
         assert state.host_curtain_active
         assert MockSystemActionCtrl.curtain_active()
+        assert MockSystemActionCtrl.curtain_is_glass()
 
         // Delete s2 (last session with curtain) -> tears down curtain
         assert host_handle_request(mut state, t_make_req("DELETE", "/api/sessions/$s2", "", ""), empty_body, false).status == 200i64

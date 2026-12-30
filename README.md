@@ -43,6 +43,7 @@ https://github.com/user-attachments/assets/c8d797d8-d5b0-406f-8ee7-09f52c6f7fb9
   Connect from Chrome/Safari/Firefox or launch `picoframe view <url>` for a dedicated native macOS window with titlebar quick controls, Dock badge, live session subtitle/tooltip, and a `--headless` mode for automated testing.
 - **Crash-Proof macOS Privacy Curtain**
   Black out the host Mac's physical screen while you work remotely (`ScreenCaptureKit` `excludingWindows` keeps the remote stream crystal clear). If the viewer disconnects, the host crashes, or someone presses the local escape shortcut, the curtain exits automatically.
+  Turn it on with one click from the toolbar. The optional **glass** look shows a heavily blurred live picture instead of black. It hides text, not the fact that something is happening, so keep the default black for secrets.
 - **0–150% Audio Boost + CoreAudio Host Mute**
   Stream 48 kHz stereo hardware Opus with up to 150% client gain boost and a one-click **Mute Host** toggle that silences the remote Mac's speakers while sending full audio to you. Opus silence DTX cuts idle audio packets by 98%.
 - **Zero-Stutter Live Adaptation**
@@ -211,6 +212,7 @@ python3 scripts/e2e-reconnect.py
 python3 scripts/e2e-outage.py
 python3 scripts/e2e-stalled-host.py
 python3 scripts/e2e-viewer.py
+python3 scripts/e2e-curtain.py
 
 # 5. Test install.sh offline against the local build
 ./scripts/test-install.sh
