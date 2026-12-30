@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Zero Sensitive Information Policy check via preflight-git
+if [ -x "$HOME/.agents/bin/preflight-git" ]; then
+  "$HOME/.agents/bin/preflight-git" --repo .
+else
+  echo "pre-commit: $HOME/.agents/bin/preflight-git not found; skipping sensitive-info check." >&2
+fi
+
+# Syntax check for staged .c / .m files
+staged_cm="$(git diff --cached --name-only --diff-filter=ACM | grep -E '\.(c|m)$' || true)"
+if [ -n "$staged_cm" ]; then
+  if command -v clang >/dev/null 2>&1; then
+    while IFS= read -r file; do
+      [ -z "$file" ] && continue
+      [ -f "$file" ] || continue
+      if [[ "$file" == *.m ]]; then
+        echo "pre-commit: clang -fsyntax-only -fobjc-arc $file"
+        clang -fsyntax-only -fobjc-arc "$file"
+      else
+        echo "pre-commit: clang -fsyntax-only $file"
+        clang -fsyntax-only "$file"
+      fi
+    done <<< "$staged_cm"
+  else
+    echo "pre-commit: 'clang' not found; skipping C/Obj-C syntax check." >&2
+  fi
+fi
