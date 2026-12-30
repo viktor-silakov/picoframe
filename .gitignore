@@ -2,6 +2,8 @@ dist/
 bin/
 .blood/
 *.tar.gz
+*.tar.xz
+node_modules/
 *.dmg
 .DS_Store
 *.log

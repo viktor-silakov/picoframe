@@ -585,8 +585,11 @@ def _minify_dir(web_dir: str, use_esbuild: bool = True, export_i18n_dir: str | N
     app_js = os.path.join(web_dir, "app.js")
     if esbuild and os.path.isfile(app_js):
         bundle_bytes = _esbuild_bundle_app(esbuild, app_js)
+        terser_bytes = _terser_minify(bundle_bytes) if bundle_bytes is not None else None
+        if terser_bytes is None and os.environ.get("PICOFRAME_REQUIRE_MINIFIERS") == "1":
+            print("Error: esbuild or terser failed on app.js; refusing the larger fallback", file=sys.stderr)
+            return 1
         if bundle_bytes is not None:
-            terser_bytes = _terser_minify(bundle_bytes)
             with open(app_js, "wb") as f:
                 f.write(terser_bytes if terser_bytes is not None else bundle_bytes)
             if node:

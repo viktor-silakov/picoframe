@@ -9,11 +9,22 @@ if [[ ! -x "$BLOOD_BIN" ]]; then
     exit 1
 fi
 
+# The built-in fallback minifier makes the archive about 33 KiB bigger, so a release build must not use it silently.
+WEB_TOOLS="$PWD/scripts/web-tools/node_modules/.bin"
+export ESBUILD_PATH="${ESBUILD_PATH:-$WEB_TOOLS/esbuild}"
+export TERSER_PATH="${TERSER_PATH:-$WEB_TOOLS/terser}"
+export PICOFRAME_REQUIRE_MINIFIERS=1
+if [[ ! -x "$ESBUILD_PATH" || ! -x "$TERSER_PATH" ]]; then
+    echo "Error: esbuild and terser are required. Install the pinned versions once:" >&2
+    echo "  npm ci --prefix scripts/web-tools" >&2
+    exit 1
+fi
+
 APP_DIR="dist/PicoFrame.app"
 BIN_PATH="$APP_DIR/Contents/MacOS/picoframe"
 RESOURCES_DIR="$APP_DIR/Contents/Resources"
 WEB_STAGE="$RESOURCES_DIR/Web"
-ARCHIVE_PATH="dist/PicoFrame-macos-arm64.tar.gz"
+ARCHIVE_PATH="dist/PicoFrame-macos-arm64.tar.xz"
 
 rm -rf "$APP_DIR" "$ARCHIVE_PATH"
 mkdir -p "$APP_DIR/Contents/MacOS" "$WEB_STAGE"
@@ -22,7 +33,7 @@ echo "Building picoframe_host.main (release, opt=z, lto=full)..."
 "$BLOOD_BIN" build picoframe_host.main --release --opt z --lto full -o "$BIN_PATH"
 
 echo "Stripping binary..."
-strip -x "$BIN_PATH"
+strip "$BIN_PATH"
 
 cat > "$APP_DIR/Contents/Info.plist" <<'EOF'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -84,8 +95,13 @@ touch "$APP_DIR"
 
 # Do not store the builder's user name or local file metadata in the public archive.
 tar -C dist --uid 0 --gid 0 --uname root --gname wheel \
-    --no-mac-metadata --no-xattrs --options gzip:compression-level=9 \
-    -czf "$ARCHIVE_PATH" PicoFrame.app
+    --no-mac-metadata --no-xattrs -cf - PicoFrame.app |
+    python3 -c '
+import lzma, sys
+# lc=2, lp=2 suits 4-byte arm64 instructions. CRC32 is readable by every liblzma.
+filters = [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "lc": 2, "lp": 2, "pb": 2}]
+sys.stdout.buffer.write(lzma.compress(sys.stdin.buffer.read(), check=lzma.CHECK_CRC32, filters=filters))
+' > "$ARCHIVE_PATH"
 
 bin_bytes=$(stat -f%z "$BIN_PATH")
 app_bytes=$(find "$APP_DIR" -type f -exec stat -f%z {} + | awk '{s+=$1} END {print s+0}')
@@ -100,4 +116,4 @@ echo ""
 echo "Packaging complete: $APP_DIR"
 echo "  Stripped binary : $(format_size "$bin_bytes")  [$BIN_PATH]"
 echo "  Total .app      : $(format_size "$app_bytes"), du=$app_du  [$APP_DIR]"
-echo "  Archive .tar.gz : $(format_size "$archive_bytes")  [$ARCHIVE_PATH]"
+echo "  Archive .tar.xz : $(format_size "$archive_bytes")  [$ARCHIVE_PATH]"

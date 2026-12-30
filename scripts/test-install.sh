@@ -3,7 +3,7 @@
 # shellcheck disable=SC2016,SC2034  # checks are strings for eval
 set -euo pipefail
 cd "$(dirname "$0")/.."
-ASSET="PicoFrame-macos-arm64.tar.gz"
+ASSET="PicoFrame-macos-arm64.tar.xz"
 [[ -f "dist/$ASSET" ]] || { echo "ERROR: run ./build-app.sh first" >&2; exit 2; }
 T="$(mktemp -d)"
 trap 'rm -rf "$T"' EXIT
@@ -32,6 +32,12 @@ rm "$T/rel/$ASSET"
 if run; then bad=0; else bad=1; fi
 check "failed download keeps the old app" '[[ $bad == 1 && -e "$APP/keep" ]]'
 check "no temporary files left" '[[ -z "$(ls -A "$T/my apps" | grep -v "^PicoFrame.app$")" ]]'
+
+# Releases up to v0.1.6 have only a .tar.gz archive.
+OLD_ASSET="PicoFrame-macos-arm64.tar.gz"
+tar -C dist -czf "$T/rel/$OLD_ASSET" PicoFrame.app
+(cd "$T/rel" && shasum -a 256 "$OLD_ASSET" > SHA256SUMS.txt)
+run; check "installs an older .tar.gz release" '[[ ! -e "$APP/keep" ]] && grep -q "^Installed" "$T/out"'
 
 lines=$(($(wc -l < install.sh) - 3))
 head -n "$lines" install.sh | HOME="$T/home2" PICOFRAME_APP_DIR="$T/cut" bash > "$T/out" 2>&1 || true
