@@ -77,7 +77,7 @@ curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/insta
 
 ```sh
 # Install a specific version
-curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | PICOFRAME_VERSION=v0.1.4 bash
+curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | PICOFRAME_VERSION=v0.1.5 bash
 
 # Uninstall
 curl -fsSL https://raw.githubusercontent.com/viktor-silakov/picoframe/main/install.sh | bash -s -- --uninstall
@@ -133,7 +133,7 @@ picoframe wake <mac>      # Send a Wake-on-LAN magic packet
 
 Mac versions only, checked on 30 December 2026 against official downloads and documentation. "—" means we did not find it there.
 
-| | **PicoFrame** 0.1.4 | [TailRemote](https://github.com/LewisOrton/tailremote) 2.5.1 | Moonlight 6.2.0 + Sunshine 2026.914 | RustDesk 1.5.5 | Parsec | TeamViewer 15 | Apple Screen Sharing |
+| | **PicoFrame** 0.1.5 | [TailRemote](https://github.com/LewisOrton/tailremote) 2.5.1 | Moonlight 6.2.0 + Sunshine 2026.914 | RustDesk 1.5.5 | Parsec | TeamViewer 15 | Apple Screen Sharing |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Mac download** | 579 KiB (host + viewer) | 519 KiB (host) | [74.7 MiB](https://github.com/moonlight-stream/moonlight-qt/releases) (viewer) + [38.5 MiB](https://github.com/LizardByte/Sunshine/releases) (host) | [30.0 MiB](https://github.com/rustdesk/rustdesk/releases) | [3.3 MiB](https://parsec.app/downloads) | [133 MiB](https://www.teamviewer.com/en-us/download/macos/) | Part of macOS |
 | **How you view a Mac** | Browser or built-in native window | Browser, or separate native apps | Moonlight app | App; [web client](https://rustdesk.com/web/) in preview | App; the web app [cannot join Macs](https://support.parsec.app/hc/en-us/articles/32381650129300-Use-the-Web-App-browser) | App or web client | Built-in app |

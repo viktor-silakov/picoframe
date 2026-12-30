@@ -715,121 +715,196 @@ typedef CFArrayRef (*TrTISCreateListFn)(CFDictionaryRef, Boolean);
 typedef void *(*TrTISGetPropFn)(TrTISInputSourceRef, CFStringRef);
 typedef OSStatus (*TrTISSelectFn)(TrTISInputSourceRef);
 
-static void tr_mac_switch_input_source_capslock(void) {
-    static void *s_carbon = NULL;
-    static TrTISCopyCurrentFn s_copy_current = NULL;
-    static TrTISCreateListFn s_create_list = NULL;
-    static TrTISGetPropFn s_get_prop = NULL;
-    static TrTISSelectFn s_select = NULL;
-    static CFStringRef s_kCategory = NULL;
-    static CFStringRef s_kCatKeyboard = NULL;
-    static CFStringRef s_kSelectCapable = NULL;
-    static CFStringRef s_kAsciiCapable = NULL;
-    static CFStringRef s_kSourceID = NULL;
-    static CFStringRef s_kSourceType = NULL;
-    static CFStringRef s_kTypeLayout = NULL;
+typedef struct {
+    TrTISCopyCurrentFn copy_current;
+    TrTISCreateListFn create_list;
+    TrTISGetPropFn get_prop;
+    TrTISSelectFn select;
+    CFStringRef kCategory;
+    CFStringRef kCatKeyboard;
+    CFStringRef kSelectCapable;
+    CFStringRef kIsEnabled;
+    CFStringRef kAsciiCapable;
+    CFStringRef kSourceID;
+    CFStringRef kSourceType;
+    CFStringRef kTypeLayout;
+    BOOL ready;
+} TrTISAPI;
+
+static const TrTISAPI *tr_mac_tis_api(void) {
+    static TrTISAPI s_api;
     static dispatch_once_t s_once;
     dispatch_once(&s_once, ^{
-        s_carbon = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY);
-        if (!s_carbon) return;
-        s_copy_current = (TrTISCopyCurrentFn)dlsym(s_carbon, "TISCopyCurrentKeyboardInputSource");
-        s_create_list = (TrTISCreateListFn)dlsym(s_carbon, "TISCreateInputSourceList");
-        s_get_prop = (TrTISGetPropFn)dlsym(s_carbon, "TISGetInputSourceProperty");
-        s_select = (TrTISSelectFn)dlsym(s_carbon, "TISSelectInputSource");
+        void *carbon = dlopen("/System/Library/Frameworks/Carbon.framework/Carbon", RTLD_LAZY);
+        if (!carbon) return;
+        s_api.copy_current = (TrTISCopyCurrentFn)dlsym(carbon, "TISCopyCurrentKeyboardInputSource");
+        s_api.create_list = (TrTISCreateListFn)dlsym(carbon, "TISCreateInputSourceList");
+        s_api.get_prop = (TrTISGetPropFn)dlsym(carbon, "TISGetInputSourceProperty");
+        s_api.select = (TrTISSelectFn)dlsym(carbon, "TISSelectInputSource");
         CFStringRef *p;
-        if ((p = (CFStringRef *)dlsym(s_carbon, "kTISPropertyInputSourceCategory"))) s_kCategory = *p;
-        if ((p = (CFStringRef *)dlsym(s_carbon, "kTISCategoryKeyboardInputSource"))) s_kCatKeyboard = *p;
-        if ((p = (CFStringRef *)dlsym(s_carbon, "kTISPropertyInputSourceIsSelectCapable"))) s_kSelectCapable = *p;
-        if ((p = (CFStringRef *)dlsym(s_carbon, "kTISPropertyInputSourceIsASCIICapable"))) s_kAsciiCapable = *p;
-        if ((p = (CFStringRef *)dlsym(s_carbon, "kTISPropertyInputSourceID"))) s_kSourceID = *p;
-        if ((p = (CFStringRef *)dlsym(s_carbon, "kTISPropertyInputSourceType"))) s_kSourceType = *p;
-        if ((p = (CFStringRef *)dlsym(s_carbon, "kTISTypeKeyboardLayout"))) s_kTypeLayout = *p;
+        if ((p = (CFStringRef *)dlsym(carbon, "kTISPropertyInputSourceCategory"))) s_api.kCategory = *p;
+        if ((p = (CFStringRef *)dlsym(carbon, "kTISCategoryKeyboardInputSource"))) s_api.kCatKeyboard = *p;
+        if ((p = (CFStringRef *)dlsym(carbon, "kTISPropertyInputSourceIsSelectCapable"))) s_api.kSelectCapable = *p;
+        if ((p = (CFStringRef *)dlsym(carbon, "kTISPropertyInputSourceIsEnabled"))) s_api.kIsEnabled = *p;
+        if ((p = (CFStringRef *)dlsym(carbon, "kTISPropertyInputSourceIsASCIICapable"))) s_api.kAsciiCapable = *p;
+        if ((p = (CFStringRef *)dlsym(carbon, "kTISPropertyInputSourceID"))) s_api.kSourceID = *p;
+        if ((p = (CFStringRef *)dlsym(carbon, "kTISPropertyInputSourceType"))) s_api.kSourceType = *p;
+        if ((p = (CFStringRef *)dlsym(carbon, "kTISTypeKeyboardLayout"))) s_api.kTypeLayout = *p;
+        s_api.ready = (s_api.copy_current && s_api.create_list && s_api.get_prop && s_api.select
+            && s_api.kCategory && s_api.kCatKeyboard && s_api.kSelectCapable
+            && s_api.kIsEnabled && s_api.kAsciiCapable && s_api.kSourceID
+            && s_api.kSourceType && s_api.kTypeLayout);
     });
-    if (!s_copy_current || !s_create_list || !s_get_prop || !s_select
-        || !s_kCategory || !s_kCatKeyboard || !s_kSelectCapable
-        || !s_kAsciiCapable || !s_kSourceID || !s_kSourceType || !s_kTypeLayout) {
-        return;
-    }
+    return s_api.ready ? &s_api : NULL;
+}
+
+static NSString *tr_mac_current_input_source_info(BOOL *outIsAscii) {
+    const TrTISAPI *api = tr_mac_tis_api();
+    if (!api) return nil;
+    TrTISInputSourceRef cur = api->copy_current();
+    if (!cur) return nil;
+    CFStringRef curIDRef = (CFStringRef)api->get_prop(cur, api->kSourceID);
+    CFBooleanRef curAsciiRef = (CFBooleanRef)api->get_prop(cur, api->kAsciiCapable);
+    NSString *curID = curIDRef ? [(__bridge NSString *)curIDRef copy] : @"";
+    if (outIsAscii) *outIsAscii = (curAsciiRef == kCFBooleanTrue);
+    CFRelease(cur);
+    return curID;
+}
+
+// mode: 0 = toggle ASCII <-> non-ASCII, 1 = ensure ASCII, 2 = ensure non-ASCII
+void tr_mac_switch_input_source(int32_t mode) {
+    if (mode < 0 || mode > 2) return;
+    const TrTISAPI *api = tr_mac_tis_api();
+    if (!api) return;
 
     static NSString *s_last_ascii_id = nil;
     static NSString *s_last_non_ascii_id = nil;
 
     @autoreleasepool {
-        TrTISInputSourceRef cur = s_copy_current();
-        if (!cur) return;
-        CFStringRef curIDRef = (CFStringRef)s_get_prop(cur, s_kSourceID);
-        CFBooleanRef curAsciiRef = (CFBooleanRef)s_get_prop(cur, s_kAsciiCapable);
-        NSString *curID = curIDRef ? [(__bridge NSString *)curIDRef copy] : @"";
-        BOOL curIsAscii = (curAsciiRef == kCFBooleanTrue);
+        BOOL curIsAscii = NO;
+        NSString *curID = tr_mac_current_input_source_info(&curIsAscii);
+        if (!curID) return;
+
+        if (curIsAscii) {
+            s_last_ascii_id = curID;
+            if (mode == 1) return;
+        } else {
+            s_last_non_ascii_id = curID;
+            if (mode == 2) return;
+        }
+
+        BOOL wantAscii = (mode == 1) ? YES : (mode == 2) ? NO : !curIsAscii;
 
         NSDictionary *filter = @{
-            (__bridge NSString *)s_kCategory: (__bridge NSString *)s_kCatKeyboard,
-            (__bridge NSString *)s_kSelectCapable: @YES,
+            (__bridge NSString *)api->kCategory: (__bridge NSString *)api->kCatKeyboard,
+            (__bridge NSString *)api->kSelectCapable: @YES,
+            (__bridge NSString *)api->kIsEnabled: @YES,
         };
-        CFArrayRef list = s_create_list((__bridge CFDictionaryRef)filter, false);
-        if (!list) {
-            CFRelease(cur);
-            return;
-        }
+        CFArrayRef list = api->create_list((__bridge CFDictionaryRef)filter, false);
+        if (!list) return;
 
         TrTISInputSourceRef target = NULL;
         TrTISInputSourceRef firstAscii = NULL;
         TrTISInputSourceRef firstNonAscii = NULL;
         TrTISInputSourceRef russianNonAscii = NULL;
         TrTISInputSourceRef nextInList = NULL;
+        NSString *targetID = nil;
+        NSString *firstAsciiID = nil;
+        NSString *firstNonAsciiID = nil;
+        NSString *russianNonAsciiID = nil;
+        NSString *nextInListID = nil;
         BOOL seenCur = NO;
 
         CFIndex n = CFArrayGetCount(list);
         for (CFIndex i = 0; i < n; i++) {
             TrTISInputSourceRef src = CFArrayGetValueAtIndex(list, i);
-            CFStringRef typ = (CFStringRef)s_get_prop(src, s_kSourceType);
-            if (!typ || !CFEqual(typ, s_kTypeLayout)) continue;
-            CFStringRef sidRef = (CFStringRef)s_get_prop(src, s_kSourceID);
+            CFStringRef typ = (CFStringRef)api->get_prop(src, api->kSourceType);
+            if (!typ || !CFEqual(typ, api->kTypeLayout)) continue;
+            CFStringRef sidRef = (CFStringRef)api->get_prop(src, api->kSourceID);
             if (!sidRef) continue;
             NSString *sid = (__bridge NSString *)sidRef;
-            BOOL isAscii = ((CFBooleanRef)s_get_prop(src, s_kAsciiCapable) == kCFBooleanTrue);
+            BOOL isAscii = ((CFBooleanRef)api->get_prop(src, api->kAsciiCapable) == kCFBooleanTrue);
 
-            if (seenCur && !nextInList) nextInList = src;
+            if (seenCur && !nextInList) {
+                nextInList = src;
+                nextInListID = sid;
+            }
             if ([sid isEqualToString:curID]) {
                 seenCur = YES;
                 continue;
             }
             if (isAscii) {
-                if (!firstAscii) firstAscii = src;
-                if (s_last_ascii_id && [sid isEqualToString:s_last_ascii_id]) {
-                    if (!curIsAscii) target = src;
+                if (!firstAscii) {
+                    firstAscii = src;
+                    firstAsciiID = sid;
+                }
+                if (wantAscii && s_last_ascii_id && [sid isEqualToString:s_last_ascii_id]) {
+                    target = src;
+                    targetID = sid;
                 }
             } else {
-                if (!firstNonAscii) firstNonAscii = src;
+                if (!firstNonAscii) {
+                    firstNonAscii = src;
+                    firstNonAsciiID = sid;
+                }
                 if (!russianNonAscii && [sid rangeOfString:@"Russian" options:NSCaseInsensitiveSearch].location != NSNotFound) {
                     russianNonAscii = src;
+                    russianNonAsciiID = sid;
                 }
-                if (s_last_non_ascii_id && [sid isEqualToString:s_last_non_ascii_id]) {
-                    if (curIsAscii) target = src;
+                if (!wantAscii && s_last_non_ascii_id && [sid isEqualToString:s_last_non_ascii_id]) {
+                    target = src;
+                    targetID = sid;
                 }
             }
         }
 
-        if (curIsAscii) {
-            s_last_ascii_id = curID;
-            if (!target) target = russianNonAscii ? russianNonAscii : (firstNonAscii ? firstNonAscii : nextInList);
-        } else {
-            s_last_non_ascii_id = curID;
-            if (!target) target = firstAscii ? firstAscii : nextInList;
+        if (!target) {
+            if (wantAscii) {
+                if (firstAscii) {
+                    target = firstAscii;
+                    targetID = firstAsciiID;
+                } else if (mode == 0 && nextInList) {
+                    target = nextInList;
+                    targetID = nextInListID;
+                }
+            } else {
+                if (russianNonAscii) {
+                    target = russianNonAscii;
+                    targetID = russianNonAsciiID;
+                } else if (firstNonAscii) {
+                    target = firstNonAscii;
+                    targetID = firstNonAsciiID;
+                } else if (mode == 0 && nextInList) {
+                    target = nextInList;
+                    targetID = nextInListID;
+                }
+            }
         }
 
-        if (target) {
-            s_select(target);
+        if (target && targetID) {
+            OSStatus st = api->select(target);
+            NSString *afterID = tr_mac_current_input_source_info(NULL);
+            if (st != noErr || !afterID || ![afterID isEqualToString:targetID]) {
+                CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.015, false);
+                (void)api->select(target);
+                afterID = tr_mac_current_input_source_info(NULL);
+            }
+            if (afterID && [afterID isEqualToString:targetID]) {
+                if (wantAscii) {
+                    s_last_ascii_id = targetID;
+                } else {
+                    s_last_non_ascii_id = targetID;
+                }
+            }
         }
         CFRelease(list);
-        CFRelease(cur);
     }
 }
 
 void tr_mac_key_event(uint16_t keycode, int32_t down, uint64_t flags) {
     if (keycode == 0x39 && tr_mac_tis_roman_switch_enabled()) {
         if (down != 0) {
-            tr_mac_switch_input_source_capslock();
+            tr_mac_switch_input_source(0);
         }
         return;
     }
@@ -2834,6 +2909,7 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
 
 @protocol TrPasteboardCaptureDelegate <NSObject>
 - (void)capturePasteboardForCommandV;
+- (void)handleCapsLockFlagsChanged:(NSEvent *)event;
 @end
 
 @interface TrViewerWebView : WKWebView {
@@ -2894,8 +2970,7 @@ int32_t tr_mac_cursor_shape(uint8_t *buf, size_t cap) {
 
 - (void)flagsChanged:(NSEvent *)event {
     if (event.keyCode == 0x39 && tr_mac_tis_roman_switch_enabled()) {
-        [self evaluateJavaScript:@"window.__picoframeCapsLockTap && window.__picoframeCapsLockTap();"
-               completionHandler:nil];
+        [self.pasteDelegate handleCapsLockFlagsChanged:event];
         return;
     }
     [super flagsChanged:event];
@@ -3291,6 +3366,11 @@ static NSString *tr_viewer_json_string_literal(NSString *s) {
 @property(nonatomic, assign) NSInteger lastSliderSent;
 @property(nonatomic, strong) id<NSObject> activityToken;
 @property(nonatomic, strong) id<NSObject> inputSourceObserver;
+@property(nonatomic, copy) NSString *lastInputSourceId;
+@property(nonatomic, assign) BOOL lastCapsLockFlagOn;
+@property(nonatomic, assign) BOOL capsLockSwitchHandledForPress;
+@property(nonatomic, assign) uint64_t capsLockFallbackToken;
+@property(nonatomic, assign) uint64_t lastCapsLockKeyDownNs;
 @property(nonatomic, assign) NSInteger lastPasteboardChangeCount;
 @property(nonatomic, assign) BOOL clipboardReadInFlight;
 @property(nonatomic, strong) dispatch_queue_t clipboardQueue;
@@ -3797,6 +3877,9 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     (void)notification;
     if (self.cleanedUp) return;
+    self.lastInputSourceId = tr_mac_current_input_source_info(NULL);
+    self.lastCapsLockFlagOn = (([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) != 0);
+    self.capsLockSwitchHandledForPress = NO;
     if (self.clipboardTimer != nil) {
         [self pollLocalPasteboard];
     }
@@ -3808,6 +3891,51 @@ didFailProvisionalNavigation:(WKNavigation *)navigation
         [wv evaluateJavaScript:@"window.__picoframeNativeActions && window.__picoframeNativeActions.onWindowBecomeKey && window.__picoframeNativeActions.onWindowBecomeKey(); window.__picoframeNativeUI?.onWindowFocusChange?.(true);"
              completionHandler:nil];
     }
+}
+
+- (void)handleCapsLockFlagsChanged:(NSEvent *)event {
+    if (self.cleanedUp) return;
+    BOOL capsFlagOn = (event.modifierFlags & NSEventModifierFlagCapsLock) != 0;
+    BOOL flagToggled = (capsFlagOn != self.lastCapsLockFlagOn);
+    self.lastCapsLockFlagOn = capsFlagOn;
+
+    // Long press toggles hardware Caps Lock flag instead of switching input source.
+    if (flagToggled) {
+        self.capsLockFallbackToken += 1;
+        return;
+    }
+
+    uint64_t nowNs = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    // Ignore duplicate release edge within 250ms of the press edge.
+    if (self.lastCapsLockKeyDownNs != 0 && (nowNs - self.lastCapsLockKeyDownNs) < 250000000ULL) {
+        return;
+    }
+    self.lastCapsLockKeyDownNs = nowNs;
+    self.capsLockSwitchHandledForPress = NO;
+    uint64_t token = ++self.capsLockFallbackToken;
+
+    __weak TrViewerDelegate *weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(60 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(), ^{
+        TrViewerDelegate *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.cleanedUp) return;
+        if (strongSelf.capsLockFallbackToken != token) return;
+        if (strongSelf.capsLockSwitchHandledForPress) return;
+        NSWindow *w = strongSelf.window;
+        WKWebView *wv = strongSelf.webView;
+        if (!w || !w.isKeyWindow || !wv) return;
+        BOOL isAscii = NO;
+        NSString *curID = tr_mac_current_input_source_info(&isAscii);
+        if (curID && (!strongSelf.lastInputSourceId || ![curID isEqualToString:strongSelf.lastInputSourceId])) {
+            strongSelf.lastInputSourceId = curID;
+            strongSelf.capsLockSwitchHandledForPress = YES;
+            NSString *js = [NSString stringWithFormat:@"window.__picoframeSetInputSource && window.__picoframeSetInputSource(%d);", isAscii ? 1 : 2];
+            [wv evaluateJavaScript:js completionHandler:nil];
+            return;
+        }
+        [wv evaluateJavaScript:@"window.__picoframeCapsLockTap && window.__picoframeCapsLockTap();"
+             completionHandler:nil];
+    });
 }
 
 - (void)windowDidChangeOcclusionState:(NSNotification *)notification {
@@ -4780,6 +4908,8 @@ int32_t tr_mac_open_viewer_ex(
                                                                      selector:@selector(pollLocalPasteboardIfKey)
                                                                      userInfo:nil
                                                                       repeats:YES];
+            delegate.lastInputSourceId = tr_mac_current_input_source_info(NULL);
+            delegate.lastCapsLockFlagOn = (([NSEvent modifierFlags] & NSEventModifierFlagCapsLock) != 0);
             delegate.inputSourceObserver = [[NSNotificationCenter defaultCenter]
                 addObserverForName:NSTextInputContextKeyboardSelectionDidChangeNotification
                             object:nil
@@ -4787,13 +4917,21 @@ int32_t tr_mac_open_viewer_ex(
                         usingBlock:^(NSNotification *note) {
                             (void)note;
                             TrViewerDelegate *strongDelegate = weakDelegate;
-                            if (!strongDelegate) return;
+                            if (!strongDelegate || strongDelegate.cleanedUp) return;
                             NSWindow *w = strongDelegate.window;
                             WKWebView *wv = strongDelegate.webView;
-                            if (w && w.isKeyWindow && wv && tr_mac_tis_roman_switch_enabled()) {
-                                [wv evaluateJavaScript:@"window.__picoframeCapsLockTap && window.__picoframeCapsLockTap();"
-                                     completionHandler:nil];
+                            if (!w || !w.isKeyWindow || !wv) return;
+                            BOOL isAscii = NO;
+                            NSString *curID = tr_mac_current_input_source_info(&isAscii);
+                            if (!curID || curID.length == 0) return;
+                            if (strongDelegate.lastInputSourceId && [curID isEqualToString:strongDelegate.lastInputSourceId]) {
+                                return;
                             }
+                            strongDelegate.lastInputSourceId = curID;
+                            strongDelegate.capsLockSwitchHandledForPress = YES;
+                            strongDelegate.capsLockFallbackToken += 1;
+                            NSString *js = [NSString stringWithFormat:@"window.__picoframeSetInputSource && window.__picoframeSetInputSource(%d);", isAscii ? 1 : 2];
+                            [wv evaluateJavaScript:js completionHandler:nil];
                         }];
         }
         webView.navigationDelegate = delegate;
