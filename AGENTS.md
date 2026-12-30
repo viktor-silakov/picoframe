@@ -13,6 +13,8 @@ Strictly forbidden:
 ### Pre-Commit Check
 Before every `git commit` or `git push`, inspect `git diff --cached` and verify no real IPs, `/Users/` paths, usernames, emails, hostnames, or tokens are present.
 
+Turn on the hook with `git config core.hooksPath .githooks`. It stops a commit that adds a home folder path, a real IP address, an email, a tailnet name or a token. It cannot see names, hostnames, images or commit messages, so still look at the diff yourself. After changing the check, run `python3 scripts/test-private-data.py`.
+
 ## Verification & Local-Only Testing (No CI)
 
 - **Do NOT add GitHub Actions / cloud CI workflows** (`.github/workflows/*`). All builds, tests, privacy audits, and benchmarks are run **locally**.
