@@ -1,7 +1,7 @@
 // Standalone macOS PicoFrame host CLI & live HTTP/WebRTC server.
 namespace picoframe_host
 
-priv const HOST_VERSION: str = "0.1.4"
+priv const HOST_VERSION: str = "0.1.5"
 priv const DEFAULT_BIND_IP: str = "127.0.0.1"
 priv const DEFAULT_HTTP_PORT: u16 = 17581u16
 priv const DEFAULT_TAILSCALE_PORT: u16 = 7443u16
@@ -1254,6 +1254,17 @@ pub fn dispatch_binary_input_at(frame: [u8], disp_x: f64, disp_y: f64, disp_w: f
             py = disp_y + disp_h * 0.5
         }
         tr_macos.magnify(px, py, amount)
+        return true
+    }
+    if tag == 0x09u8 {
+        if frame.len() != 2u64 {
+            return false
+        }
+        let mode: u8 = frame[1]
+        if mode > 2u8 {
+            return false
+        }
+        tr_macos.switch_input_source(mode.to_i32())
         return true
     }
     false

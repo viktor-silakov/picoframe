@@ -53,6 +53,7 @@ pub extern service MacSys {
     fn mouse_wheel(dx: i32, dy: i32) = "tr_mac_mouse_wheel";
     fn mouse_wheel_flags(dx: i32, dy: i32, flags: u64) = "tr_mac_mouse_wheel_flags";
     fn key_event(keycode: u16, down: i32, flags: u64) = "tr_mac_key_event";
+    fn switch_input_source(mode: i32) = "tr_mac_switch_input_source";
     fn text_input(@ptr utf8: [u8], len: std.ffi.CSize) = "tr_mac_text_input";
     fn magnify(x: f64, y: f64, delta: f64) = "tr_mac_magnify";
 
@@ -366,6 +367,10 @@ pub fn mouse_wheel_flags(dx: i32, dy: i32, flags: u64) needs { MacSys } {
 
 pub fn key_event(keycode: u16, down: bool, flags: u64) needs { MacSys } {
     MacSys.key_event(keycode, if down { 1 } else { 0 }, flags)
+}
+
+pub fn switch_input_source(mode: i32) needs { MacSys } {
+    MacSys.switch_input_source(mode)
 }
 
 pub fn text_input(text: str) needs { MacSys } {

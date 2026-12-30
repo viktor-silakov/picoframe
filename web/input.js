@@ -592,7 +592,7 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
     }
     event.preventDefault();
     if (code === 'CapsLock') {
-      triggerCapsLockTap();
+      if (down && !event.repeat) triggerCapsLockTap();
       return;
     }
     let wireCode;
@@ -646,15 +646,29 @@ export function installInput({ stage, zoom, touchViewer, touchCursor, softKeyboa
   function triggerCapsLockTap() {
     if (viewOnly()) return;
     const now = performance.now();
-    if (now - lastCapsLockTapAt < 180) return;
+    if (now - lastCapsLockTapAt < 220) return;
     lastCapsLockTapAt = now;
     keyTap('CapsLock', false);
+  }
+  function setRemoteInputSource(mode) {
+    if (viewOnly()) return;
+    const m = Number(mode) | 0;
+    if (m < 0 || m > 2) return;
+    lastCapsLockTapAt = performance.now();
+    flushPendingTapRef?.();
+    queuedMove = null;
+    enqueue(() => transmit({ type: 'input-source', mode: m }));
   }
   if (typeof window !== 'undefined') {
     window.__picoframeCapsLockTap = () => {
       if (connectionEl && !connectionEl.hidden) return;
       if (panelEl?.open) return;
       triggerCapsLockTap();
+    };
+    window.__picoframeSetInputSource = (mode) => {
+      if (connectionEl && !connectionEl.hidden) return;
+      if (panelEl?.open) return;
+      setRemoteInputSource(mode);
     };
   }
   stage.addEventListener('keydown', hardwareKey);

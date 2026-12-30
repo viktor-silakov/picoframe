@@ -2,6 +2,14 @@
 
 All notable changes to PicoFrame will be documented in this file.
 
+## [0.1.5] - 2026-12-30
+
+### Fixed
+- Caps Lock keyboard layout switching between macOS Macs no longer double-fires on key release or drifts out of sync.
+- The native macOS viewer now tracks the local input source ID and sends the explicit target layout class (ASCII vs non-ASCII) when the input source changes, with a single-flight fallback for Caps Lock taps.
+- The macOS host now accepts explicit input-source switch commands (binary input tag `0x09`), checks only enabled layouts, and verifies/retries `TISSelectInputSource` once if macOS did not immediately update the active layout.
+- Browser viewers now trigger Caps Lock layout switching on `keydown` only (ignoring `keyup` and key repeat).
+
 ## [0.1.4] - 2026-12-30
 
 ### Fixed

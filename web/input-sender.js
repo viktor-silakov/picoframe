@@ -6,6 +6,7 @@ const BIN_KEY_DOWN = 0x05;
 const BIN_KEY_UP = 0x06;
 const BIN_TEXT = 0x07;
 const BIN_MAGNIFY = 0x08;
+const BIN_INPUT_SOURCE = 0x09;
 
 const BIN_CURSOR_EMBEDDED = 0x10;
 const BIN_CURSOR_SHAPE = 0x11;
@@ -591,6 +592,21 @@ export function inputSender(channel, mouseChannel) {
       flushMoveReliable();
       flushWheel(true);
       return sendKey(event);
+    } else if (event.type === 'input-source') {
+      const mode = Number(event.mode) | 0;
+      if (mode < 0 || mode > 2) return false;
+      flushMoveReliable();
+      flushWheel(true);
+      const buf = new Uint8Array(2);
+      buf[0] = BIN_INPUT_SOURCE;
+      buf[1] = mode;
+      try {
+        channel.send(buf);
+      } catch {
+        cancelPending();
+        return false;
+      }
+      return true;
     } else if (event.type === 'magnify') {
       flushMoveReliable();
       flushWheel(true);
