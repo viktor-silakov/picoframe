@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Zero Sensitive Information Policy check via preflight-git
+# Zero Sensitive Information Policy: stops the commit on private data
+python3 scripts/check-private-data.py
+
+# Optional personal check. It only prints warnings.
 if [ -x "$HOME/.agents/bin/preflight-git" ]; then
   "$HOME/.agents/bin/preflight-git" --repo .
-else
-  echo "pre-commit: $HOME/.agents/bin/preflight-git not found; skipping sensitive-info check." >&2
 fi
 
 # Syntax check for staged .c / .m files
