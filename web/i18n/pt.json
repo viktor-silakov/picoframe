@@ -43,6 +43,7 @@
   "conn.displayGone": "Esta tela não está mais conectada.",
   "conn.needScreenPerm": "Ative a Gravação de Tela no host para ver a área de trabalho.",
   "conn.noDisplay": "Nenhuma tela conectada neste dispositivo.",
+  "conn.displaysStalled": "O macOS neste dispositivo não responde às consultas de tela. Se continuar, reinicie o dispositivo.",
   "conn.noWebRTC": "Este navegador não consegue mostrar a área de trabalho remota. Tente outro navegador.",
   "conn.activeOtherTab": "Esta tela está ativa em outra aba.",
   "conn.directionSwitched": "Controle alternado para o outro computador.",

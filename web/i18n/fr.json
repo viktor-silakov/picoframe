@@ -43,6 +43,7 @@
   "conn.displayGone": "Cet écran n’est plus connecté.",
   "conn.needScreenPerm": "Activez l’enregistrement de l’écran sur l’hôte.",
   "conn.noDisplay": "Aucun écran connecté sur cet appareil.",
+  "conn.displaysStalled": "macOS ne répond pas aux requêtes d’affichage sur cet appareil. Si le problème persiste, redémarrez l’appareil.",
   "conn.noWebRTC": "Ce navigateur ne peut pas afficher le bureau distant. Essayez un autre navigateur.",
   "conn.activeOtherTab": "Cet écran est actif dans un autre onglet.",
   "conn.directionSwitched": "Le contrôle a été transféré à l’autre bureau.",

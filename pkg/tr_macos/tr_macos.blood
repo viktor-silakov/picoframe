@@ -5,6 +5,7 @@ namespace tr_macos
 
 pub extern service MacSys {
     fn display_count() -> i32 = "tr_mac_display_count";
+    fn displays_stalled() -> i32 = "tr_mac_displays_stalled";
     fn display_info(
         index: i32,
         @ptr mut id_out: [u32],
@@ -186,6 +187,11 @@ const AUDIO_PACKET_BUF_CAP: u64 = 4096
 const CURSOR_SHAPE_BUF_CAP: u64 = 64
 const VIDEO_FRAME_INIT_CAP: u64 = 262144
 const VIDEO_FRAME_MAX_CAP: u64 = 16777216
+
+/// True while macOS has not answered the last display query. `list_displays` then gives the last known list.
+pub fn displays_stalled() -> bool needs { MacSys } {
+    MacSys.displays_stalled() != 0
+}
 
 pub fn list_displays() -> Vec<MacDisplay> needs { MacSys } fails { MacError } {
     let count = MacSys.display_count()

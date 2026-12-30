@@ -43,6 +43,7 @@
   "conn.displayGone": "Dieser Bildschirm ist nicht mehr verbunden.",
   "conn.needScreenPerm": "Aktiviere die Bildschirmaufnahme auf dem Host.",
   "conn.noDisplay": "Kein Bildschirm an diesem Gerät angeschlossen.",
+  "conn.displaysStalled": "macOS auf diesem Gerät antwortet nicht auf Bildschirmanfragen. Wenn das so bleibt, starte das Gerät neu.",
   "conn.noWebRTC": "Dieser Browser kann den Remote-Desktop nicht anzeigen. Versuchen Sie einen anderen Browser.",
   "conn.activeOtherTab": "Dieser Bildschirm ist in einem anderen Tab aktiv.",
   "conn.directionSwitched": "Steuerung wurde auf den anderen Desktop übertragen.",

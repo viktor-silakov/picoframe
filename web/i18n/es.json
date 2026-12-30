@@ -43,6 +43,7 @@
   "conn.displayGone": "Esta pantalla ya no está conectada.",
   "conn.needScreenPerm": "Activa la grabación de pantalla en el host.",
   "conn.noDisplay": "No hay ninguna pantalla conectada en este dispositivo.",
+  "conn.displaysStalled": "macOS en este dispositivo no responde a las consultas de pantalla. Si no se resuelve, reinicia el dispositivo.",
   "conn.noWebRTC": "Este navegador no puede mostrar el escritorio remoto. Prueba con otro navegador.",
   "conn.activeOtherTab": "Esta pantalla está activa en otra pestaña.",
   "conn.directionSwitched": "El control cambió al otro escritorio.",
