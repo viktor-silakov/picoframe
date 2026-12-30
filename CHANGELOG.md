@@ -2,6 +2,19 @@
 
 All notable changes to PicoFrame will be documented in this file.
 
+## [0.1.6] - 2026-12-30
+
+### Security
+- Enforced client certificate signature verification (`CertificateVerify`) and Extended Master Secret during DTLS 1.2 handshakes, fixed SRTP/SRTCP replay-window edge cases and roll-over handling, and added `Content-Security-Policy` headers on `index.html`.
+- Added brute-force rate limiting (`429 RATE_LIMITED` with `Retry-After`) on `POST /api/auth` and `/T/<token>` after 5 consecutive invalid attempts.
+- Fixed percent-decoding before file upload path validation, restricted Wake-on-LAN broadcast targets to local/LAN addresses, blocked deleting an actively streamed virtual display (`409`), and prevented unauthenticated TCP sockets from attaching to established UDP sessions.
+
+### Fixed
+- **Reliable SCTP DataChannels:** added outbound retransmission with exponential RTO (`250 ms` base), SACK gap-block pruning and fast retransmit, inbound out-of-order buffering with RFC 4960 SACK gap blocks, `FORWARD-TSN` handling, verification tag checks, and 60-second cookie expiry.
+- **WebRTC media, BWE, and ICE:** enabled RFC 4588 RTX NACK retransmissions with fresh TWCC sequence numbers, fixed BWE `sent_bps` coalescing, overuse deceleration reset, episode baseline tracking, and idle ALR jitter protection, lowered the pacer floor to `500 kbps` with `WouldBlock` retry, emitted `a=ice-lite`, locked UDP nomination against stray STUN checks, and isolated TCP frame polling from UDP packet counts.
+- **macOS bridge & host stability:** cached warm display count snapshots (500 ms TTL with non-blocking refresh) and moved Privacy Curtain shutdown reaping off the media loop, fixed concurrent display-query thread safety, added live direct-listener rebind on `/api/direct` changes, and preserved all 9 local UI language packs in the packaged `.app` bundle.
+- **Web viewer & build tooling:** stopped resetting `video.srcObject` on touch visibility restores, cleaned up `AudioContext` and `BroadcastChannel` on teardown/pagehide, added `X-Entry-Type: directory` support for folder uploads, fixed JS/HTML minifier edge cases, removed network `npx` fallback from the minifier, and made `build-app.sh` fail fast on minification errors.
+
 ## [0.1.5] - 2026-12-30
 
 ### Fixed
