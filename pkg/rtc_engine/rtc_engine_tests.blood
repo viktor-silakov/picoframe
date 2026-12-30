@@ -974,6 +974,7 @@ test "e2e interleaved video and audio srtp across u16 seq rollover" {
         let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
         let video_rx: SrtpContext = peer.cli_srtp_rx
         let audio_rx: SrtpContext = SrtpContext.new(video_rx.master_key, video_rx.master_salt)?
+        let rtx_rx: SrtpContext = SrtpContext.new(video_rx.master_key, video_rx.master_salt)?
 
         sess.video_seq = 65520
         sess.audio_seq = 1
@@ -1267,6 +1268,7 @@ test "e2e impaired network 5pct loss 180ms rtt nack recovery and audio continuit
         let cli_rtcp_tx: SrtpContext = peer.cli_srtp_tx
         let video_rx: SrtpContext = peer.cli_srtp_rx
         let audio_rx: SrtpContext = SrtpContext.new(video_rx.master_key, video_rx.master_salt)?
+        let rtx_rx: SrtpContext = SrtpContext.new(video_rx.master_key, video_rx.master_salt)?
 
         // Simulate 180ms RTT via RTCP RR (LSR + DLSR)
         t_send_rtcp_rr_with_rtt(mut sess, mut cli_rtcp_tx, cli_fd, srv_addr, 180, 0, 0, 0)?
@@ -1388,8 +1390,19 @@ test "e2e impaired network 5pct loss 180ms rtt nack recovery and audio continuit
                         assert false
                         return ()
                     }
-                    assert t_rd_be16(rtx_pkt, 2) == nseq
-                    t_decrypt_video_rtp(mut video_rx, rtx_pkt.view_of(), sess.video_ssrc, nseq)?
+                    if sess.rtx_pt > 0 {
+                        let rb: std.bytes.Bytes = std.bytes.Bytes.from_vec(move rtx_pkt)
+                        unprotect_rtp(mut rtx_rx, mut rb)?
+                        let rh: RtpHeader = parse_rtp_header(rb.view_of())?
+                        assert rh.ssrc == sess.rtx_ssrc
+                        assert rh.pt == sess.rtx_pt
+                        assert rb.len() >= rh.header_len + 2
+                        let osn: u16 = ((rb.view_of()[rh.header_len].to_u16() << 8) | rb.view_of()[rh.header_len + 1].to_u16())
+                        assert osn == nseq
+                    } else {
+                        assert t_rd_be16(rtx_pkt, 2) == nseq
+                        t_decrypt_video_rtp(mut video_rx, rtx_pkt.view_of(), sess.video_ssrc, nseq)?
+                    }
                     v_recovered = v_recovered + 1
                     ni = ni + 1
                 }
@@ -2377,5 +2390,231 @@ test "rtcp sr carries synchronized video and audio rtp timestamps and octet coun
         assert asr.rtp_ts >= 48000
         assert asr.packets_sent == 1
         assert asr.octets_sent == 12
+    }
+}
+
+priv fn t_chrome_offer_with_rtx_sdp() -> str {
+    let s = ""
+    s.push("v=0\r\n")
+    s.push("o=- 7711223344 5 IN IP4 127.0.0.1\r\n")
+    s.push("s=-\r\n")
+    s.push("t=0 0\r\n")
+    s.push("a=group:BUNDLE 0 1\r\n")
+    s.push("m=video 9 UDP/TLS/RTP/SAVPF 104 105\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=rtcp:9 IN IP4 0.0.0.0\r\n")
+    s.push("a=ice-ufrag:chromefrag\r\n")
+    s.push("a=ice-pwd:chromepassword1234567890\r\n")
+    s.push("a=fingerprint:sha-256 11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:AA:BB:CC:DD:EE:FF:00\r\n")
+    s.push("a=setup:actpass\r\n")
+    s.push("a=mid:0\r\n")
+    s.push("a=recvonly\r\n")
+    s.push("a=rtcp-mux\r\n")
+    s.push("a=extmap:3 http://www.ietf.org/id/draft-holmer-rmcat-transport-wide-cc-extensions-01\r\n")
+    s.push("a=rtpmap:104 H264/90000\r\n")
+    s.push("a=fmtp:104 level-asymmetry-allowed=1;packetization-mode=1;profile-level-id=640032\r\n")
+    s.push("a=rtpmap:105 rtx/90000\r\n")
+    s.push("a=fmtp:105 apt=104\r\n")
+    s.push("a=rtcp-fb:104 nack\r\n")
+    s.push("a=rtcp-fb:104 nack pli\r\n")
+    s.push("a=rtcp-fb:104 transport-cc\r\n")
+    s.push("m=application 9 UDP/DTLS/SCTP webrtc-datachannel\r\n")
+    s.push("c=IN IP4 0.0.0.0\r\n")
+    s.push("a=mid:1\r\n")
+    s.push("a=sctp-port:5000\r\n")
+    s.push("a=max-message-size:262144\r\n")
+    s
+}
+
+test "R-003 SCTP reliable TX retransmission, SACK pruning, and inbound OOO gap-block ordering" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let _ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_sdp())?
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+        t_setup_sctp(mut sess, mut peer, cli_fd, srv_addr)?
+
+        // 1. Outbound reliable TX: send message, drop first copy, retransmit after RTO, then SACK prunes inflight
+        let msg_vec: Vec<u8> = std.bytes.of_str("msg-retransmit")
+        assert rtc_session_send_datachannel(mut sess, msg_vec.view_of(), false)
+        assert sess.sctp.tx_inflight.len() == 1
+        let .Some(first_dtls) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let first_plain: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, first_dtls)?
+        let first_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move first_plain)
+        let .Some(first_span) = decode_chunk_at(first_b, SCTP_HEADER_LEN) else { assert false; return () }
+        let .Some(first_dh) = decode_data_header(first_span.flags, first_b, first_span.body_offset, first_span.body_len) else {
+            assert false
+            return ()
+        }
+        let sent_tsn: u32 = first_dh.tsn
+
+        // Advance time past 250ms RTO and trigger retransmission
+        let future_ns: u64 = sess.sctp.tx_inflight[0].sent_ns + 300000000
+        let resent: u64 = rtc_session_sctp_retransmit_at(mut sess, future_ns)
+        assert resent == 1
+        assert sess.sctp.tx_inflight.len() == 1
+        assert sess.sctp.tx_inflight[0].retries == 1
+
+        let .Some(re_dtls) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let re_plain: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, re_dtls)?
+        let re_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move re_plain)
+        assert verify_packet_crc32c(re_b)
+        let .Some(re_span) = decode_chunk_at(re_b, SCTP_HEADER_LEN) else { assert false; return () }
+        let .Some(re_dh) = decode_data_header(re_span.flags, re_b, re_span.body_offset, re_span.body_len) else {
+            assert false
+            return ()
+        }
+        assert re_dh.tsn == sent_tsn
+        let re_off: u64 = re_span.body_offset + SCTP_DATA_HEADER_LEN
+        let re_len: u64 = re_span.body_len - SCTP_DATA_HEADER_LEN
+        t_assert_bytes_eq(re_b.view_of()[re_off..re_off + re_len], msg_vec.view_of())
+
+        // Client SACK acknowledges sent_tsn -> tx_inflight clears
+        let sack_chunk: std.bytes.Bytes = encode_sack_chunk(sent_tsn, 131072, std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let .Some(sack_pkt) = encode_packet(5000, 5000, peer.srv_sctp_vtag, sack_chunk) else { assert false; return () }
+        let dtls_sack: Vec<u8> = t_client_encrypt_rec(peer.cli_key, peer.cli_iv, DTLS_CT_APPLICATION_DATA, 1, peer.cli_dtls_seq, sack_pkt.view_of())?
+        peer.cli_dtls_seq = peer.cli_dtls_seq + 1
+        let r_sack: u64 = sess.stats.packets_recv
+        let _ = std.sys.Net.send_to(cli_fd, srv_addr, dtls_sack.view_of())?
+        let _ = t_poll_until_recv(mut sess, r_sack + 1)
+        assert sess.sctp.tx_inflight.len() == 0
+
+        // 2. Inbound out-of-order DATA: TSN 501 arrives before TSN 500 -> buffered, SACK carries gap block, then TSN 500 delivers both in order
+        let msg2_bytes: Vec<u8> = std.bytes.of_str("second")
+        let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+        b2.push_bytes(msg2_bytes.view_of())
+        let dh2: SctpDataHeader = SctpDataHeader {
+            flags: SCTP_DATA_FLAG_B | SCTP_DATA_FLAG_E,
+            tsn: 501,
+            stream_id: 0,
+            stream_seq: 1,
+            ppid: SCTP_PPID_STRING,
+        }
+        let .Some(pkt2) = encode_packet(5000, 5000, peer.srv_sctp_vtag, encode_data_chunk(dh2, b2)) else { assert false; return () }
+        let dtls2: Vec<u8> = t_client_encrypt_rec(peer.cli_key, peer.cli_iv, DTLS_CT_APPLICATION_DATA, 1, peer.cli_dtls_seq, pkt2.view_of())?
+        peer.cli_dtls_seq = peer.cli_dtls_seq + 1
+        let r_ooo: u64 = sess.stats.packets_recv
+        let _ = std.sys.Net.send_to(cli_fd, srv_addr, dtls2.view_of())?
+        let early_msgs: Vec<Vec<u8>> = t_poll_until_recv(mut sess, r_ooo + 1)
+        assert early_msgs.len() == 0
+        assert sess.sctp.peer_cum_tsn == 499
+        assert sess.sctp.rx_ooo.len() == 1
+
+        // Verify host SACK reports cum_tsn=499 with 1 gap block (offset +2..+2 for TSN 501)
+        let .Some(srv_sack_dtls) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let srv_sack_plain: Vec<u8> = t_client_decrypt_rec(peer.srv_key, peer.srv_iv, srv_sack_dtls)?
+        let srv_sack_b: std.bytes.Bytes = std.bytes.Bytes.from_vec(move srv_sack_plain)
+        let .Some(sspan) = decode_chunk_at(srv_sack_b, SCTP_HEADER_LEN) else { assert false; return () }
+        assert sspan.chunk_type == SCTP_CHUNK_SACK
+        let .Some(shdr) = decode_sack_header(srv_sack_b, sspan.body_offset, sspan.body_len) else { assert false; return () }
+        assert shdr.cum_tsn == 499
+        assert shdr.num_gaps == 1
+        let .Some(gb) = decode_sack_gap(srv_sack_b, sspan.body_offset, 0) else { assert false; return () }
+        assert gb.start == 2 && gb.end == 2
+
+        // Now deliver missing TSN 500 -> both "first" and "second" deliver in order
+        let msg1_bytes: Vec<u8> = std.bytes.of_str("first")
+        let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+        b1.push_bytes(msg1_bytes.view_of())
+        let dh1: SctpDataHeader = SctpDataHeader {
+            flags: SCTP_DATA_FLAG_B | SCTP_DATA_FLAG_E,
+            tsn: 500,
+            stream_id: 0,
+            stream_seq: 0,
+            ppid: SCTP_PPID_STRING,
+        }
+        let .Some(pkt1) = encode_packet(5000, 5000, peer.srv_sctp_vtag, encode_data_chunk(dh1, b1)) else { assert false; return () }
+        let dtls1: Vec<u8> = t_client_encrypt_rec(peer.cli_key, peer.cli_iv, DTLS_CT_APPLICATION_DATA, 1, peer.cli_dtls_seq, pkt1.view_of())?
+        peer.cli_dtls_seq = peer.cli_dtls_seq + 1
+        let r_fill: u64 = sess.stats.packets_recv
+        let _ = std.sys.Net.send_to(cli_fd, srv_addr, dtls1.view_of())?
+        let ordered_msgs: Vec<Vec<u8>> = t_poll_until_recv(mut sess, r_fill + 1)
+        assert ordered_msgs.len() == 2
+        t_assert_bytes_eq(ordered_msgs[0], msg1_bytes.view_of())
+        t_assert_bytes_eq(ordered_msgs[1], msg2_bytes.view_of())
+        assert sess.sctp.peer_cum_tsn == 501
+        assert sess.sctp.rx_ooo.len() == 0
+    }
+}
+
+test "R-016 ICE-Lite SDP, RFC 4588 RTX NACK with fresh TWCC seq, and UDP nomination lock" {
+    provide { std.sys.Net.Live, DtlsCryptoSys, CryptoSys } {
+        let sess: RtcSession = rtc_session_new("127.0.0.1", "127.0.0.1")?
+        defer rtc_session_close(move sess)
+        let ans: str = rtc_session_handle_offer(mut sess, t_chrome_offer_with_rtx_sdp())?
+        assert ans.contains("a=ice-lite\r\n")
+        assert ans.contains("a=rtpmap:105 rtx/90000\r\n")
+        assert ans.contains("a=fmtp:105 apt=104\r\n")
+        assert ans.contains("a=rtcp-fb:104 nack\r\n")
+        assert ans.contains("a=ssrc-group:FID ${sess.video_ssrc} ${sess.rtx_ssrc}\r\n")
+        assert sess.rtx_pt == 105
+        assert sess.rtx_ssrc != 0 && sess.rtx_ssrc != sess.video_ssrc
+
+        let (cli_fd, cli_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli_fd)
+        let srv_addr: std.sys.SocketAddr = std.sys.SocketAddr.localhost(sess.local_port)
+        let peer: t_LoopbackPeer = t_setup_dtls_and_srtp(mut sess, cli_fd, cli_port, srv_addr)?
+        let rtx_rx: SrtpContext = SrtpContext.new(peer.cli_srtp_rx.master_key, peer.cli_srtp_rx.master_salt)?
+
+        let annexb: [u8; 16] = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x1E,
+            0x00, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21,
+        ]
+        let sent: u64 = rtc_session_send_video_frame(mut sess, annexb, 90000, true)
+        assert sent == 2
+        let .Some(p1) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let .Some(p2) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let b1: std.bytes.Bytes = std.bytes.Bytes.from_vec(move p1)
+        let b2: std.bytes.Bytes = std.bytes.Bytes.from_vec(move p2)
+        unprotect_rtp(mut peer.cli_srtp_rx, mut b1)?
+        unprotect_rtp(mut peer.cli_srtp_rx, mut b2)?
+        let h1: RtpHeader = parse_rtp_header(b1.view_of())?
+        let h2: RtpHeader = parse_rtp_header(b2.view_of())?
+        assert h1.twcc_seq == 1 && h2.twcc_seq == 2
+
+        // Request NACK for h1.seq -> must arrive as RFC 4588 RTX on rtx_ssrc/rtx_pt with fresh twcc_seq == 3
+        let nack_b: std.bytes.Bytes = std.bytes.Bytes.new()
+        let _ = rtcp_build_nack_fci(0xCAFEBABE, sess.video_ssrc, h1.seq, 0, mut nack_b)
+        protect_rtcp(mut peer.cli_srtp_tx, mut nack_b)?
+        let r_nack: u64 = sess.stats.packets_recv
+        let _ = std.sys.Net.send_to(cli_fd, srv_addr, nack_b.view_of())?
+        let _ = t_poll_until_recv(mut sess, r_nack + 1)
+
+        let .Some(rtx_raw) = t_recv_dgram(cli_fd) else { assert false; return () }
+        let rb: std.bytes.Bytes = std.bytes.Bytes.from_vec(move rtx_raw)
+        unprotect_rtp(mut rtx_rx, mut rb)?
+        let rh: RtpHeader = parse_rtp_header(rb.view_of())?
+        assert rh.ssrc == sess.rtx_ssrc
+        assert rh.pt == 105
+        assert rh.has_twcc && rh.twcc_seq == 3
+        assert rb.len() == rh.header_len + 2 + 4
+        let osn: u16 = ((rb.view_of()[rh.header_len].to_u16() << 8) | rb.view_of()[rh.header_len + 1].to_u16())
+        assert osn == h1.seq
+        let want_sps: [u8; 4] = [0x67, 0x42, 0x00, 0x1E]
+        t_assert_bytes_eq(rb.view_of()[rh.header_len + 2..rb.len()], want_sps)
+
+        // Nomination lock: a valid STUN check WITHOUT USE-CANDIDATE from another UDP port must NOT overwrite peer_addr
+        let (cli2_fd, cli2_port) = t_open_loopback_udp()?
+        defer std.sys.Net.close_quiet(move cli2_fd)
+        assert cli2_port != cli_port
+        let tx2: [u8; 12] = [71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82]
+        let req2: Vec<u8> = t_build_stun_request(sess.ice_ufrag, sess.remote_ufrag, sess.ice_pwd, tx2)?
+        let r_stun: u64 = sess.stats.packets_recv
+        let _ = std.sys.Net.send_to(cli2_fd, srv_addr, req2.view_of())?
+        let _ = t_poll_until_recv(mut sess, r_stun + 1)
+        let .Some(_resp2) = t_recv_dgram(cli2_fd) else { assert false; return () }
+        match sess.peer_addr {
+            .Some(pa) => {
+                assert peer_addr_eq(
+                    socket_addr_to_peer_addr(pa),
+                    peer_addr_v4(ipv4_from_octets(127, 0, 0, 1), cli_port),
+                )
+            }
+            .None => assert false,
+        }
     }
 }

@@ -557,6 +557,14 @@ pub fn sent_estimator_update(mut bwe: Bwe, send_time_us: i64, sent_bytes: u64) {
             time_us: send_time_us,
             bytes: prev.bytes + sent_bytes,
         }
+        bwe.sent_bps = rate_window_estimate(
+            bwe.sent_rate_ring,
+            bwe.sent_rate_count,
+            send_time_us,
+            BWE_ACK_WINDOW_US,
+            true,
+            bwe.sent_bps
+        )
         return
     }
     let head: u64 = bwe.sent_rate_head
@@ -740,9 +748,10 @@ pub fn trendline_update(mut bwe: Bwe, recv_time_ms: f64, delay_delta_ms: f64) {
             bwe.overuse_time_ms = bwe.overuse_time_ms + delta_t_ms
         }
         bwe.overuse_counter = bwe.overuse_counter + 1
-        if bwe.overuse_time_ms > BWE_OVERUSE_TIME_MS &&
-           bwe.overuse_counter > 1 &&
-           modified_trend >= bwe.prev_modified_trend {
+        if modified_trend < bwe.prev_modified_trend {
+            bwe.bw_state = BW_NORMAL
+        } else if bwe.overuse_time_ms > BWE_OVERUSE_TIME_MS &&
+           bwe.overuse_counter > 1 {
             bwe.overuse_time_ms = 0.0
             bwe.overuse_counter = 0
             bwe.bw_state = BW_OVERUSE
@@ -1288,13 +1297,19 @@ pub fn bwe_on_delay_feedback(mut bwe: Bwe, now_us: i64) {
                           bwe.rtt_ms < 20.0 &&
                           bwe.last_loss_rate < 0.005
     if bwe.bw_state == BW_OVERUSE || sustained_q {
+        if bwe.overuse_ep_start_us == 0 {
+            bwe.overuse_ep_start_us = now_us
+            bwe.overuse_ep_owd_us = bwe.last_fb_min_owd_us
+            bwe.overuse_ep_min_owd_us = bwe.last_fb_min_owd_us
+            bwe.overuse_ep_max_owd_us = bwe.last_fb_min_owd_us
+            bwe.overuse_ep_sent_bps = bwe.sent_bps
+        }
         if bwe.last_decrease_us == 0 || (now_us - bwe.last_decrease_us) >= 200000 {
-            // On a clean low-RTT zero-loss LAN, a brief Wi-Fi jitter spike with
-            // low application bitrate (acked_bps << delay_target_bps) should step
-            // down gently from delay_target_bps instead of collapsing straight to
-            // 0.85 * acked_bps. Real congestion (sustained queue, high qdelay, or
-            // loss/WAN) still backs off from min(acked_bps, delay_target_bps).
-            let transient_lan_blip: bool = clean_lan && !sustained_q && bwe.qdelay_ms < 25.0
+            // On a clean low-RTT zero-loss LAN or idle application-limited stream,
+            // a brief jitter spike should step down gently from delay_target_bps
+            // instead of collapsing straight to 0.85 * acked_bps.
+            let transient_lan_blip: bool = (clean_lan && !sustained_q && bwe.qdelay_ms < 25.0) ||
+                                           (bwe_is_idle_alr(bwe) && !sustained_q && bwe.qdelay_ms < 40.0)
             let base_bps: f64 = if !transient_lan_blip && bwe.acked_bps > 0.0 && bwe.acked_bps < bwe.delay_target_bps.to_f64() {
                 bwe.acked_bps
             } else {

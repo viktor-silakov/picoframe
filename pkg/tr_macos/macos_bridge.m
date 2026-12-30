@@ -75,8 +75,17 @@ static int32_t g_disp_latest_count = -1;            // guarded by g_disp_lock
 static bool g_disp_busy = false;                    // guarded by g_disp_lock
 static dispatch_group_t g_disp_group = nil;         // guarded by g_disp_lock
 static int64_t g_disp_start_ms = 0;                 // guarded by g_disp_lock
+static int64_t g_disp_last_ok_ms = 0;               // guarded by g_disp_lock
 static TrDisplayRow g_disp_view[TR_MAX_DISPLAYS];   // guarded by g_disp_lock
 static int32_t g_disp_view_count = -1;              // guarded by g_disp_lock
+
+static const int64_t TR_DISPLAY_CACHE_TTL_MS = 500;
+
+static void tr_disp_invalidate_cache(void) {
+    os_unfair_lock_lock(&g_disp_lock);
+    g_disp_last_ok_ms = 0;
+    os_unfair_lock_unlock(&g_disp_lock);
+}
 
 static int64_t tr_disp_mono_ms(void) {
     struct timespec ts;
@@ -109,8 +118,9 @@ static void tr_read_display(CGDirectDisplayID did, TrDisplayRow *row) {
     *row = (TrDisplayRow){ (uint32_t)did, w, h, scale_x100, hz, (did == CGMainDisplayID()) ? 1u : 0u };
 }
 
-/// Refreshes the display list. While macOS does not answer, returns the last known list,
-/// or -1 when there is none yet. Concurrent callers share the in-flight query's remaining budget.
+/// Refreshes the display list. When a recent snapshot exists, refreshes asynchronously
+/// without blocking the 2 ms host media loop; on cold start or explicit invalidation,
+/// waits up to TR_DISPLAY_QUERY_MS while sharing budget across concurrent callers.
 int32_t tr_mac_display_count(void) {
     int64_t now_ms = tr_disp_mono_ms();
     dispatch_group_t wait_group = nil;
@@ -118,20 +128,25 @@ int32_t tr_mac_display_count(void) {
     int64_t wait_ms = 0;
 
     os_unfair_lock_lock(&g_disp_lock);
-    if (!g_disp_busy) {
-        g_disp_busy = true;
-        g_disp_start_ms = now_ms;
-        dispatch_group_t grp = dispatch_group_create();
-        dispatch_group_enter(grp);
-        g_disp_group = grp;
-        wait_group = grp;
-        should_dispatch = true;
-        wait_ms = (int64_t)TR_DISPLAY_QUERY_MS;
-    } else if (g_disp_group != nil) {
-        int64_t elapsed = now_ms - g_disp_start_ms;
-        if (elapsed < (int64_t)TR_DISPLAY_QUERY_MS) {
-            wait_group = g_disp_group;
-            wait_ms = (int64_t)TR_DISPLAY_QUERY_MS - elapsed;
+    bool have_cache = (g_disp_latest_count >= 0);
+    bool cache_fresh = have_cache && g_disp_last_ok_ms > 0 && (now_ms - g_disp_last_ok_ms) < TR_DISPLAY_CACHE_TTL_MS;
+    if (!cache_fresh) {
+        if (!g_disp_busy) {
+            g_disp_busy = true;
+            g_disp_start_ms = now_ms;
+            dispatch_group_t grp = dispatch_group_create();
+            dispatch_group_enter(grp);
+            g_disp_group = grp;
+            wait_group = grp;
+            should_dispatch = true;
+            // Non-blocking background refresh when a warm snapshot exists; wait on cold start or explicit invalidation.
+            wait_ms = (have_cache && g_disp_last_ok_ms > 0) ? 0 : (int64_t)TR_DISPLAY_QUERY_MS;
+        } else if (g_disp_group != nil && (!have_cache || g_disp_last_ok_ms == 0)) {
+            int64_t elapsed = now_ms - g_disp_start_ms;
+            if (elapsed < (int64_t)TR_DISPLAY_QUERY_MS) {
+                wait_group = g_disp_group;
+                wait_ms = (int64_t)TR_DISPLAY_QUERY_MS - elapsed;
+            }
         }
     }
     os_unfair_lock_unlock(&g_disp_lock);
@@ -147,7 +162,10 @@ int32_t tr_mac_display_count(void) {
             for (uint32_t i = 0; ok && i < count; i++) tr_read_display(ids[i], &rows[i]);
 
             os_unfair_lock_lock(&g_disp_lock);
-            if (ok) memcpy(g_disp_latest, rows, count * sizeof(TrDisplayRow));
+            if (ok) {
+                memcpy(g_disp_latest, rows, count * sizeof(TrDisplayRow));
+                g_disp_last_ok_ms = tr_disp_mono_ms();
+            }
             g_disp_latest_count = ok ? (int32_t)count : -1;
             g_disp_busy = false;
             dispatch_group_t old_group = g_disp_group;
@@ -319,6 +337,7 @@ uint32_t tr_mac_virtual_display_create(
         os_unfair_lock_unlock(&g_vdisp_lock);
 
         if (slot < 0) return 0;
+        tr_disp_invalidate_cache();
         return (uint32_t)did;
     }
 }
@@ -338,6 +357,7 @@ int32_t tr_mac_virtual_display_destroy(uint32_t display_id) {
     os_unfair_lock_unlock(&g_vdisp_lock);
     if (!disp) return -1;
     disp = nil;
+    tr_disp_invalidate_cache();
     return 0;
 }
 
@@ -373,6 +393,7 @@ int32_t tr_mac_display_set_mode(
                     settings.hiDPI = (hidpi != 0) ? 1u : 0u;
                     settings.modes = @[mode];
                     if ([vdisp applySettings:settings]) {
+                        tr_disp_invalidate_cache();
                         return 0;
                     }
                 }
@@ -465,6 +486,7 @@ int32_t tr_mac_display_set_mode(
         os_unfair_lock_unlock(&g_mode_lock);
 
         if (orig) CGDisplayModeRelease(orig);
+        tr_disp_invalidate_cache();
         return 0;
     }
 }
@@ -486,7 +508,11 @@ int32_t tr_mac_display_restore_mode(uint32_t display_id) {
 
     CGError err = CGDisplaySetDisplayMode((CGDirectDisplayID)display_id, orig, NULL);
     CGDisplayModeRelease(orig);
-    return (err == kCGErrorSuccess) ? 0 : -1;
+    if (err == kCGErrorSuccess) {
+        tr_disp_invalidate_cache();
+        return 0;
+    }
+    return -1;
 }
 
 // ── Permissions ─────────────────────────────────────────────────────────────
@@ -5340,19 +5366,30 @@ static int32_t tr_mac_curtain_disable_locked(void) {
     if (pid > 0) {
         kill(pid, SIGTERM);
         BOOL reaped = NO;
-        for (int i = 0; i < 30; i++) {
+        for (int i = 0; i < 4; i++) {
             int st = 0;
             pid_t r = waitpid(pid, &st, WNOHANG);
             if (r == pid || (r < 0 && errno == ECHILD)) {
                 reaped = YES;
                 break;
             }
-            usleep(10000);
+            usleep(5000);
         }
         if (!reaped) {
-            kill(pid, SIGKILL);
-            int st = 0;
-            while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            // Reap remaining graceful shutdown asynchronously so the 2 ms media loop never stalls.
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+                for (int i = 0; i < 25; i++) {
+                    int st = 0;
+                    pid_t r = waitpid(pid, &st, WNOHANG);
+                    if (r == pid || (r < 0 && errno == ECHILD)) {
+                        return;
+                    }
+                    usleep(10000);
+                }
+                kill(pid, SIGKILL);
+                int st = 0;
+                while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+            });
         }
     }
     for (TrCaptureSession *s in tr_curtain_collect_sessions(0)) {

@@ -124,6 +124,9 @@ pub linear struct HostState {
     pub direct_listening: bool,
     pub tcp_media_listener: Option<std.os.Fd>,
     pub tcp_media_port: u16,
+    pub auth_fail_count: u64,
+    pub auth_last_fail_ns: u64,
+    pub auth_lockout_until_ns: u64,
 }
 
 priv fn default_cli_args() -> CliArgs {
@@ -494,6 +497,9 @@ pub fn host_state_new(
         direct_listening: false,
         tcp_media_listener: .None,
         tcp_media_port: 0u16,
+        auth_fail_count: 0u64,
+        auth_last_fail_ns: 0u64,
+        auth_lockout_until_ns: 0u64,
     }
 }
 
@@ -1524,25 +1530,7 @@ priv fn find_oldest_pending_tcp_session_index(sessions: Vec<ActiveSession>) -> O
         i = i + 1u64
     }
     if found_unest {
-        return .Some(best_unest_idx)
-    }
-    // Second pass: oldest session without a TCP connection (never overwrite an existing tcp_conn)
-    let found_any: bool = false
-    let best_any_idx: u64 = 0u64
-    let best_any_seq: u64 = 0u64
-    let j: u64 = 0u64
-    while j < n {
-        if sessions[j].rtc.tcp_conn.is_none() {
-            if !found_any || sessions[j].created_seq < best_any_seq {
-                found_any = true
-                best_any_idx = j
-                best_any_seq = sessions[j].created_seq
-            }
-        }
-        j = j + 1u64
-    }
-    if found_any {
-        .Some(best_any_idx)
+        .Some(best_unest_idx)
     } else {
         .None
     }
@@ -2859,6 +2847,15 @@ priv fn handle_files_upload(
     } else {
         ""
     }
+    let raw_entry_type: str = (header(req, "x-entry-type") ?? "").trim()
+    let is_dir_upload: bool = if raw_entry_type.len() == 0u64 || raw_entry_type == "file" {
+        false
+    } else if raw_entry_type == "directory" {
+        true
+    } else {
+        return json_error(400i64, "Unsupported upload entry type.", "BAD_REQUEST", false)
+    }
+
     let dest_hdr: str = header(req, "x-destination") ?? "downloads"
     let dest_root: str = if dest_hdr == "desktop" || dest_hdr == "Desktop" {
         state.desktop_dir.clone()
@@ -2968,6 +2965,44 @@ priv fn handle_files_upload(
     }
 
     let target_path: str = std.path.join(target_dir_real, final_leaf)
+    if is_dir_upload {
+        match (try std.sys.Fs.lstat(target_path)) {
+            .Ok(st) => {
+                if st.kind is .Symlink {
+                    return json_error(400i64, "Refusing to create directory through symlink.", "SYMLINK_FORBIDDEN", false)
+                }
+                if !(st.kind is .Dir) {
+                    return json_error(400i64, "Upload target exists and is not a directory.", "BAD_PATH", false)
+                }
+            }
+            .Err(e) => {
+                if e.kind is .NotFound {
+                    match (try std.sys.Fs.create_dir(target_path)) {
+                        .Ok(_) => {}
+                        .Err(_) => return json_error(500i64, "Failed to create upload directory.", "FS_ERROR", false),
+                    }
+                } else {
+                    return json_error(500i64, "Failed to inspect upload directory.", "FS_ERROR", false)
+                }
+            }
+        }
+        let dir_real: str = match (try std.sys.Fs.resolve(target_path)) {
+            .Ok(r) => r,
+            .Err(_) => return json_error(500i64, "Failed to verify uploaded directory.", "FS_ERROR", false),
+        }
+        if !is_path_within_root(root_real, dir_real) {
+            return json_error(400i64, "Uploaded directory escapes destination root.", "SYMLINK_FORBIDDEN", false)
+        }
+        let jb = tr_json.JsonBuilder.with_capacity(256u64)
+        jb.obj_begin()
+        jb.kv_bool("ok", true)
+        jb.kv_str("type", "directory")
+        jb.kv_str("filename", final_leaf)
+        jb.kv_str("path", dir_real)
+        jb.obj_end()
+        return json_response(200i64, take_json_or_empty(move jb), "")
+    }
+
     match (try std.sys.Fs.lstat(target_path)) {
         .Ok(st) => {
             if st.kind is .Symlink {
@@ -3337,13 +3372,55 @@ priv fn handle_system_action_post(body: [u8]) -> tr_http_server.HttpResponseData
     json_error(400i64, "Unsupported system action.", "BAD_REQUEST", false)
 }
 
+const AUTH_MAX_FAILS: u64 = 5u64
+const AUTH_LOCKOUT_NS: u64 = 30000000000u64
+const AUTH_FAIL_WINDOW_NS: u64 = 60000000000u64
+
+priv fn auth_rate_limit_check(mut state: HostState, now_ns: u64) -> Option<tr_http_server.HttpResponseData> {
+    if state.auth_lockout_until_ns > now_ns {
+        let rem_ns: u64 = state.auth_lockout_until_ns - now_ns
+        let rem_s: u64 = (rem_ns + 999999999u64) / 1000000000u64
+        let retry_s: u64 = if rem_s > 0u64 { rem_s } else { 1u64 }
+        return .Some(tr_http_server.HttpResponseData {
+            status: 429i64,
+            content_type: "application/json; charset=utf-8",
+            body: std.bytes.of_str("{\"error\":\"Too many incorrect passcode attempts. Try again later.\",\"code\":\"RATE_LIMITED\",\"retryable\":true}"),
+            extra_headers: "Cache-Control: no-store\r\nRetry-After: $retry_s\r\n",
+        })
+    }
+    if state.auth_fail_count > 0u64 && state.auth_last_fail_ns > 0u64 && now_ns >= state.auth_last_fail_ns + AUTH_FAIL_WINDOW_NS {
+        state.auth_fail_count = 0u64
+        state.auth_lockout_until_ns = 0u64
+    }
+    .None
+}
+
+priv fn auth_record_failure(mut state: HostState, now_ns: u64) {
+    if state.auth_last_fail_ns > 0u64 && now_ns >= state.auth_last_fail_ns + AUTH_FAIL_WINDOW_NS {
+        state.auth_fail_count = 0u64
+    }
+    state.auth_fail_count = state.auth_fail_count + 1u64
+    state.auth_last_fail_ns = now_ns
+    if state.auth_fail_count >= AUTH_MAX_FAILS {
+        state.auth_lockout_until_ns = now_ns + AUTH_LOCKOUT_NS
+        state.auth_fail_count = 0u64
+    }
+}
+
+priv fn auth_record_success(mut state: HostState) {
+    state.auth_fail_count = 0u64
+    state.auth_last_fail_ns = 0u64
+    state.auth_lockout_until_ns = 0u64
+}
+
 pub fn host_handle_request(
     mut state: HostState,
     req: Request,
     body: [u8],
     is_direct: bool,
 ) -> tr_http_server.HttpResponseData needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio, tr_macos.MacSys, tr_macos.CaptureSys, tr_macos.SystemActionSys, DtlsCryptoSys, CryptoSys } {
-    state.last_active_ns = std.perf.now_ns()
+    let now_ns: u64 = std.perf.now_ns()
+    state.last_active_ns = now_ns
 
     // 0. Pre-body header, CSRF, and /api/* auth gate (also enforced here for direct callers)
     match host_precheck_request(state, req, is_direct) {
@@ -3355,9 +3432,23 @@ pub fn host_handle_request(
 
     // 1. Direct auth bootstrap /T/<token> & /t/<token>
     if state.direct_token.len() > 0u64 && (req.path.starts_with("/T/") || req.path.starts_with("/t/")) {
-        match tr_http_server.handle_direct_bootstrap(req, state.direct_token) {
+        match auth_rate_limit_check(mut state, now_ns) {
             .Some(resp) => return resp,
-            .None => return json_error(401i64, "Authentication required.", "UNAUTHORIZED", true),
+            .None => {}
+        }
+        match tr_http_server.handle_direct_bootstrap(req, state.direct_token) {
+            .Some(resp) => {
+                if resp.status < 400i64 {
+                    auth_record_success(mut state)
+                } else {
+                    auth_record_failure(mut state, now_ns)
+                }
+                return resp
+            }
+            .None => {
+                auth_record_failure(mut state, now_ns)
+                return json_error(401i64, "Authentication required.", "UNAUTHORIZED", true)
+            }
         }
     }
 
@@ -3365,6 +3456,10 @@ pub fn host_handle_request(
     if req.method == "POST" && req.path == "/api/auth" {
         if state.direct_token.len() == 0u64 {
             return json_response(200i64, "{\"ok\":true}", "")
+        }
+        match auth_rate_limit_check(mut state, now_ns) {
+            .Some(resp) => return resp,
+            .None => {}
         }
         let parsed: tr_json.JsonValue = match parse_json_body(body) {
             .Ok(v) => v,
@@ -3375,11 +3470,13 @@ pub fn host_handle_request(
             .None => return json_error(400i64, "Enter the passcode to connect.", "BAD_REQUEST", true),
         }
         if !const_time_eq(tok, state.direct_token) {
+            auth_record_failure(mut state, now_ns)
             return json_error(401i64, "Incorrect passcode.", "UNAUTHORIZED", true)
         }
         if !tr_http_server.is_safe_cookie_token(state.direct_token) {
             return json_error(500i64, "Invalid server token configuration.", "INVALID_TOKEN", true)
         }
+        auth_record_success(mut state)
         let cookie_hdr: str = "Set-Cookie: tr_direct=${state.direct_token}; Path=/; HttpOnly; SameSite=Lax\r\n"
         return json_response(200i64, "{\"ok\":true}", cookie_hdr)
     }

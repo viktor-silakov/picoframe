@@ -2816,3 +2816,70 @@ test "R-015 host guards: WoL local broadcast, direct primary port collision, act
         assert MockSystemActionCtrl.lock_count() == locks_before + 1
     }
 }
+
+test "R-018 CSP header on index.html, directory upload, and auth rate limiting" {
+    provide { std.sys.Host, tr_macos.MacSys, SystemActionMock, CaptureMock, DtlsCryptoSys, CryptoSys } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("tr_host_r018")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let web_dir: str = dir.join("web")?
+        let downloads: str = dir.join("Downloads")?
+        let desktop: str = dir.join("Desktop")?
+        std.sys.Fs.make_dir_all(web_dir)?
+        std.sys.Fs.write(std.path.join(web_dir, "index.html"), std.bytes.of_str("<!doctype html><html></html>"))?
+
+        let state: HostState = host_state_new(
+            web_dir,
+            true,
+            7444u16,
+            "secret998877",
+            "127.0.0.1",
+            "",
+            dir.join("settings.ini")?,
+            downloads,
+            desktop,
+        )
+        defer host_state_close(move state)
+
+        let empty_body: [u8; 0] = []
+
+        // 1. GET / sets Content-Security-Policy header on index.html
+        let idx_resp = host_handle_request(mut state, t_make_req("GET", "/", "", ""), empty_body, false)
+        assert idx_resp.status == 200i64
+        assert idx_resp.extra_headers.contains("Content-Security-Policy:")
+
+        // 2. X-Entry-Type: directory creates a real directory (not a 0-byte file)
+        let dir_req = t_make_raw_req(
+            "POST",
+            "/api/files/upload",
+            "Host: 127.0.0.1:17581\r\nX-Destination: downloads\r\nX-Entry-Type: directory\r\nX-Relative-Path: parent%2Fempty%20folder\r\nX-Filename: empty%20folder\r\n",
+        )
+        let dir_resp = host_handle_request(mut state, dir_req, empty_body, false)
+        assert dir_resp.status == 200i64
+        let dir_st: std.sys.Stat = std.sys.Fs.lstat("$downloads/parent/empty folder")?
+        assert dir_st.kind is .Dir
+
+        // 3. Auth rate-limiting: 5 consecutive failures trigger 429 RATE_LIMITED with Retry-After
+        let bad_body: Vec<u8> = std.bytes.of_str("{\"token\":\"wrong\"}")
+        let good_body: Vec<u8> = std.bytes.of_str("{\"token\":\"secret998877\"}")
+        let fi: u64 = 0u64
+        while fi < 5u64 {
+            let r_bad = host_handle_request(mut state, t_make_req("POST", "/api/auth", "", ""), bad_body.view_of(), true)
+            assert r_bad.status == 401i64
+            fi = fi + 1u64
+        }
+        let r_locked = host_handle_request(mut state, t_make_req("POST", "/api/auth", "", ""), good_body.view_of(), true)
+        assert r_locked.status == 429i64
+        assert r_locked.extra_headers.contains("Retry-After:")
+        let locked_txt: str = std.text.from_utf8_slice(r_locked.body.view_of())?
+        assert locked_txt.contains("RATE_LIMITED")
+
+        // After lockout expires, valid auth succeeds and resets failure counter
+        state.auth_lockout_until_ns = 0u64
+        let r_boot_bad = host_handle_request(mut state, t_make_req("GET", "/T/wrongtoken", "", ""), empty_body, true)
+        assert r_boot_bad.status == 401i64
+        assert state.auth_fail_count == 1u64
+        let r_ok = host_handle_request(mut state, t_make_req("POST", "/api/auth", "", ""), good_body.view_of(), true)
+        assert r_ok.status == 200i64
+        assert state.auth_fail_count == 0u64
+    }
+}

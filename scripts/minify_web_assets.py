@@ -134,10 +134,80 @@ def minify_css(src: str) -> str:
     return "".join(out).strip() + "\n"
 
 
-_HTML_RAW_BLOCK_RE = re.compile(
-    r"<(pre|textarea|script|style)\b[^>]*>.*?</\1\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
+_HTML_OPEN_RAW_RE = re.compile(r"<(pre|textarea|script|style)\b[^>]*>", re.IGNORECASE)
+
+
+def _find_script_end(src: str, start: int) -> int:
+    """Find closing </script> tag starting at `start`, ignoring JS strings/templates/comments."""
+    n = len(src)
+    i = start
+    tpl_braces: list[int] = []
+    while i < n:
+        ch = src[i]
+        nxt = src[i + 1] if i + 1 < n else ""
+        if tpl_braces and ch == "{":
+            tpl_braces[-1] += 1
+            i += 1
+            continue
+        if tpl_braces and ch == "}":
+            tpl_braces[-1] -= 1
+            i += 1
+            if tpl_braces[-1] == 0:
+                tpl_braces.pop()
+                while i < n:
+                    c = src[i]
+                    i += 1
+                    if c == "\\" and i < n:
+                        i += 1
+                    elif c == "`":
+                        break
+                    elif c == "$" and i < n and src[i] == "{":
+                        i += 1
+                        tpl_braces.append(1)
+                        break
+            continue
+        if ch in ("'", '"'):
+            q = ch
+            i += 1
+            while i < n:
+                c = src[i]
+                i += 1
+                if c == "\\" and i < n:
+                    i += 1
+                elif c == q or c == "\n":
+                    break
+            continue
+        if ch == "`":
+            i += 1
+            while i < n:
+                c = src[i]
+                i += 1
+                if c == "\\" and i < n:
+                    i += 1
+                elif c == "`":
+                    break
+                elif c == "$" and i < n and src[i] == "{":
+                    i += 1
+                    tpl_braces.append(1)
+                    break
+            continue
+        if ch == "/" and nxt == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        if ch == "/" and nxt == "*":
+            i += 2
+            while i + 1 < n and not (src[i] == "*" and src[i + 1] == "/"):
+                i += 1
+            i = min(n, i + 2)
+            continue
+        if ch == "<" and src[i : i + 8].lower() == "</script":
+            m = re.match(r"</script\s*>", src[i:], re.IGNORECASE)
+            if m:
+                return i
+        i += 1
+    return -1
 
 
 def _minify_html_chunk(chunk: str) -> str:
@@ -151,21 +221,37 @@ def _minify_html_chunk(chunk: str) -> str:
 
 
 def minify_html(src: str, js_minifier: Callable[[str], str] | None = None) -> str:
-    """Preserve <pre>/<textarea>/<style> verbatim; minify inline <script> and strip comments/whitespace elsewhere."""
+    """Preserve <pre>/<textarea>/<style> verbatim; minify inline <script> safely and strip comments/whitespace elsewhere."""
     out_parts = []
     pos = 0
-    for m in _HTML_RAW_BLOCK_RE.finditer(src):
+    n = len(src)
+    while pos < n:
+        m = _HTML_OPEN_RAW_RE.search(src, pos)
+        if not m:
+            tail = _minify_html_chunk(src[pos:])
+            if tail:
+                out_parts.append(tail)
+            break
         before = _minify_html_chunk(src[pos : m.start()])
         if before:
             out_parts.append(before)
-        blk = m.group(0)
-        if m.group(1).lower() == "script" and js_minifier is not None:
-            sm = re.match(r"(<script\b[^>]*>)(.*?)(</script\s*>)", blk, re.I | re.S)
-            if sm and "src=" not in sm.group(1).lower() and sm.group(2).strip():
-                blk = sm.group(1) + js_minifier(sm.group(2)).strip() + sm.group(3)
-        out_parts.append(blk)
-        pos = m.end()
-    tail = _minify_html_chunk(src[pos:])
-    if tail:
-        out_parts.append(tail)
+        tag = m.group(1).lower()
+        open_tag = m.group(0)
+        body_start = m.end()
+        if tag == "script":
+            close_pos = _find_script_end(src, body_start)
+        else:
+            cm = re.search(rf"</{tag}\s*>", src[body_start:], re.IGNORECASE)
+            close_pos = (body_start + cm.start()) if cm else -1
+        if close_pos < 0:
+            out_parts.append(src[m.start() :])
+            break
+        cm_end = re.match(rf"</{tag}\s*>", src[close_pos:], re.IGNORECASE)
+        assert cm_end is not None
+        close_tag = cm_end.group(0)
+        body = src[body_start:close_pos]
+        if tag == "script" and js_minifier is not None and "src=" not in open_tag.lower() and body.strip():
+            body = js_minifier(body).strip()
+        out_parts.append(open_tag + body + close_tag)
+        pos = close_pos + len(close_tag)
     return "".join(out_parts) + "\n"

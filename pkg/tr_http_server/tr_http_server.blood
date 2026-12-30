@@ -327,11 +327,16 @@ pub fn serve_static_asset(
     } else {
         raw_bytes
     }
+    let extra_hdrs: str = if rel == "index.html" {
+        "Content-Security-Policy: default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'\r\n"
+    } else {
+        ""
+    }
     .Some(HttpResponseData {
         status: 200,
         content_type: mime_type_for_path(rel),
         body: final_bytes,
-        extra_headers: "",
+        extra_headers: extra_hdrs,
     })
 }
 
