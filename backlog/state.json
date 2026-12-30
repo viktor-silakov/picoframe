@@ -1,0 +1,1374 @@
+{
+  "intro": "# Бэклог picoframe",
+  "review_intro": "# Ревизии",
+  "items": {
+    "R-001": {
+      "status": "done",
+      "version": 4,
+      "title": "Remote-to-local clipboard is dropped in the native viewer on a direct LAN URL",
+      "goal": "Copy on the host reaches the viewer pasteboard when the viewer URL uses a LAN address, or the UI says it is unavailable",
+      "note": "Итог — Merged in PR #5, released in v0.1.1. Copy on the host reaches the viewer pasteboard on a LAN URL: 6 of 6 between two Macs. The user accepted clipboard access for pages opened over plain http. [Материалы](CHANGELOG.md)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-29",
+      "priority": "P2",
+      "outcome": "success"
+    },
+    "R-002": {
+      "status": "queue",
+      "version": 1,
+      "title": "Virtual display falls back to 1x scale after a mode change",
+      "goal": "After Auto-Fit or the 2x button the host reports and streams scale 2 with the matching pixel size",
+      "note": "v0.1.0, synthetic 912x768 HiDPI virtual display: after Auto-Fit the host reports scale 1 although macOS is in the 2x mode. The 2x button once produced 3648x3072 at 1x.",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-29",
+      "priority": "P2"
+    },
+    "R-003": {
+      "status": "done",
+      "version": 4,
+      "title": "Host-to-viewer data channel has no SCTP retransmission",
+      "goal": "A test that drops one host DATA chunk still delivers the later messages",
+      "note": "Итог — Implemented SCTP reliable TX retransmission with exponential RTO, SACK gap-block pruning and fast-retransmit, FORWARD-TSN, inbound OOO buffering with RFC 4960 SACK gap blocks, post-INIT vtag check, 60s cookie expiry, and safe reassembly [Материалы](pkg/rtc_engine/rtc_engine_tests.blood)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P2",
+      "outcome": "success"
+    },
+    "R-004": {
+      "status": "done",
+      "version": 4,
+      "title": "HEVC shows no picture in the native viewer",
+      "goal": "With HEVC selected the native viewer decodes frames at the target FPS, or Auto and the UI do not offer HEVC there",
+      "note": "Итог — Merged in PR #5, released in v0.1.1. HEVC decodes in the native viewer: 109-129 fps between two Macs at a 120 fps target. [Материалы](CHANGELOG.md)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-29",
+      "priority": "P2",
+      "outcome": "success"
+    },
+    "R-005": {
+      "status": "done",
+      "version": 4,
+      "title": "Native viewer stops retrying after a longer network outage",
+      "goal": "After the network returns, an open viewer reconnects by itself, or the limit is documented",
+      "note": "Итог — Fixed in PR 12, released in v0.1.3. The viewer checks the host every 15 s after 2 min of fast retries, and reopens a display if the old one is gone. e2e-outage 4 of 4, old web files 0 of 4, one 165 s real-timing run passed. Not covered: minimized or covered window, real virtual display. [Материалы](scripts/e2e-outage.py)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P2",
+      "outcome": "success"
+    },
+    "R-006": {
+      "status": "done",
+      "version": 5,
+      "title": "Native viewer reports saved screenshots and recordings but writes no file",
+      "goal": "In picoframe view, Screenshot and Record each leave a file in Downloads or show an error",
+      "note": "Итог — Released in v0.1.2: https://github.com/viktor-silakov/picoframe/pull/8. Screenshots, recordings and host files are written to Downloads, checked with 6 MB files [Материалы](scripts/e2e-viewer.py)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-29",
+      "priority": "P1",
+      "outcome": "success"
+    },
+    "R-007": {
+      "status": "queue",
+      "version": 1,
+      "title": "Check reconnect of a covered or minimized viewer window",
+      "goal": "After an outage longer than 3 min, a viewer window that was minimized or fully covered reconnects when it is shown again",
+      "note": "WebKit suspends a hidden page once its video stops. Headless tests cannot show this. Needs a visible window on a free Mac. Follow-up of R-005.",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P2"
+    },
+    "R-008": {
+      "status": "done",
+      "version": 4,
+      "title": "App and web icon are the TailRemote logo",
+      "goal": "PicoFrame has its own icon in assets/PicoFrame.icns, web/icon.svg and web/icon-180.png",
+      "note": "Итог — Own coral icon in PicoFrame.icns, icon.svg and icon-180.png, released in v0.1.4 (PR 16). [Материалы](web/icon.svg)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P1",
+      "outcome": "success"
+    },
+    "R-009": {
+      "status": "done",
+      "version": 4,
+      "title": "Viewer stays blank when the host accepts the connection but never answers",
+      "goal": "With a host whose display calls stall for 20+ s, the native viewer shows a clear message instead of a blank page within 10 s, and the host still answers GET / and /api/status",
+      "note": "Итог — Viewer explains the problem and retries, host waits up to 1.5 s for display queries, released in v0.1.4 (PR 15). Test: v0.1.3 0/3, new 3/3. Limit: the real macOS fault was only simulated. [Материалы](scripts/e2e-stalled-host.py)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P2",
+      "outcome": "success"
+    },
+    "R-010": {
+      "status": "done",
+      "version": 3,
+      "title": "Host unit tests fail with 503 when macOS display queries stall",
+      "goal": "blood test passes 100% deterministically without depending on live WindowServer latency",
+      "note": "Итог — Added dispatch_group_t wait sharing + lock in tr_mac_display_count/info, CGPreflightScreenCaptureAccess fast-fail in tr_mac_capture_start_ex, and CaptureSys/CaptureMock effect layer for picoframe_host tests. blood test passed 260/260 in 20.6s (0 failures, 0 timeouts); e2e-stalled-host 3/3 passed. [Материалы](pkg/tr_macos/tr_macos.blood)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P1",
+      "outcome": "success"
+    },
+    "R-011": {
+      "status": "done",
+      "version": 3,
+      "title": "Build deletes web/i18n packs and minify-web.py --check fails",
+      "goal": "dist/PicoFrame.app ships minified web/i18n/*.json packs, all 8 locales include toolbar.volumeAria, and python3 scripts/minify-web.py --check web passes",
+      "note": "Итог — Fixed minify-web.py to preserve minified web/i18n/*.json packs in staged app bundle (deleting only when --export-i18n is passed) and verify I18N_VERSION during build. Added toolbar.volumeAria to all 8 locale JSONs and updated I18N_VERSION to 3c8bc21146be. minify-web.py --check web passes and live dist serves /i18n/de.json with 200 OK. [Материалы](scripts/minify-web.py)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P1",
+      "outcome": "success"
+    },
+    "R-012": {
+      "status": "done",
+      "version": 3,
+      "title": "Browser file upload percent-encoded headers are not decoded by host",
+      "goal": "Uploading files with spaces, non-ASCII names, or nested relative paths via encodeURIComponent X-Filename/X-Relative-Path saves decoded names and directories safely without path traversal",
+      "note": "Итог — Decoded X-Filename and X-Relative-Path with percent_decode in handle_files_upload (rejecting encoded NUL and traversal). Verified via new unit test and e2e-security.py (22/22 pass). [Материалы](pkg/picoframe_host/picoframe_host.blood)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P1",
+      "outcome": "success"
+    },
+    "R-013": {
+      "status": "done",
+      "version": 3,
+      "title": "Fix critical security and crypto flaws in DTLS, HTTP, and token handling",
+      "goal": "Reject whitespace-only SDP fingerprints, reject missing/duplicate HTTP/1.1 Host headers, validate Set-Cookie tokens strictly, fix const_time_eq length handling, and make AES-GCM gf128_mul branchless; all unit and security E2E tests pass",
+      "note": "Итог — Rejected invalid/whitespace/non-hex SDP fingerprints in rtc_sdp and made DtlsServer.set_expected_fingerprint fail-closed; required single Host on HTTP/1.1 in tr_tailhttp and rejected missing Host in host_precheck_request; restricted tokens to RFC 6265 cookie-safe ASCII across tr_settings, tr_http_server, and picoframe_host; fixed const_time_eq 64-bit length XOR and iteration bound; made AES-GCM gf128_mul branchless and fixed DTLS zeroize. Verified via blood test (260/260) and e2e-security.py (22/22). [Материалы](scripts/e2e-security.py)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P1",
+      "outcome": "success"
+    },
+    "R-014": {
+      "status": "done",
+      "version": 3,
+      "title": "Fix macos_bridge.m thread-safety, curtain TOCTOU, and capture stall bugs",
+      "goal": "Carbon TIS runs safely on main thread with synchronized state, curtain enable/capture startup has no TOCTOU leak, stream:didStopWithError: marks sessions stopped, and oversized Opus packets do not stall pollAudioPacket:",
+      "note": "Итог — Synchronized Carbon TIS switching with g_tis_lock and main-thread runloop guard; serialized tr_mac_curtain_set under g_curtain_op_lock and closed capture/curtain exclusion TOCTOU; handled stream:didStopWithError:; popped oversized packets in pollAudioPacket:; copied SCStreamConfiguration before updateConfiguration; aligned AudioBufferList; clamped kbps/fps and guarded invalid PTS in tr_mac_capture_start_ex. clang -Werror clean, blood test 263/263, E2E suites pass. [Материалы](pkg/tr_macos/macos_bridge.m)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P1",
+      "outcome": "success"
+    },
+    "R-015": {
+      "status": "done",
+      "version": 3,
+      "title": "Fix host display-switch coordinates, live /api/direct toggle, mDNS OS tag, and WoL subnet check",
+      "goal": "Switching display updates disp_x/disp_y, POST /api/direct rebinds/closes listener, mDNS reports macOS and real listening state, and POST /api/wake enforces local broadcast subnets",
+      "note": "Итог — Updated disp_x/disp_y on display switch; added run_dual_server_loop_dynamic so POST /api/direct rebinds/closes direct listener live and validates against primary_port; changed mDNS TXT os=macOS and gated announce on direct_listening; enforced tr_wol.is_allowed_local_broadcast on POST /api/wake; cleaned up auto-virtual displays and lock_on_disconnect in clear_all_sessions/eviction and returned 409 on deleting an active virtual display. Verified with new unit tests (blood test 263/263) and full E2E. [Материалы](pkg/picoframe_host/picoframe_host.blood)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P2",
+      "outcome": "success"
+    },
+    "R-016": {
+      "status": "done",
+      "version": 3,
+      "title": "Fix WebRTC RTX/NACK negotiation, BWE overuse/ALR bugs, pacer drops, and ICE nomination",
+      "goal": "Enable RFC 4588 RTX + NACK in SDP without TWCC corruption, fix BWE BW_OVERUSE latch and idle ALR collapse, prevent pacer WouldBlock drops, emit a=ice-lite, and stop non-nominated STUN checks from overwriting peer_addr",
+      "note": "Итог — Enabled RFC 4588 RTX NACK with fresh TWCC seqs, fixed BWE overuse/ALR/episode tracking and sent_bps coalescing, lowered pacer floor to 500 kbps with WouldBlock retry, emitted a=ice-lite, locked UDP nomination, and isolated TCP accept/read counters [Материалы](pkg/rtc_engine/rtc_engine_tests.blood)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P2",
+      "outcome": "success"
+    },
+    "R-017": {
+      "status": "done",
+      "version": 3,
+      "title": "Move blocking display, curtain, Tailscale, and 64 MiB file I/O off the 2 ms host media loop",
+      "goal": "Active WebRTC video/audio ticks stay under 10 ms jitter during display queries, curtain toggles, Tailscale status checks, and 64 MiB uploads/downloads",
+      "note": "Итог — Cached warm display count snapshot (500ms TTL, non-blocking background refresh, invalidated on virtual display/mode changes) and bounded synchronous curtain waitpid to 20ms with async GCD reaping [Материалы](pkg/tr_macos/macos_bridge.m)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P2",
+      "outcome": "success"
+    },
+    "R-018": {
+      "status": "done",
+      "version": 3,
+      "title": "Fix web touchViewer srcObject reset, file/clipboard protocol gaps, CSP, auth rate-limit, and build-app.sh minifier handling",
+      "goal": "touchViewer visibility recovery keeps video/recorder alive, upload supports directory/destination headers or UI matches backend, HTTP serves CSP and rate-limits /api/auth, and build-app.sh fails hard on minifier errors without npx network fetches",
+      "note": "Итог — Fixed touchViewer video.srcObject reset, AudioContext/BroadcastChannel cleanup, CSP header on index.html, 429 auth rate-limiting on /api/auth and /T/, X-Entry-Type directory uploads, JS/HTML minifier edge cases, offline _terser_minify, and strict build-app.sh minification [Материалы](scripts/e2e-security.py)",
+      "kind": "problem",
+      "owner": null,
+      "date": "2026-12-30",
+      "priority": "P2",
+      "outcome": "success"
+    }
+  },
+  "edges": [],
+  "reviews": [
+    "## 2026-12-30 · Audit Remaining Batch (R-003, R-016, R-017, R-018)\n\nClosed R-003 (SCTP reliability, OOO gap-block SACK, vtag/cookie/FORWARD-TSN), R-016 (RFC 4588 RTX NACK with fresh TWCC seqs, BWE overuse/ALR/episode fixes, pacer 500 kbps floor + WouldBlock retry, ICE-Lite SDP, UDP nomination lock, TCP accept/read isolation), R-017 (cached non-blocking display count + async curtain reaping), and R-018 (touchViewer srcObject fix, AudioContext/BroadcastChannel cleanup, CSP, 429 auth rate-limiting, directory upload, JS/HTML minifier fixes, strict build-app.sh). Verified locally: clang -Werror (0 warnings), minify-web.py --check web (22 JS), blood test (267/267), ./build-app.sh, e2e-security.py (25/25), e2e-reconnect.py, e2e-stalled-host.py (3/3), test-install.sh (10/10).\n\n1. R-002 — Virtual display HiDPI 2x mode persistence after Auto-Fit / 2x toggle (requires live macOS virtual display verification).\n2. R-007 — Reconnect check on a covered or minimized viewer window (requires interactive visible window on a free Mac).\n\nDecision: Keep R-002 and R-007 queued at P2 until interactive macOS display/window testing is scheduled; no headless-verifiable audit items remain.\nNext review: After live macOS virtual display / visible window verification session or next release cycle."
+  ],
+  "map": false,
+  "schema": 1,
+  "revision": 59,
+  "receipts": {
+    "bug-lan-clipboard-v010": {
+      "command": "add",
+      "digest": "ffcec03ec626af2a71b4a7b3bd127c53da6f2aee0760e24d517c0cba2334674a",
+      "result": {
+        "id": "R-001",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 1,
+      "date": "2026-12-29"
+    },
+    "bug-virtual-hidpi-v010": {
+      "command": "add",
+      "digest": "d192279e27d576987c3d96996c42dbd365ae2e64d89bb27bb8536824724e0d76",
+      "result": {
+        "id": "R-002",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 2,
+      "date": "2026-12-29"
+    },
+    "gap-sctp-retransmit-v010": {
+      "command": "add",
+      "digest": "8aade2690ab061397580bed7a34af87025d15856d53d10e4c5b8b94b6f5472e8",
+      "result": {
+        "id": "R-003",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 3,
+      "date": "2026-12-29"
+    },
+    "bug-native-hevc-v010": {
+      "command": "add",
+      "digest": "c0492879df91ec21a5b97b663d2735e6ec3d9ddf20bf7e9de2ec6a69ee5c22b4",
+      "result": {
+        "id": "R-004",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 4,
+      "date": "2026-12-29"
+    },
+    "r004-claim-1229": {
+      "command": "claim",
+      "digest": "e2122093594018ce5afcb8460195c079c41e6105d4f8c9adfa6d36acd000c3a9",
+      "result": {
+        "id": "R-004",
+        "version": 2,
+        "priority": "P2",
+        "status": "active"
+      },
+      "revision": 5,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "HEVC shows no picture in the native viewer",
+        "goal": "With HEVC selected the native viewer decodes frames at the target FPS, or Auto and the UI do not offer HEVC there",
+        "note": "v0.1.0, M1 Pro host to M2 Pro native viewer over LAN, 912x768 HiDPI virtual display at 120 Hz. After switching H.264 to HEVC the viewer keeps receiving 13-31 Mbps with 0% loss, but no decoded FPS appears, then it shows Connection lost with Switch to H.264. 2 of 2 attempts. H.264 on the same setup holds 118-120 fps.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-29",
+        "priority": "P2"
+      }
+    },
+    "r001-claim-1229": {
+      "command": "claim",
+      "digest": "32aba29846e98bcc130d80366bcb2ff232f151c05e5a53059096688d6c073468",
+      "result": {
+        "id": "R-001",
+        "version": 2,
+        "priority": "P2",
+        "status": "active"
+      },
+      "revision": 6,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Remote-to-local clipboard is dropped in the native viewer on a direct LAN URL",
+        "goal": "Copy on the host reaches the viewer pasteboard when the viewer URL uses a LAN address, or the UI says it is unavailable",
+        "note": "v0.1.0: the host sends the clipboard frame, but tr_viewer_origin_matches_base accepts native bridge messages only from loopback origins (pkg/tr_macos/macos_bridge.m). Synthetic check: 0 of 9 copies arrived via LAN URL, 2 of 2 via a loopback forward to the same hosts. Local-to-host copy still works. Decide whether the loopback rule is intended.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-29",
+        "priority": "P2"
+      }
+    },
+    "r004-hevc-review": {
+      "command": "review",
+      "digest": "ec2b915a6f869c5f93dec748bad6b5bf68a82fb994ac4e85d2044b29aaf5ef9a",
+      "result": {
+        "id": "R-004",
+        "version": 3,
+        "priority": "P2",
+        "status": "review"
+      },
+      "revision": 7,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "HEVC shows no picture in the native viewer",
+        "goal": "With HEVC selected the native viewer decodes frames at the target FPS, or Auto and the UI do not offer HEVC there",
+        "note": "Ведёт claude. v0.1.0, M1 Pro host to M2 Pro native viewer over LAN, 912x768 HiDPI virtual display at 120 Hz. After switching H.264 to HEVC the viewer keeps receiving 13-31 Mbps with 0% loss, but no decoded FPS appears, then it shows Connection lost with Switch to H.264. 2 of 2 attempts. H.264 on the same setup holds 118-120 fps.",
+        "kind": "problem",
+        "owner": "claude",
+        "date": "2026-12-29",
+        "priority": "P2"
+      }
+    },
+    "r001-lan-clip-review": {
+      "command": "review",
+      "digest": "6bf789e90fb7fcc31fe00ae95aa323995f730dec00880957bf12e6b4dbc4bf53",
+      "result": {
+        "id": "R-001",
+        "version": 3,
+        "priority": "P2",
+        "status": "review"
+      },
+      "revision": 8,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Remote-to-local clipboard is dropped in the native viewer on a direct LAN URL",
+        "goal": "Copy on the host reaches the viewer pasteboard when the viewer URL uses a LAN address, or the UI says it is unavailable",
+        "note": "Ведёт claude. v0.1.0: the host sends the clipboard frame, but tr_viewer_origin_matches_base accepts native bridge messages only from loopback origins (pkg/tr_macos/macos_bridge.m). Synthetic check: 0 of 9 copies arrived via LAN URL, 2 of 2 via a loopback forward to the same hosts. Local-to-host copy still works. Decide whether the loopback rule is intended.",
+        "kind": "problem",
+        "owner": "claude",
+        "date": "2026-12-29",
+        "priority": "P2"
+      }
+    },
+    "viewer-gives-up-after-outage": {
+      "command": "add",
+      "digest": "f539862e618449bfe657659b70fd0751a9c97b62dc17ad4830c1d0c91022335d",
+      "result": {
+        "id": "R-005",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 9,
+      "date": "2026-12-29"
+    },
+    "r001-close-v011": {
+      "command": "close",
+      "digest": "3084734334203b7168178ae51dded2b8837ccc4d0234099ce9288c2dedee9a60",
+      "result": {
+        "id": "R-001",
+        "version": 4,
+        "priority": "P2",
+        "status": "done"
+      },
+      "revision": 10,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "review",
+        "version": 3,
+        "title": "Remote-to-local clipboard is dropped in the native viewer on a direct LAN URL",
+        "goal": "Copy on the host reaches the viewer pasteboard when the viewer URL uses a LAN address, or the UI says it is unavailable",
+        "note": "Ведёт claude. v0.1.0: the host sends the clipboard frame, but tr_viewer_origin_matches_base accepts native bridge messages only from loopback origins (pkg/tr_macos/macos_bridge.m). Synthetic check: 0 of 9 copies arrived via LAN URL, 2 of 2 via a loopback forward to the same hosts. Local-to-host copy still works. Decide whether the loopback rule is intended. Fixed in PR #5 (not merged). Loopback condition removed from tr_viewer_origin_matches_base; exact scheme, host and port plus main frame stay. Redirect and foreign iframe are rejected in scripts/e2e-viewer.py. Two Macs, visible viewer on a LAN URL: 6 of 6 copies arrived. Open decision before merge: accept clipboard writes from pages opened over plain http.",
+        "kind": "problem",
+        "owner": "claude",
+        "date": "2026-12-29",
+        "priority": "P2"
+      }
+    },
+    "r004-close-v011": {
+      "command": "close",
+      "digest": "39a5e5308e07207eebf81d39e950b335035db8d0e708a4991516c998d26da240",
+      "result": {
+        "id": "R-004",
+        "version": 4,
+        "priority": "P2",
+        "status": "done"
+      },
+      "revision": 11,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "review",
+        "version": 3,
+        "title": "HEVC shows no picture in the native viewer",
+        "goal": "With HEVC selected the native viewer decodes frames at the target FPS, or Auto and the UI do not offer HEVC there",
+        "note": "Ведёт claude. v0.1.0, M1 Pro host to M2 Pro native viewer over LAN, 912x768 HiDPI virtual display at 120 Hz. After switching H.264 to HEVC the viewer keeps receiving 13-31 Mbps with 0% loss, but no decoded FPS appears, then it shows Connection lost with Switch to H.264. 2 of 2 attempts. H.264 on the same setup holds 118-120 fps. Fixed in PR #5 (not merged). Cause: the codec preference reached the encoder but not the SDP answer. scripts/e2e-viewer.py: HEVC decodes on the branch, 0 frames decoded on main. Two Macs over LAN: 109-120 fps with HEVC at a 120 fps target. Close after merge.",
+        "kind": "problem",
+        "owner": "claude",
+        "date": "2026-12-29",
+        "priority": "P2"
+      }
+    },
+    "native-viewer-save-1": {
+      "command": "add",
+      "digest": "794312f2260a477dac68f3c507b50726b065d880ea8c72f09d8f3738917cc9fb",
+      "result": {
+        "id": "R-006",
+        "version": 1,
+        "priority": "P1",
+        "status": "queue"
+      },
+      "revision": 12,
+      "date": "2026-12-29"
+    },
+    "native-viewer-save-2": {
+      "command": "update",
+      "digest": "85223d24be27c19977902379c894d6902c48baddc07b6ddc32c1f9e26cd61aee",
+      "result": {
+        "id": "R-006",
+        "version": 2,
+        "priority": "P1",
+        "status": "queue"
+      },
+      "revision": 13,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Native viewer reports saved screenshots and recordings but writes no file",
+        "goal": "In picoframe view, Screenshot and Record each leave a file in Downloads or show an error",
+        "note": "Seen on 0.1.1: the toast says saved, no file appears. The navigation policy cancels blob downloads and there is no WKDownload handler. A screenshot still reaches the clipboard, a recording is lost. Source: triggerBlobDownload in web/app.js and decidePolicyForNavigationAction in pkg/tr_macos/macos_bridge.m",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-29",
+        "priority": "P1"
+      }
+    },
+    "native-viewer-save-claim": {
+      "command": "claim",
+      "digest": "577433eb820deadd98e935c863ea3701bdb4d2d82111726c6e1f34e1356c0062",
+      "result": {
+        "id": "R-006",
+        "version": 3,
+        "priority": "P1",
+        "status": "active"
+      },
+      "revision": 14,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "queue",
+        "version": 2,
+        "title": "Native viewer reports saved screenshots and recordings but writes no file",
+        "goal": "In picoframe view, Screenshot and Record each leave a file in Downloads or show an error",
+        "note": "Seen on 0.1.1: the toast says saved, no file appears. The navigation policy cancels blob downloads and there is no WKDownload handler. A screenshot still reaches the clipboard, a recording is lost. Source: triggerBlobDownload in web/app.js and decidePolicyForNavigationAction in pkg/tr_macos/macos_bridge.m The clipboard path is limited to 4 MiB (TR_CLIPBOARD_PNG_MAX_BYTES) and takeScreenshot shows the saved toast without checking the result. By code reading a larger screenshot is lost completely while the toast still says saved. Not tried live yet. Test a detailed frame above 4 MiB.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-29",
+        "priority": "P1"
+      }
+    },
+    "native-viewer-save-review": {
+      "command": "review",
+      "digest": "843d49a8ff2507ce8662140d2f01ef133adaf82c7fb4cd262607deb2cd960d31",
+      "result": {
+        "id": "R-006",
+        "version": 4,
+        "priority": "P1",
+        "status": "review"
+      },
+      "revision": 15,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "active",
+        "version": 3,
+        "title": "Native viewer reports saved screenshots and recordings but writes no file",
+        "goal": "In picoframe view, Screenshot and Record each leave a file in Downloads or show an error",
+        "note": "Ведёт agent. Seen on 0.1.1: the toast says saved, no file appears. The navigation policy cancels blob downloads and there is no WKDownload handler. A screenshot still reaches the clipboard, a recording is lost. Source: triggerBlobDownload in web/app.js and decidePolicyForNavigationAction in pkg/tr_macos/macos_bridge.m The clipboard path is limited to 4 MiB (TR_CLIPBOARD_PNG_MAX_BYTES) and takeScreenshot shows the saved toast without checking the result. By code reading a larger screenshot is lost completely while the toast still says saved. Not tried live yet. Test a detailed frame above 4 MiB.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-29",
+        "priority": "P1"
+      }
+    },
+    "native-viewer-save-close": {
+      "command": "close",
+      "digest": "13801ded6edad469ee27078c9626fc0e2791e2fe269660d476cdd5c63b4754cb",
+      "result": {
+        "id": "R-006",
+        "version": 5,
+        "priority": "P1",
+        "status": "done"
+      },
+      "revision": 16,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "review",
+        "version": 4,
+        "title": "Native viewer reports saved screenshots and recordings but writes no file",
+        "goal": "In picoframe view, Screenshot and Record each leave a file in Downloads or show an error",
+        "note": "Ведёт agent. Seen on 0.1.1: the toast says saved, no file appears. The navigation policy cancels blob downloads and there is no WKDownload handler. A screenshot still reaches the clipboard, a recording is lost. Source: triggerBlobDownload in web/app.js and decidePolicyForNavigationAction in pkg/tr_macos/macos_bridge.m The clipboard path is limited to 4 MiB (TR_CLIPBOARD_PNG_MAX_BYTES) and takeScreenshot shows the saved toast without checking the result. By code reading a larger screenshot is lost completely while the toast still says saved. Not tried live yet. Test a detailed frame above 4 MiB. Fix in https://github.com/viktor-silakov/picoframe/pull/8. Files are saved to Downloads, also above 4 MiB, checked by scripts/e2e-viewer.py. Close after the merge.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-29",
+        "priority": "P1"
+      }
+    },
+    "reconnect-claim": {
+      "command": "claim",
+      "digest": "9e010253338b40012c942e19794ff179259e5bfbdc331f9f3cd1c367af8d1c6a",
+      "result": {
+        "id": "R-005",
+        "version": 2,
+        "priority": "P2",
+        "status": "active"
+      },
+      "revision": 17,
+      "date": "2026-12-29",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Native viewer stops retrying after a longer network outage",
+        "goal": "After the network returns, an open viewer reconnects by itself, or the limit is documented",
+        "note": "Seen once while filming, LAN, two viewers on one Mac. After an outage of unknown length both windows showed Could not connect with a Reconnect button and stayed there after the network was back. The host also removed its Auto-Fit virtual display. Next: reproduce with a timed outage and find the retry limit.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-29",
+        "priority": "P2"
+      }
+    },
+    "reconnect-review": {
+      "command": "review",
+      "digest": "522028c31d804f5bad06274758b4c76f57f0f399ba3b74ef311cf95704051582",
+      "result": {
+        "id": "R-005",
+        "version": 3,
+        "priority": "P2",
+        "status": "review"
+      },
+      "revision": 18,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Native viewer stops retrying after a longer network outage",
+        "goal": "After the network returns, an open viewer reconnects by itself, or the limit is documented",
+        "note": "Ведёт agent. Seen once while filming, LAN, two viewers on one Mac. After an outage of unknown length both windows showed Could not connect with a Reconnect button and stayed there after the network was back. The host also removed its Auto-Fit virtual display. Next: reproduce with a timed outage and find the retry limit.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-29",
+        "priority": "P2"
+      }
+    },
+    "reconnect-close": {
+      "command": "close",
+      "digest": "bc601663f3939a22edc8d6ed2e7447bbc66d36c1763189395bbbf027158e29b8",
+      "result": {
+        "id": "R-005",
+        "version": 4,
+        "priority": "P2",
+        "status": "done"
+      },
+      "revision": 19,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "review",
+        "version": 3,
+        "title": "Native viewer stops retrying after a longer network outage",
+        "goal": "After the network returns, an open viewer reconnects by itself, or the limit is documented",
+        "note": "Ведёт agent. Seen once while filming, LAN, two viewers on one Mac. After an outage of unknown length both windows showed Could not connect with a Reconnect button and stayed there after the network was back. The host also removed its Auto-Fit virtual display. Next: reproduce with a timed outage and find the retry limit. Cause: retries stop after 2 min; the host removes an Auto-Fit display with its session and the viewer then gets 404. Reproduced 4 of 4 on old web files, fixed in PR 12 with scripts/e2e-outage.py, 4 of 4 pass. One real-timing run with a 165 s outage passed. Not tested: a minimized or covered window. Waiting for merge consent.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "covered-window-add": {
+      "command": "add",
+      "digest": "d9e515fe8f4ca9697f279d4ccc90b32c8cb28c7c970a56fda092aecede16f638",
+      "result": {
+        "id": "R-007",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 20,
+      "date": "2026-12-30"
+    },
+    "own-icon-add": {
+      "command": "add",
+      "digest": "2ac314e5da780805e1434bb5d79070752fa3b915e65a26b08e93749f6852572e",
+      "result": {
+        "id": "R-008",
+        "version": 1,
+        "priority": "P1",
+        "status": "queue"
+      },
+      "revision": 21,
+      "date": "2026-12-30"
+    },
+    "blank-viewer-stalled-host": {
+      "command": "add",
+      "digest": "edf9027c08f548efe850eccf1f6cbdaa1e12f4e836fe4db33dc3ab1c803536db",
+      "result": {
+        "id": "R-009",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 22,
+      "date": "2026-12-30"
+    },
+    "r008-claim": {
+      "command": "claim",
+      "digest": "7f003a0111573618163119708fd7976c0f0601abfc6d5d8fdb23bb4ed245e8e0",
+      "result": {
+        "id": "R-008",
+        "version": 2,
+        "priority": "P1",
+        "status": "active"
+      },
+      "revision": 23,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "App and web icon are the TailRemote logo",
+        "goal": "PicoFrame has its own icon in assets/PicoFrame.icns, web/icon.svg and web/icon-180.png",
+        "note": "web/icon.svg and web/icon-180.png are byte-identical to TailRemote, and the app icon shows the same drawing. Priority P1: fix before the public launch, people can take it for the other project.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "r008-review": {
+      "command": "review",
+      "digest": "e077c6dfcd5f182ec37a1863c812780654d6654195c3e54b20103143b8cc1aa1",
+      "result": {
+        "id": "R-008",
+        "version": 3,
+        "priority": "P1",
+        "status": "review"
+      },
+      "revision": 24,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "App and web icon are the TailRemote logo",
+        "goal": "PicoFrame has its own icon in assets/PicoFrame.icns, web/icon.svg and web/icon-180.png",
+        "note": "Ведёт coordinator. web/icon.svg and web/icon-180.png are byte-identical to TailRemote, and the app icon shows the same drawing. Priority P1: fix before the public launch, people can take it for the other project.",
+        "kind": "problem",
+        "owner": "coordinator",
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "r009-claim": {
+      "command": "claim",
+      "digest": "4d50a5949ff4c21ab3d8f375494fa17af0f4f0932dd9db0f74d5c758f5b5cc20",
+      "result": {
+        "id": "R-009",
+        "version": 2,
+        "priority": "P2",
+        "status": "active"
+      },
+      "revision": 25,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Viewer stays blank when the host accepts the connection but never answers",
+        "goal": "With a host whose display calls stall for 20+ s, the native viewer shows a clear message instead of a blank page within 10 s, and the host still answers GET / and /api/status",
+        "note": "Seen on a Mac where WindowServer answered display queries in 3-22 s: tr_mac_display_info blocks the main loop before any HTTP reply, and the native viewer only logs navigation errors to stderr. Cause on that Mac was a bloated ColorSync display database, not PicoFrame.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "r009-review": {
+      "command": "review",
+      "digest": "4410bc1f9ed3ee48b2c4dc848e172f1118616336e2b35d1b65bbb7a1044b8772",
+      "result": {
+        "id": "R-009",
+        "version": 3,
+        "priority": "P2",
+        "status": "review"
+      },
+      "revision": 26,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Viewer stays blank when the host accepts the connection but never answers",
+        "goal": "With a host whose display calls stall for 20+ s, the native viewer shows a clear message instead of a blank page within 10 s, and the host still answers GET / and /api/status",
+        "note": "Ведёт coordinator. Seen on a Mac where WindowServer answered display queries in 3-22 s: tr_mac_display_info blocks the main loop before any HTTP reply, and the native viewer only logs navigation errors to stderr. Cause on that Mac was a bloated ColorSync display database, not PicoFrame.",
+        "kind": "problem",
+        "owner": "coordinator",
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "r008-close": {
+      "command": "close",
+      "digest": "7dd47843803025957cfdb610ece8f68b172a88f5c7ca4080af41c8d462161822",
+      "result": {
+        "id": "R-008",
+        "version": 4,
+        "priority": "P1",
+        "status": "done"
+      },
+      "revision": 27,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "review",
+        "version": 3,
+        "title": "App and web icon are the TailRemote logo",
+        "goal": "PicoFrame has its own icon in assets/PicoFrame.icns, web/icon.svg and web/icon-180.png",
+        "note": "Ведёт coordinator. web/icon.svg and web/icon-180.png are byte-identical to TailRemote, and the app icon shows the same drawing. Priority P1: fix before the public launch, people can take it for the other project. Own icon chosen by the user (coral, large and small screen), PR 16 open. README images and the launch film do not show the old logo.",
+        "kind": "problem",
+        "owner": "coordinator",
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "r009-close": {
+      "command": "close",
+      "digest": "14f9e1a3cca44836f091abda439c7ab6ddcf3cd4be8ba6434e9a67f6acd4e9dd",
+      "result": {
+        "id": "R-009",
+        "version": 4,
+        "priority": "P2",
+        "status": "done"
+      },
+      "revision": 28,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "review",
+        "version": 3,
+        "title": "Viewer stays blank when the host accepts the connection but never answers",
+        "goal": "With a host whose display calls stall for 20+ s, the native viewer shows a clear message instead of a blank page within 10 s, and the host still answers GET / and /api/status",
+        "note": "Ведёт coordinator. Seen on a Mac where WindowServer answered display queries in 3-22 s: tr_mac_display_info blocks the main loop before any HTTP reply, and the native viewer only logs navigation errors to stderr. Cause on that Mac was a bloated ColorSync display database, not PicoFrame. PR 15 open. scripts/e2e-stalled-host.py: v0.1.3 0/3, branch 3/3. The host waits up to 1.5 s for display queries. Not tested on a Mac with the real fault, it was restarted first.",
+        "kind": "problem",
+        "owner": "coordinator",
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "audit-r003-inbound-sctp": {
+      "command": "update",
+      "digest": "68bb632cc74051dfc678796b7c3266c0b60e1fb76a2ec1489f9ecc75f8610572",
+      "result": {
+        "id": "R-003",
+        "version": 2,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 29,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Host-to-viewer data channel has no SCTP retransmission",
+        "goal": "A test that drops one host DATA chunk still delivers the later messages",
+        "note": "Found by reading pkg/rtc_engine/rtc_engine.blood: rtc_session_send_datachannel sends each chunk once and nothing handles SACK or resends. Not reproduced yet. On a reliable ordered channel one lost chunk could stall cursor and clipboard messages.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-29",
+        "priority": "P2"
+      }
+    },
+    "audit-host-tests-503": {
+      "command": "add",
+      "digest": "e52968d50491a5e24fc6db43b57e0000ffe6e700fbe3c268cd51f266f4f93355",
+      "result": {
+        "id": "R-010",
+        "version": 1,
+        "priority": "P1",
+        "status": "queue"
+      },
+      "revision": 30,
+      "date": "2026-12-30"
+    },
+    "audit-i18n-deleted-hash": {
+      "command": "add",
+      "digest": "98b5cad24effaf6a6ef6686226ab0df91cd6910a32573131dedfec29c7e6a0c2",
+      "result": {
+        "id": "R-011",
+        "version": 1,
+        "priority": "P1",
+        "status": "queue"
+      },
+      "revision": 31,
+      "date": "2026-12-30"
+    },
+    "audit-upload-urldecode": {
+      "command": "add",
+      "digest": "5e75a197b2a03f8ef420d2360c1079187af754805fb07557ec95b6eed5a27aed",
+      "result": {
+        "id": "R-012",
+        "version": 1,
+        "priority": "P1",
+        "status": "queue"
+      },
+      "revision": 32,
+      "date": "2026-12-30"
+    },
+    "audit-sec-crypto-hotfix": {
+      "command": "add",
+      "digest": "3494647c2d170f1c33d9568cf0e375147d2e0c85bbe6161fc53de83cbd0f816a",
+      "result": {
+        "id": "R-013",
+        "version": 1,
+        "priority": "P1",
+        "status": "queue"
+      },
+      "revision": 33,
+      "date": "2026-12-30"
+    },
+    "audit-macos-bridge-races": {
+      "command": "add",
+      "digest": "42cb99decd0625e6f1c95b88682412aa7763ba1ab88cea97796e6cfb9b49e8ee",
+      "result": {
+        "id": "R-014",
+        "version": 1,
+        "priority": "P1",
+        "status": "queue"
+      },
+      "revision": 34,
+      "date": "2026-12-30"
+    },
+    "audit-host-functional-bugs": {
+      "command": "add",
+      "digest": "459766e5e9d432a3a58118bcb0e6d774f0e2d7c034146c3ec7eb30d2cc5ce423",
+      "result": {
+        "id": "R-015",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 35,
+      "date": "2026-12-30"
+    },
+    "audit-webrtc-transport-bugs": {
+      "command": "add",
+      "digest": "8ab0971ac6f2c5d049e43575a6d45e83f0d0e9b284ec7fa236c7fd6b6bb7c940",
+      "result": {
+        "id": "R-016",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 36,
+      "date": "2026-12-30"
+    },
+    "audit-host-eventloop-blocking": {
+      "command": "add",
+      "digest": "7a17ff7cca8887bd23cdfa127c8e85347088d346ddd5409bf5305cf4d68416b6",
+      "result": {
+        "id": "R-017",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 37,
+      "date": "2026-12-30"
+    },
+    "audit-web-build-gaps": {
+      "command": "add",
+      "digest": "b58b5e9c222d72e370036c3947630ea59ca0900b59be22d09891d21fb7c64040",
+      "result": {
+        "id": "R-018",
+        "version": 1,
+        "priority": "P2",
+        "status": "queue"
+      },
+      "revision": 38,
+      "date": "2026-12-30"
+    },
+    "claim-r010": {
+      "command": "claim",
+      "digest": "cedf47e046dee185c1c218fe3f496557e3b24a55a9ebb99182470f9e01992147",
+      "result": {
+        "id": "R-010",
+        "version": 2,
+        "priority": "P1",
+        "status": "active"
+      },
+      "revision": 39,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Host unit tests fail with 503 when macOS display queries stall",
+        "goal": "blood test passes 100% deterministically without depending on live WindowServer latency",
+        "note": "Found in blood test on v0.1.5: 3 tests in pkg/picoframe_host/picoframe_host_tests.blood (:519, :1040, :2616) fail with 503 DISPLAYS_STALLED because they provide real tr_macos.MacSys instead of a deterministic test handler.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "claim-r011": {
+      "command": "claim",
+      "digest": "e73d9198aa152fefc918ee769f0c0faa616d33d8334ba4846dbf2e3a116c00e3",
+      "result": {
+        "id": "R-011",
+        "version": 2,
+        "priority": "P1",
+        "status": "active"
+      },
+      "revision": 40,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Build deletes web/i18n packs and minify-web.py --check fails",
+        "goal": "dist/PicoFrame.app ships minified web/i18n/*.json packs, all 8 locales include toolbar.volumeAria, and python3 scripts/minify-web.py --check web passes",
+        "note": "scripts/minify-web.py:576 calls shutil.rmtree(i18n_dir) even without --export-i18n, leaving dist/PicoFrame.app/Contents/Resources/Web without i18n/. Also web/i18n.js I18N_VERSION (94cc333bd62a) mismatches computed hash (32a3e40c6077) and all 8 locale JSON files miss toolbar.volumeAria.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "claim-r012": {
+      "command": "claim",
+      "digest": "ce9dff3e4b8064166d0f1c6cb84a6243244891f2a7fe9c585202f257855a4d6b",
+      "result": {
+        "id": "R-012",
+        "version": 2,
+        "priority": "P1",
+        "status": "active"
+      },
+      "revision": 41,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Browser file upload percent-encoded headers are not decoded by host",
+        "goal": "Uploading files with spaces, non-ASCII names, or nested relative paths via encodeURIComponent X-Filename/X-Relative-Path saves decoded names and directories safely without path traversal",
+        "note": "web/transfer-queue.js:76-78 sends encodeURIComponent(leafName) and encodeURIComponent(relPath) in X-Filename and X-Relative-Path, while handle_files_upload in pkg/picoframe_host/picoframe_host.blood:2771-2818 never percent-decodes them.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "claim-r013": {
+      "command": "claim",
+      "digest": "d3d06293ee1370892a5a9ba1e9d75d76e87021ae859e4eda1e9b44677ab97a31",
+      "result": {
+        "id": "R-013",
+        "version": 2,
+        "priority": "P1",
+        "status": "active"
+      },
+      "revision": 42,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Fix critical security and crypto flaws in DTLS, HTTP, and token handling",
+        "goal": "Reject whitespace-only SDP fingerprints, reject missing/duplicate HTTP/1.1 Host headers, validate Set-Cookie tokens strictly, fix const_time_eq length handling, and make AES-GCM gf128_mul branchless; all unit and security E2E tests pass",
+        "note": "Audit 2026-12-30: (1) pkg/rtc_sdp/rtc_sdp.blood:990 + pkg/rtc_dtls/rtc_dtls.blood:710,1575 allow whitespace fingerprint to bypass client cert check; (2) pkg/tr_tailhttp/tr_tailhttp.blood:700 + picoframe_host.blood:3132 skip DNS rebinding guard when Host is absent; (3) tr_settings.blood:64 + picoframe_host.blood:3295,3496 allow unsafe cookie chars in Set-Cookie; (4) tr_tailhttp.blood:234 truncates length XOR to u8 and loops to max(la,lb); (5) rtc_dtls.blood:331 gf128_mul branches on secret GHASH key H.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "close-r010": {
+      "command": "close",
+      "digest": "fd33b056febc724250d5aed2bed5f1ef54c74fa1f1256f715c617b781c935e0b",
+      "result": {
+        "id": "R-010",
+        "version": 3,
+        "priority": "P1",
+        "status": "done"
+      },
+      "revision": 43,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Host unit tests fail with 503 when macOS display queries stall",
+        "goal": "blood test passes 100% deterministically without depending on live WindowServer latency",
+        "note": "Ведёт agent. Found in blood test on v0.1.5: 3 tests in pkg/picoframe_host/picoframe_host_tests.blood (:519, :1040, :2616) fail with 503 DISPLAYS_STALLED because they provide real tr_macos.MacSys instead of a deterministic test handler.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "close-r011": {
+      "command": "close",
+      "digest": "534497be4cffc5392d3e3735c03a7233672697ef1b9b6926a7ca3a915a46c817",
+      "result": {
+        "id": "R-011",
+        "version": 3,
+        "priority": "P1",
+        "status": "done"
+      },
+      "revision": 44,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Build deletes web/i18n packs and minify-web.py --check fails",
+        "goal": "dist/PicoFrame.app ships minified web/i18n/*.json packs, all 8 locales include toolbar.volumeAria, and python3 scripts/minify-web.py --check web passes",
+        "note": "Ведёт agent. scripts/minify-web.py:576 calls shutil.rmtree(i18n_dir) even without --export-i18n, leaving dist/PicoFrame.app/Contents/Resources/Web without i18n/. Also web/i18n.js I18N_VERSION (94cc333bd62a) mismatches computed hash (32a3e40c6077) and all 8 locale JSON files miss toolbar.volumeAria.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "close-r012": {
+      "command": "close",
+      "digest": "9e5d49d409bf830de9df5f3e410fef4333eac719031c904368c09e91aa3b2f63",
+      "result": {
+        "id": "R-012",
+        "version": 3,
+        "priority": "P1",
+        "status": "done"
+      },
+      "revision": 45,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Browser file upload percent-encoded headers are not decoded by host",
+        "goal": "Uploading files with spaces, non-ASCII names, or nested relative paths via encodeURIComponent X-Filename/X-Relative-Path saves decoded names and directories safely without path traversal",
+        "note": "Ведёт agent. web/transfer-queue.js:76-78 sends encodeURIComponent(leafName) and encodeURIComponent(relPath) in X-Filename and X-Relative-Path, while handle_files_upload in pkg/picoframe_host/picoframe_host.blood:2771-2818 never percent-decodes them.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "close-r013": {
+      "command": "close",
+      "digest": "ed09e788fa25629ae949a2f545468807b357ee16af7c8c3cd717ac3eb0f46367",
+      "result": {
+        "id": "R-013",
+        "version": 3,
+        "priority": "P1",
+        "status": "done"
+      },
+      "revision": 46,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Fix critical security and crypto flaws in DTLS, HTTP, and token handling",
+        "goal": "Reject whitespace-only SDP fingerprints, reject missing/duplicate HTTP/1.1 Host headers, validate Set-Cookie tokens strictly, fix const_time_eq length handling, and make AES-GCM gf128_mul branchless; all unit and security E2E tests pass",
+        "note": "Ведёт agent. Audit 2026-12-30: (1) pkg/rtc_sdp/rtc_sdp.blood:990 + pkg/rtc_dtls/rtc_dtls.blood:710,1575 allow whitespace fingerprint to bypass client cert check; (2) pkg/tr_tailhttp/tr_tailhttp.blood:700 + picoframe_host.blood:3132 skip DNS rebinding guard when Host is absent; (3) tr_settings.blood:64 + picoframe_host.blood:3295,3496 allow unsafe cookie chars in Set-Cookie; (4) tr_tailhttp.blood:234 truncates length XOR to u8 and loops to max(la,lb); (5) rtc_dtls.blood:331 gf128_mul branches on secret GHASH key H.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "claim-r014": {
+      "command": "claim",
+      "digest": "35374292f92370fad94944ccab75c707979c46e36a1150995182a41594999787",
+      "result": {
+        "id": "R-014",
+        "version": 2,
+        "priority": "P1",
+        "status": "active"
+      },
+      "revision": 47,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Fix macos_bridge.m thread-safety, curtain TOCTOU, and capture stall bugs",
+        "goal": "Carbon TIS runs safely on main thread with synchronized state, curtain enable/capture startup has no TOCTOU leak, stream:didStopWithError: marks sessions stopped, and oversized Opus packets do not stall pollAudioPacket:",
+        "note": "Audit 2026-12-30 in pkg/tr_macos/macos_bridge.m: TIS off main thread + unsynchronized static NSString (:761-910), curtain lock gap leaking orphan NSScreenSaverWindowLevel child (:5280-5428) and capture exclusion TOCTOU (:2441-2544), empty didStopWithError: (:2255), pollAudioPacket: stall on cap overflow (:1808-1833), shared _stream_cfg mutation (:2007-2117), unaligned AudioBufferList (:1909), unsynchronized g_disp_view read (:158).",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "claim-r015": {
+      "command": "claim",
+      "digest": "4d85ba7face1f5bee4b511ef7c2e0f15668fdf08bf0460f7071943bc031bd0e4",
+      "result": {
+        "id": "R-015",
+        "version": 2,
+        "priority": "P2",
+        "status": "active"
+      },
+      "revision": 48,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Fix host display-switch coordinates, live /api/direct toggle, mDNS OS tag, and WoL subnet check",
+        "goal": "Switching display updates disp_x/disp_y, POST /api/direct rebinds/closes listener, mDNS reports macOS and real listening state, and POST /api/wake enforces local broadcast subnets",
+        "note": "Audit 2026-12-30: picoframe_host.blood:2536 omits display_origin on switch; :3035 POST /api/direct does not rebind live direct_listener; tr_mdns.blood:536 hardcodes os=Linux; picoframe_host.blood:3447 skips tr_wol.is_allowed_local_broadcast; clear_all_sessions and offer eviction skip virtual display cleanup.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "close-r014": {
+      "command": "close",
+      "digest": "83da3e32ccdeb1513365bf54ad579b9fcae1204dbefc6becd3a2035953380c38",
+      "result": {
+        "id": "R-014",
+        "version": 3,
+        "priority": "P1",
+        "status": "done"
+      },
+      "revision": 49,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Fix macos_bridge.m thread-safety, curtain TOCTOU, and capture stall bugs",
+        "goal": "Carbon TIS runs safely on main thread with synchronized state, curtain enable/capture startup has no TOCTOU leak, stream:didStopWithError: marks sessions stopped, and oversized Opus packets do not stall pollAudioPacket:",
+        "note": "Ведёт agent. Audit 2026-12-30 in pkg/tr_macos/macos_bridge.m: TIS off main thread + unsynchronized static NSString (:761-910), curtain lock gap leaking orphan NSScreenSaverWindowLevel child (:5280-5428) and capture exclusion TOCTOU (:2441-2544), empty didStopWithError: (:2255), pollAudioPacket: stall on cap overflow (:1808-1833), shared _stream_cfg mutation (:2007-2117), unaligned AudioBufferList (:1909), unsynchronized g_disp_view read (:158).",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P1"
+      }
+    },
+    "close-r015": {
+      "command": "close",
+      "digest": "92ac662342d50d4061e0e19d17afb5e3cb85639cbf3c07190b752003ca0d8ee2",
+      "result": {
+        "id": "R-015",
+        "version": 3,
+        "priority": "P2",
+        "status": "done"
+      },
+      "revision": 50,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Fix host display-switch coordinates, live /api/direct toggle, mDNS OS tag, and WoL subnet check",
+        "goal": "Switching display updates disp_x/disp_y, POST /api/direct rebinds/closes listener, mDNS reports macOS and real listening state, and POST /api/wake enforces local broadcast subnets",
+        "note": "Ведёт agent. Audit 2026-12-30: picoframe_host.blood:2536 omits display_origin on switch; :3035 POST /api/direct does not rebind live direct_listener; tr_mdns.blood:536 hardcodes os=Linux; picoframe_host.blood:3447 skips tr_wol.is_allowed_local_broadcast; clear_all_sessions and offer eviction skip virtual display cleanup.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "claim-r003": {
+      "command": "claim",
+      "digest": "172d2cfb06f209a122ae3f907956b0e48c484fa423b3ab620e7172fe75ab6d4a",
+      "result": {
+        "id": "R-003",
+        "version": 3,
+        "priority": "P2",
+        "status": "active"
+      },
+      "revision": 51,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 2,
+        "title": "Host-to-viewer data channel has no SCTP retransmission",
+        "goal": "A test that drops one host DATA chunk still delivers the later messages",
+        "note": "Found by reading pkg/rtc_engine/rtc_engine.blood: rtc_session_send_datachannel sends each chunk once and nothing handles SACK or resends. Not reproduced yet. On a reliable ordered channel one lost chunk could stall cursor and clipboard messages. Audit 2026-12-30 also found inbound SCTP gaps in pkg/rtc_engine/rtc_engine.blood:695-824: out-of-order DATA advances peer_cum_tsn without SACK gap blocks, a single global reasm_buf clobbers concurrent streams, and vtag/cookie expiry/FORWARD-TSN are unchecked.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "claim-r016": {
+      "command": "claim",
+      "digest": "db10bf2d100f35f0b95da18c3e255c9b207efa6659fb753463aee0977323c8e4",
+      "result": {
+        "id": "R-016",
+        "version": 2,
+        "priority": "P2",
+        "status": "active"
+      },
+      "revision": 52,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Fix WebRTC RTX/NACK negotiation, BWE overuse/ALR bugs, pacer drops, and ICE nomination",
+        "goal": "Enable RFC 4588 RTX + NACK in SDP without TWCC corruption, fix BWE BW_OVERUSE latch and idle ALR collapse, prevent pacer WouldBlock drops, emit a=ice-lite, and stop non-nominated STUN checks from overwriting peer_addr",
+        "note": "Audit 2026-12-30: rtc_engine.blood:1297 hardcodes rtx_ssrc=0 (stripping nack from SDP); raw NACK resends reuse old twcc_seq; rtc_bwe.blood:749-767 latches BW_OVERUSE and lacks ALR guard (:1303); pacer advances pace_head before send (:1477); handle_stun_packet (:600) overwrites nominated peer_addr.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "claim-r017": {
+      "command": "claim",
+      "digest": "4a0b95e85d823262147e2eec1a87796c8aa8abc251cd7213c04679abfb3343c0",
+      "result": {
+        "id": "R-017",
+        "version": 2,
+        "priority": "P2",
+        "status": "active"
+      },
+      "revision": 53,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Move blocking display, curtain, Tailscale, and 64 MiB file I/O off the 2 ms host media loop",
+        "goal": "Active WebRTC video/audio ticks stay under 10 ms jitter during display queries, curtain toggles, Tailscale status checks, and 64 MiB uploads/downloads",
+        "note": "Audit 2026-12-30: pkg/picoframe_host/picoframe_host.blood:4142-4161 executes up to 1.5s display queries, 3s curtain spawn, 400ms tailscale CLI, and synchronous 64 MiB file I/O under state_lock on the same thread as host_tick.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "claim-r018": {
+      "command": "claim",
+      "digest": "95cd54c004e455198be79baea29be51648fe5623e90412df1f61c1c30c646670",
+      "result": {
+        "id": "R-018",
+        "version": 2,
+        "priority": "P2",
+        "status": "active"
+      },
+      "revision": 54,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "queue",
+        "version": 1,
+        "title": "Fix web touchViewer srcObject reset, file/clipboard protocol gaps, CSP, auth rate-limit, and build-app.sh minifier handling",
+        "goal": "touchViewer visibility recovery keeps video/recorder alive, upload supports directory/destination headers or UI matches backend, HTTP serves CSP and rate-limits /api/auth, and build-app.sh fails hard on minifier errors without npx network fetches",
+        "note": "Audit 2026-12-30: web/session.js:1168 clears video.srcObject on touchViewer; X-Entry-Type/X-Destination-Path and POST /api/clipboard {files} are unsupported on host; no CSP header or /api/auth rate-limit; build-app.sh:72 swallows minify-web.py errors and minify-web.py:481 may invoke npx terser; minifier has JS regex after / and </script>-in-string edge cases.",
+        "kind": "problem",
+        "owner": null,
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "r003-close-v3": {
+      "command": "close",
+      "digest": "e718325deb9693745172c4829b0c68b9138f1ed610f187d30a0be877b4a98880",
+      "result": {
+        "id": "R-003",
+        "version": 4,
+        "priority": "P2",
+        "status": "done"
+      },
+      "revision": 55,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 3,
+        "title": "Host-to-viewer data channel has no SCTP retransmission",
+        "goal": "A test that drops one host DATA chunk still delivers the later messages",
+        "note": "Ведёт agent. Found by reading pkg/rtc_engine/rtc_engine.blood: rtc_session_send_datachannel sends each chunk once and nothing handles SACK or resends. Not reproduced yet. On a reliable ordered channel one lost chunk could stall cursor and clipboard messages. Audit 2026-12-30 also found inbound SCTP gaps in pkg/rtc_engine/rtc_engine.blood:695-824: out-of-order DATA advances peer_cum_tsn without SACK gap blocks, a single global reasm_buf clobbers concurrent streams, and vtag/cookie expiry/FORWARD-TSN are unchecked.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "r016-close-v2": {
+      "command": "close",
+      "digest": "13a4097fb0ce5771a5294cb0228921a2eaeae9369355ec982aef963a70b3290f",
+      "result": {
+        "id": "R-016",
+        "version": 3,
+        "priority": "P2",
+        "status": "done"
+      },
+      "revision": 56,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Fix WebRTC RTX/NACK negotiation, BWE overuse/ALR bugs, pacer drops, and ICE nomination",
+        "goal": "Enable RFC 4588 RTX + NACK in SDP without TWCC corruption, fix BWE BW_OVERUSE latch and idle ALR collapse, prevent pacer WouldBlock drops, emit a=ice-lite, and stop non-nominated STUN checks from overwriting peer_addr",
+        "note": "Ведёт agent. Audit 2026-12-30: rtc_engine.blood:1297 hardcodes rtx_ssrc=0 (stripping nack from SDP); raw NACK resends reuse old twcc_seq; rtc_bwe.blood:749-767 latches BW_OVERUSE and lacks ALR guard (:1303); pacer advances pace_head before send (:1477); handle_stun_packet (:600) overwrites nominated peer_addr.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "r017-close-v2": {
+      "command": "close",
+      "digest": "39dc2f4035cfd9acb88ad2b2cd75bd604576fe96dc5b43c0ddd197832f32db84",
+      "result": {
+        "id": "R-017",
+        "version": 3,
+        "priority": "P2",
+        "status": "done"
+      },
+      "revision": 57,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Move blocking display, curtain, Tailscale, and 64 MiB file I/O off the 2 ms host media loop",
+        "goal": "Active WebRTC video/audio ticks stay under 10 ms jitter during display queries, curtain toggles, Tailscale status checks, and 64 MiB uploads/downloads",
+        "note": "Ведёт agent. Audit 2026-12-30: pkg/picoframe_host/picoframe_host.blood:4142-4161 executes up to 1.5s display queries, 3s curtain spawn, 400ms tailscale CLI, and synchronous 64 MiB file I/O under state_lock on the same thread as host_tick.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "r018-close-v2": {
+      "command": "close",
+      "digest": "b6d6ed0d9e80116895a6f0fcbc84203b1b697056df18eb348a8c6c3a63ec14b9",
+      "result": {
+        "id": "R-018",
+        "version": 3,
+        "priority": "P2",
+        "status": "done"
+      },
+      "revision": 58,
+      "date": "2026-12-30",
+      "previous": {
+        "status": "active",
+        "version": 2,
+        "title": "Fix web touchViewer srcObject reset, file/clipboard protocol gaps, CSP, auth rate-limit, and build-app.sh minifier handling",
+        "goal": "touchViewer visibility recovery keeps video/recorder alive, upload supports directory/destination headers or UI matches backend, HTTP serves CSP and rate-limits /api/auth, and build-app.sh fails hard on minifier errors without npx network fetches",
+        "note": "Ведёт agent. Audit 2026-12-30: web/session.js:1168 clears video.srcObject on touchViewer; X-Entry-Type/X-Destination-Path and POST /api/clipboard {files} are unsupported on host; no CSP header or /api/auth rate-limit; build-app.sh:72 swallows minify-web.py errors and minify-web.py:481 may invoke npx terser; minifier has JS regex after / and </script>-in-string edge cases.",
+        "kind": "problem",
+        "owner": "agent",
+        "date": "2026-12-30",
+        "priority": "P2"
+      }
+    },
+    "audit-remaining-series-revise": {
+      "command": "revise",
+      "digest": "87e193b1247d3e857e16646291ed551882b1462c020e49cd3c0640704492bb81",
+      "result": {
+        "reviews": 1
+      },
+      "revision": 59,
+      "date": "2026-12-30"
+    }
+  }
+}
